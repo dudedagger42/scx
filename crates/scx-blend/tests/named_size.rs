@@ -390,32 +390,32 @@ const KNOWN_SIZES: &[Known] = &[];
 const KNOWN_FEET: &[Known] = &[
     Known {
         case: "foot-round-4.5",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        cause: "unsupported: geom_rail_at_seam (Geom AtSeam on the plate top): past 4 the plate-top rail of the foot's closed edge reaches the top's edge where the R 8 round starts, with no leave onto the round, and scx reads it as the face's seam (3 builds right)",
         row: "Z/foot-round",
     },
     Known {
         case: "foot-round-6",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        cause: "unsupported: geom_rail_at_seam (Geom AtSeam on the plate top): past 4 the plate-top rail of the foot's closed edge reaches the top's edge where the R 8 round starts, with no leave onto the round, and scx reads it as the face's seam (3 builds right)",
         row: "Z/foot-round",
     },
     Known {
         case: "foot-round-9",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        cause: "unsupported: geom_rail_at_seam (Geom AtSeam on the plate top): past 4 the plate-top rail of the foot's closed edge reaches the top's edge where the R 8 round starts, with no leave onto the round, and scx reads it as the face's seam (3 builds right)",
         row: "Z/foot-round",
     },
     Known {
         case: "foot-chamfer-4.5",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        cause: "unsupported: geom_rail_at_seam (Geom AtSeam on the plate top): past 4 the plate-top rail of the foot's closed edge reaches the top's edge where the R 8 round starts, with no leave onto the round, and scx reads it as the face's seam (3 builds right)",
         row: "Z/foot-chamfer",
     },
     Known {
         case: "foot-chamfer-6",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        cause: "unsupported: geom_rail_at_seam (Geom AtSeam on the plate top): past 4 the plate-top rail of the foot's closed edge reaches the top's edge where the R 8 round starts, with no leave onto the round, and scx reads it as the face's seam (3 builds right)",
         row: "Z/foot-chamfer",
     },
     Known {
         case: "foot-chamfer-9",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        cause: "unsupported: geom_rail_at_seam (Geom AtSeam on the plate top): past 4 the plate-top rail of the foot's closed edge reaches the top's edge where the R 8 round starts, with no leave onto the round, and scx reads it as the face's seam (3 builds right)",
         row: "Z/foot-chamfer",
     },
 ];
@@ -566,6 +566,28 @@ fn other_class(out: &Outcome) -> Verdict {
     Verdict::new(class, out.line())
 }
 
+/// Whether the foot of `kind` at `size` built a sound body that meets its truth: the closed
+/// form at 3, the bounds past 4.
+fn builds_right(kind: Kind, size: f64, out: &Outcome) -> bool {
+    let Outcome::Built {
+        sound: Ok(()),
+        volume,
+        ..
+    } = out
+    else {
+        return false;
+    };
+    if size < 4.0 {
+        let id = format!("foot-{}-3", kind.name());
+        return FEET_FLAT
+            .iter()
+            .find(|r| r.id == id)
+            .is_some_and(|r| against_truth(out, &r.expect).class.passes());
+    }
+    let (lo, hi) = foot_bounds(kind, size);
+    volume.is_finite() && *volume >= lo - 1e-9 * hi && *volume <= hi + 1e-9 * hi
+}
+
 /// The foot of `kind` at 3 (its [`FEET_FLAT`] row's closed form) and at 4.5, 6 and 9
 /// (module doc): each of those builds within its bounds, or is refused naming one fit for
 /// all, at least 3.99, that meets I4; and nothing builds at a size larger than one that
@@ -590,10 +612,8 @@ fn feet(kind: Kind, tally: &mut Tally) {
     let built_max = FOOT_SIZES
         .iter()
         .zip(&ran)
-        // a body that fails I1 or does not measure is no proof the size is buildable
-        .filter(|(_, r)| {
-            matches!(r.2, Outcome::Built { sound: Ok(()), volume, .. } if volume.is_finite())
-        })
+        // only a body that meets its truth proves the size buildable
+        .filter(|(s, r)| builds_right(kind, s.0, &r.2))
         .map(|(s, _)| s.0)
         .fold(0.0, f64::max);
     let first_fit = ran.iter().find_map(|r| match r.2 {
