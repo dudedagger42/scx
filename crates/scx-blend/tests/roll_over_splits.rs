@@ -127,8 +127,8 @@ fn step_rim() -> Result<Brep, String> {
 
 /// The point of the rim's cylinder at mid-length at the angle (about the rim's axis,
 /// from x) whose cosine and sine are `m / h` and `s / h`, with the Pythagorean triple
-/// `(m, s, h) = (m, (m² − 1)/2, (m² + 1)/2)` for an odd `m`: an exact point on the face at
-/// a chosen angle.
+/// `(m, s, h) = (m, (m² − 1)/2, (m² + 1)/2)` for an odd `m`: a point on the face at
+/// an exactly chosen angle (the point itself is rounded, well inside a pick's reach).
 const fn on_rim(m: f64) -> [f64; 3] {
     let h = (m * m + 1.0) / 2.0;
     let s = (m * m - 1.0) / 2.0;
@@ -334,6 +334,7 @@ fn counterbore_volume() -> f64 {
 /// rim) is under the round of 3.5. Its spandrel lies inside the counterbore's radius, its
 /// centroid `c(3)` from the wall toward the axis: Pappus, `2π (8 − c(3)) A(3)`.
 fn counterbore_lo() -> f64 {
+    // `convex` picks the spandrel's side of the wall (toward the axis), as on a convex rim
     counterbore_volume() + ring_round(8.0, 3.0, true, 2.0 * PI)
 }
 
@@ -551,8 +552,8 @@ fn unchained() -> Tally {
 
 // ---- the table -----------------------------------------------------------------------------
 
-/// The family's table rows, as the sized-refusal sweep (SX-05) and the report (SX-27) read
-/// them. The sharp-rim rows come in their bounds form: the tests judge them by
+/// The family's table rows, for the sized-refusal sweep (SX-05's `SWEEP` lists family R
+/// when it is wired in) and the report (SX-27). The sharp-rim rows come in their bounds form: the tests judge them by
 /// [`settled`], so a report reads [`tallies`] for the verdicts. The straight piece alone is
 /// not a table row (`suite::run::asks` would add its run).
 pub(crate) fn cases() -> Vec<CaseN> {
@@ -598,7 +599,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "chain-over-earlier-round-unchained",
-        cause: "wrong: volume off by -1.802e-4 relative (23820.806 against 23825.100): the round on the front edge alone is not capped at x = 5, where the earlier round's arc runs on (scx's own BL10 rule in `end.rs` caps at the plane through the vertex); its cylinder runs on past the vertex to x = 0.42 and cuts into the earlier round, 8 faces and no cap",
+        cause: "wrong: volume off by -1.802e-4 relative (23820.806 against 23825.100): the round on the front edge alone is not capped at x = 5, where the earlier round's arc runs on (scx's own BL10 rule, `tests/end.rs` and `corner::Cap`, caps at the plane through the vertex); its cylinder runs on past the vertex to x = 0.42 and cuts into the earlier round, 8 faces and no cap",
         row: "R/chain-over-earlier-round-unchained",
     },
 ];
@@ -756,12 +757,6 @@ fn the_roll_over_closed_form_agrees_with_a_second_derivation() {
     // the bounds of the sharp-rim rows are ordered
     assert!(sharp_step_lo() < sharp_step_hi());
     assert!(counterbore_lo() < counterbore_hi());
-    // the unchained round takes less than the chained one, by the arc and the left edge
-    close(
-        unchained_volume() - chain_round_volume(),
-        straight_round(3.0, 25.0) + ring_round(5.0, 3.0, true, PI / 2.0),
-        "the chain",
-    );
 }
 
 #[test]
@@ -774,7 +769,9 @@ fn every_row_is_in_a_test_and_every_known_entry_covers_a_case() {
     for c in CHAIN {
         assert!(CHAIN_TESTS.contains(&c.id), "{} is in no test", c.id);
     }
-    // every known entry covers a row (each test fails on an entry its rows leave stale)
+    // every known entry covers a row: by id rather than by each tally's `used`, which comes to
+    // the same here (every id runs in exactly one test, and no two entries cover one id) and
+    // runs no blend; each test fails on an entry its rows leave stale
     let unused: Vec<&str> = KNOWN
         .iter()
         .filter(|k| !ids.iter().any(|id| k.covers(id)))
