@@ -263,7 +263,7 @@ const B15641: [f64; 2] = [-54.0, -90.0];
 
 /// #15641's arm, a hypothesis of the geometry the issue's reproduction comment describes for
 /// item 1 (a side 25 long running tangentially into a boss of radius 18, rounded at R28,
-/// which builds to R25; the ball's centre `−54 + √(46² − 3²)` across). The 5 thickness and
+/// which builds to R25 without the earlier foot round; the ball's centre `−54 + √(46² − 3²)` across). The 5 thickness and
 /// the spans of 72, 36 and 25 beyond that side are invented (the probe's seed). The arm, 5
 /// thick: the section `x ∈ [−72, 0], y ∈ [−65, −40]`, joined below by
 /// `x ∈ [−72, −36]` down to `y = −90` and the lower half of the circle of radius 18 about
@@ -708,7 +708,7 @@ fn chain24318() -> f64 {
 }
 
 /// Each edge of the chain is convex with an interior angle of at least 82° (the step against
-/// the round, 82.2° at `z = 29`; the others 90° or 135°), and a round in a wedge of at least
+/// the round, 82.2° at `z = 29`; the others 90°), and a round in a wedge of at least
 /// about 52° takes less than `r²` per length; the fold where the corner's ball touches the leaning
 /// side past the narrow round, and the chain's two other ends, each change it by at most
 /// `(2r)³`. Nothing is added.
