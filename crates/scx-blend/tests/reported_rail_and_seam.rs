@@ -1727,9 +1727,9 @@ fn the_rail_and_seam_closed_forms_agree_with_a_second_derivation() {
         }
     }
     // every bounded row's bounds are ordered
-    for s in PART_1 {
-        if let Expect::Bounds { lo, hi } = s.case.expect {
-            assert!(lo() < hi(), "{}: bounds out of order", s.case.id);
+    for c in cases() {
+        if let Expect::Bounds { lo, hi } = c.expect {
+            assert!(lo() < hi(), "{}: bounds out of order", c.id);
         }
     }
 }
