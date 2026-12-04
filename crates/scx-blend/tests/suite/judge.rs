@@ -381,14 +381,13 @@ fn refused_class(out: &Outcome) -> Verdict {
 
 /// I2 (with I1 on the body): `out` against `expect`. `Expect::Same` is judged by [`same`]
 /// against its reference, so here it asks only I1. A sized refusal where the truth is a
-/// refusal is judged by the size's bounds here and by [`named_size`] in [`judge_case`].
+/// refusal is judged by the size's bounds here and by [`named_size`] in [`table`].
 pub fn against_truth(out: &Outcome, expect: &Expect) -> Verdict {
     let tol = |x: f64| 1e-9 * x.abs().max(1.0);
     match (out, expect) {
-        (Outcome::Built { body, .. }, _) if sound(body).is_err() => Verdict::new(
-            Class::Defect,
-            format!("built, but {}", sound(body).err().unwrap_or_default()),
-        ),
+        (Outcome::Built { sound: Err(e), .. }, _) => {
+            Verdict::new(Class::Defect, format!("built, but {e}"))
+        }
         (Outcome::Built { volume, .. }, _) if !volume.is_finite() => {
             Verdict::new(Class::Defect, "built, but the volume does not measure")
         }
@@ -535,9 +534,14 @@ fn scaled_asks(asks: &[BlendAsk], k: f64) -> Result<Vec<BlendAsk>, String> {
 /// I4 on a sized refusal `out` of `asks` on `body`: with `s` the size it names and `a` the
 /// asked size of the ask holding its edge, (a) `0 < s < a` (`s > a` for `blend_too_small`);
 /// (b) every ask scaled by `s / a` (their ratios kept, as scx's `fits` means) builds and
-/// passes I1; (c) scaled one step past `s` (`max(2e-3 s, 1e3 · zone)` up, or down for a
-/// size too small) it does not build. scx finds the fit by building and stops within about
-/// `1e-3` of the open bound, hence `2e-3`. Returns `s`.
+/// passes I1; (c) scaled one step past `s` (`max(2e-3 s, 1e3 · zone)` up, or `2e-3 s` down
+/// for a size too small) it is refused again by the same name. scx finds the fit by building
+/// and stops within about `1e-3` of the open bound, hence `2e-3`. Returns `s`.
+///
+/// Every ask is scaled, as `Size::scale` and the plain `fits` mean. Some of scx's corner
+/// refusals find their fit with the other asks held (their own docs say which); a case of
+/// those may fail (b) or (c) here without scx being wrong, and its family says so in
+/// `KNOWN`. A law's size is not scaled: [`table`] does not run I4 on a law.
 ///
 /// # Errors
 ///
@@ -571,16 +575,27 @@ pub fn named_size(
         Ok(run(body, &scaled_asks(asks, size / a)?, opts))
     };
     match at(s)? {
-        Outcome::Built { body: b, .. } => {
-            sound(&b).map_err(|e| format!("built at the named {s}, but {e}"))?;
+        Outcome::Built { sound, .. } => {
+            sound.map_err(|e| format!("built at the named {s}, but {e}"))?;
         }
         other => return Err(format!("at the named {s}: {}", other.line())),
     }
-    let step = (2e-3 * s).max(1e3 * doc().resolution().zone().mm());
-    let next = if small { s - step } else { s + step };
+    // a size too small is a few zones at most: the step down is a share of it
+    let next = if small {
+        s * (1.0 - 2e-3)
+    } else {
+        s + (2e-3 * s).max(1e3 * doc().resolution().zone().mm())
+    };
     match at(next)? {
-        Outcome::Built { .. } => Err(format!("builds at {next}, past the named {s}")),
-        _ => Ok(s),
+        Outcome::Refused {
+            kind: ErrorKind::Refused,
+            name: n,
+            ..
+        } if n == *name => Ok(s),
+        other => Err(format!(
+            "past the named {s}, at {next}, not refused as {name}: {}",
+            other.line()
+        )),
     }
 }
 
@@ -824,56 +839,115 @@ fn run_prepared(p: &Prepared, altered: bool) -> (Option<(Brep, Vec<BlendAsk>)>, 
     (Some((body, a)), out)
 }
 
-/// The outcomes of a table's runs, kept so a reference runs once.
+/// The runs of a table, kept so a row that is also a reference runs once.
 #[derive(Default)]
-pub struct Runs {
-    by_key: BTreeMap<String, Outcome>,
+struct Runs {
+    /// Each row's own run by id: its altered body and asks, and the outcome.
+    rows: BTreeMap<&'static str, Ran>,
+    /// The unaltered runs, by what identifies them.
+    unaltered: BTreeMap<String, Outcome>,
 }
 
-/// Judges one prepared row into `tally`, `reference` giving the outcome of an
-/// `Expect::Same` row's reference.
+/// A row's body after its alterations with its asks (when set up), and the outcome.
+type Ran = (Option<(Brep, Vec<BlendAsk>)>, Outcome);
+
+impl Runs {
+    fn row(&mut self, p: &Prepared) -> Ran {
+        self.rows
+            .entry(p.id)
+            .or_insert_with(|| run_prepared(p, true))
+            .clone()
+    }
+
+    fn unaltered(&mut self, p: &Prepared) -> Outcome {
+        self.unaltered
+            .entry(p.unaltered.clone())
+            .or_insert_with(|| run_prepared(p, false).1)
+            .clone()
+    }
+}
+
+/// The verdict of an `Expect::Same` row: `out` against its reference `r` (plan I3).
+fn against_reference(r: &Outcome, out: &Outcome, expect: &Expect, tally: &mut Tally) -> Verdict {
+    let unjudged = |why: &str| Verdict::new(Class::NotJudged, format!("{why}: {}", r.line()));
+    match (r, out) {
+        (_, Outcome::SetUp(e)) => Verdict::new(Class::NotJudged, e.clone()),
+        (Outcome::Built { .. }, Outcome::Built { .. }) => {
+            let t = against_truth(out, expect);
+            if !t.class.passes() {
+                return t;
+            }
+            let s = same(r, out);
+            tally.count(Invariant::SplitSame, s.is_ok());
+            match s {
+                Ok(()) => t,
+                Err(e) => Verdict::new(Class::Differs, e),
+            }
+        }
+        (Outcome::Built { .. }, Outcome::Refused { kind, .. })
+            if !matches!(kind, ErrorKind::Defect | ErrorKind::Exhausted) =>
+        {
+            tally.count(Invariant::SplitSame, false);
+            Verdict::new(
+                Class::Differs,
+                format!("{}; the reference builds", out.line()),
+            )
+        }
+        (Outcome::Built { .. }, _) => refused_class(out),
+        (Outcome::Refused { .. }, Outcome::Refused { .. }) => {
+            let s = same(r, out);
+            tally.count(Invariant::SplitSame, s.is_ok());
+            match s {
+                Ok(()) => unjudged("refused as the reference is, which does not build"),
+                Err(e) => Verdict::new(Class::Differs, e),
+            }
+        }
+        (
+            Outcome::Refused {
+                kind: ErrorKind::Refused,
+                ..
+            },
+            Outcome::Built { .. },
+        ) => {
+            tally.count(Invariant::SplitSame, false);
+            let t = against_truth(out, expect);
+            if t.class.passes() {
+                Verdict::new(
+                    Class::Differs,
+                    format!("builds; the reference {}", r.line()),
+                )
+            } else {
+                t
+            }
+        }
+        (_, Outcome::Built { sound: Err(e), .. }) => {
+            Verdict::new(Class::Defect, format!("built, but {e}"))
+        }
+        _ => unjudged("the reference does not build"),
+    }
+}
+
+/// Judges one prepared row into `tally`; `reference` gives an `Expect::Same` row's
+/// reference outcome, `None` for an id not in the table.
 fn judge_prepared(
     p: &Prepared,
     runs: &mut Runs,
-    reference: impl FnOnce(&mut Runs, &'static str) -> Outcome,
+    reference: impl FnOnce(&mut Runs, &'static str) -> Option<Outcome>,
     tally: &mut Tally,
 ) {
-    let (ran, out) = run_prepared(p, true);
-    runs.by_key.insert(p.id.to_string(), out.clone());
-    if let Some(b) = out.body() {
-        tally.count(Invariant::Contract, sound(b).is_ok());
+    let (ran, out) = runs.row(p);
+    if let Outcome::Built { sound, .. } = &out {
+        tally.count(Invariant::Contract, sound.is_ok());
     }
     let mut v = match p.expect {
         Expect::Same { of } => {
-            let r = reference(runs, of);
-            match (&r, &out) {
-                (Outcome::Built { .. }, Outcome::Built { .. }) => {
-                    let t = against_truth(&out, &p.expect);
-                    if t.class.passes() {
-                        let s = same(&r, &out);
-                        tally.count(Invariant::SplitSame, s.is_ok());
-                        match s {
-                            Ok(()) => t,
-                            Err(e) => Verdict::new(Class::Differs, e),
-                        }
-                    } else {
-                        t
-                    }
-                }
-                (Outcome::Built { .. }, Outcome::Refused { kind, .. })
-                    if !matches!(kind, ErrorKind::Defect | ErrorKind::Exhausted) =>
-                {
-                    tally.count(Invariant::SplitSame, false);
-                    Verdict::new(
-                        Class::Differs,
-                        format!("{}; the reference builds", out.line()),
-                    )
-                }
-                (Outcome::Built { .. }, _) => refused_class(&out),
-                _ => Verdict::new(
-                    Class::NotJudged,
-                    format!("the reference {of} does not build: {}", r.line()),
-                ),
+            if let Some(r) = reference(runs, of) {
+                against_reference(&r, &out, &p.expect, tally)
+            } else {
+                tally
+                    .faults
+                    .push(format!("{}: no reference row {of} in the table", p.id));
+                Verdict::new(Class::NotJudged, format!("no row {of}"))
             }
         }
         expect => {
@@ -881,7 +955,9 @@ fn judge_prepared(
             if out.body().is_some() {
                 tally.count(Invariant::Truth, t.class.passes());
             }
-            if let (Some((b, a)), Outcome::Refused { fits: Some(_), .. }) = (&ran, &out) {
+            if let (Some((b, a)), Outcome::Refused { fits: Some(_), .. }) = (&ran, &out)
+                && !a.iter().any(|x| matches!(x.size, scx_blend::Size::Law(_)))
+            {
                 let n = named_size(b, a, &p.opts, &out);
                 tally.count(Invariant::NamedSize, n.is_ok());
                 if let Err(e) = n {
@@ -893,12 +969,7 @@ fn judge_prepared(
                 }
             }
             if !p.alters.is_empty() {
-                let r = runs
-                    .by_key
-                    .get(&p.unaltered)
-                    .cloned()
-                    .unwrap_or_else(|| run_prepared(p, false).1);
-                runs.by_key.insert(p.unaltered.clone(), r.clone());
+                let r = runs.unaltered(p);
                 if !matches!(r, Outcome::SetUp(_)) && !matches!(out, Outcome::SetUp(_)) {
                     let s = same(&r, &out);
                     tally.count(Invariant::SplitSame, s.is_ok());
@@ -938,7 +1009,8 @@ fn judge_prepared(
 }
 
 /// Runs the rows of `table` that `pick` takes, in order, into `tally`. An `Expect::Same`
-/// row's reference is looked up in the whole table (picked or not) and run once.
+/// row's reference is looked up in the whole table (picked or not) and each row runs once;
+/// a reference id the table does not hold is a fault of the tally.
 pub fn table(table: &[Case], pick: impl Fn(&Case) -> bool, tally: &mut Tally) {
     let mut runs = Runs::default();
     for c in table.iter().filter(|c| pick(c)) {
@@ -946,11 +1018,11 @@ pub fn table(table: &[Case], pick: impl Fn(&Case) -> bool, tally: &mut Tally) {
             &Prepared::from(c),
             &mut runs,
             |runs, of| {
-                reference_of(
-                    runs,
-                    of,
-                    table.iter().find(|r| r.id == of).map(Prepared::from),
-                )
+                if let Some(r) = runs.rows.get(of) {
+                    return Some(r.1.clone());
+                }
+                let r = table.iter().find(|r| r.id == of)?;
+                Some(runs.row(&Prepared::from(r)).1)
             },
             tally,
         );
@@ -965,26 +1037,13 @@ pub fn table_n(table: &[CaseN], pick: impl Fn(&CaseN) -> bool, tally: &mut Tally
             &Prepared::from(c),
             &mut runs,
             |runs, of| {
-                reference_of(
-                    runs,
-                    of,
-                    table.iter().find(|r| r.id == of).map(Prepared::from),
-                )
+                if let Some(r) = runs.rows.get(of) {
+                    return Some(r.1.clone());
+                }
+                let r = table.iter().find(|r| r.id == of)?;
+                Some(runs.row(&Prepared::from(r)).1)
             },
             tally,
         );
     }
-}
-
-/// The outcome of the reference row `of`, run once.
-fn reference_of(runs: &mut Runs, of: &'static str, row: Option<Prepared>) -> Outcome {
-    if let Some(o) = runs.by_key.get(of) {
-        return o.clone();
-    }
-    let o = match row {
-        Some(p) => run_prepared(&p, true).1,
-        None => Outcome::SetUp(format!("no row {of} in the table")),
-    };
-    runs.by_key.insert(of.to_string(), o.clone());
-    o
 }

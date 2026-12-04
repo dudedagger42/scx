@@ -152,7 +152,10 @@ fn pseudo_angle(u: f64, v: f64) -> f64 {
 fn clip(faces: &[Poly], n: [f64; 3], c: f64) -> Vec<Poly> {
     let mut out = Vec::new();
     let mut cap: Vec<[f64; 3]> = Vec::new();
+    // a face lying on the plane is the cap already: another would count it twice
+    let mut on_plane = false;
     for f in faces {
+        on_plane |= f.iter().all(|&p| dot(n, p) - c == 0.0);
         let mut kept: Poly = Vec::new();
         let k = f.len();
         for i in 0..k {
@@ -178,13 +181,13 @@ fn clip(faces: &[Poly], n: [f64; 3], c: f64) -> Vec<Poly> {
             out.push(kept);
         }
     }
-    if cap.len() >= 3 {
+    if cap.len() >= 3 && !on_plane {
         let m = cap.len() as f64;
         let mid = cap.iter().fold([0.0; 3], |s, p| {
             [s[0] + p[0] / m, s[1] + p[1] / m, s[2] + p[2] / m]
         });
         // a basis (u, v) of the plane with u × v along n: counter-clockwise seen from outside
-        let a = if n[0].abs() < 0.9 {
+        let a = if n[0].abs() < 0.9 * dot(n, n).sqrt() {
             [1.0, 0.0, 0.0]
         } else {
             [0.0, 1.0, 0.0]
@@ -242,7 +245,7 @@ fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
             dp = nf * (x * p1 - p0) / (x * x - 1.0);
             let step = p1 / dp;
             x -= step;
-            if step.abs() <= 1e-17 {
+            if step.abs() <= 4e-16 {
                 break;
             }
         }
@@ -252,7 +255,7 @@ fn gauss_legendre(n: usize) -> Vec<(f64, f64)> {
 }
 
 /// `∫ f` over `[a, b]` by 20-point Gauss-Legendre panels, the panel count doubled until two
-/// estimates agree to `1e-13` relative (at most 4096 panels). For a truth that is a
+/// estimates agree to `1e-13` of `∫ |f|` (at most 4096 panels). For a truth that is a
 /// one-dimensional integral of an exact section area.
 ///
 /// # Panics
@@ -262,20 +265,23 @@ pub fn integral(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
     let rule = gauss_legendre(20);
     let on = |panels: usize| {
         let h = (b - a) / panels as f64;
-        let mut s = 0.0;
+        let (mut s, mut mag) = (0.0, 0.0);
         for k in 0..panels {
             let mid = a + h * (k as f64 + 0.5);
             for &(x, w) in &rule {
-                s += w * f(mid + 0.5 * h * x);
+                let y = w * f(mid + 0.5 * h * x);
+                s += y;
+                mag += y.abs();
             }
         }
-        s * 0.5 * h
+        (s * 0.5 * h, mag * 0.5 * h.abs())
     };
-    let mut last = on(1);
+    let mut last = on(1).0;
     let mut panels = 2;
     while panels <= 4096 {
-        let now = on(panels);
-        if (now - last).abs() <= 1e-13 * now.abs().max(f64::MIN_POSITIVE) {
+        let (now, mag) = on(panels);
+        // relative to ∫|f|, so an integral of zero settles too
+        if (now - last).abs() <= 1e-13 * mag.max(f64::MIN_POSITIVE) {
             return now;
         }
         last = now;

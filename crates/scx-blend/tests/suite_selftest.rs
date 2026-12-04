@@ -27,15 +27,15 @@ use scx_testkit::relations::Known;
 use crate::suite::alter::{Alter, apply, cut_edge, split_by_plane, turn};
 use crate::suite::bodies::{Base, Build, base, block_at};
 use crate::suite::judge::{
-    Case, CaseN, Class, Expect, Invariant, Tally, Verdict, malformed, named_size, sound, table,
-    table_n,
+    Case, CaseN, Class, Expect, Invariant, Tally, Verdict, malformed, named_size, same, sound,
+    table, table_n,
 };
 use crate::suite::run::{
     Kind, Outcome, asks, chain, edge_at, healed, run, try_edge_at, try_face_at, vol, with_cx,
 };
 use crate::suite::truth::{
-    ball_corner, chamfer_facet3, chamfer_mitre3, convex_volume, integral, ring_chamfer, ring_round,
-    spandrel, straight_chamfer, straight_round,
+    ball_corner, chamfer_facet3, chamfer_mitre3, convex_volume, integral, mitre_turn, ring_chamfer,
+    ring_round, spandrel, straight_chamfer, straight_round,
 };
 
 const TOP: [f64; 3] = [20.0, 15.0, 20.0];
@@ -98,6 +98,16 @@ const BLOCK: [([f64; 3], f64); 6] = [
 fn the_convex_clip_agrees_with_the_chamfer_corner_forms() {
     let bound = [[-1.0; 3], [41.0, 31.0, 21.0]];
     close(convex_volume(&BLOCK, bound), 24000.0, 1e-14);
+    // planes on the bound's own faces, and a plane given twice, count once
+    close(
+        convex_volume(&BLOCK, [[0.0; 3], [40.0, 30.0, 20.0]]),
+        24000.0,
+        1e-14,
+    );
+    let mut twice = BLOCK.to_vec();
+    twice.extend(BLOCK);
+    twice.push(([0.0, 0.0, 0.5], 10.0));
+    close(convex_volume(&twice, bound), 24000.0, 1e-14);
     // the unit tetrahedron x, y, z >= 0, x + y + z <= 1
     let tet = [
         ([-1.0, 0.0, 0.0], 0.0),
@@ -140,6 +150,19 @@ fn the_integral_meets_integrals_known_in_closed_form() {
         },
         1e-13,
     );
+    // the mitred turn's overlap: two prisms of the spandrel over the corner cell, less what
+    // the mitre takes there, each side `∫₀^r s (r − √(r² − s²)) ds`
+    let r = 4.0;
+    // with s = r sin t, so the root's kink at s = r goes
+    let side = integral(
+        |t| {
+            let (sn, cs) = scx_num::fmath::sin_cos(t);
+            r * sn * (r - r * cs) * r * cs
+        },
+        0.0,
+        PI / 2.0,
+    );
+    close(mitre_turn(r), 2.0 * spandrel(r) * r - 2.0 * side, 1e-13);
     // a linear radius law r(x) = s (0.75 + 0.5 x / 40) along 40: ∫ r² = 40 s² · 49/48
     let s = 4.0;
     let r = |x: f64| s * (0.75 + 0.5 * x / 40.0);
@@ -273,6 +296,8 @@ fn split_faces_takes_square_slanted_and_axial_plane_cuts_on_a_cylinder() {
     .unwrap()
     .body;
     assert_eq!(both.faces().len(), 7);
+    close(vol(&both).unwrap(), 4500.0 * PI, 1e-13);
+    sound(&both).unwrap();
     assert_eq!(healed(&both).unwrap().faces().len(), 3);
     let one_by_one = apply(
         &cyl,
@@ -300,6 +325,8 @@ fn split_faces_takes_square_slanted_and_axial_plane_cuts_on_a_cylinder() {
     )
     .unwrap();
     assert_eq!(b.faces().len(), flat.faces().len() + 1);
+    close(vol(&b).unwrap(), Base::FlatCyl.volume(), 1e-13);
+    sound(&b).unwrap();
 }
 
 #[test]
@@ -308,9 +335,12 @@ fn edge_cuts_and_seam_turns_keep_the_solid() {
     let cut = cut_edge(&bx, [20.0, 0.0, 20.0], [15.0, 0.0, 20.0]).unwrap();
     assert_eq!(cut.edges().len(), 13);
     close(vol(&cut).unwrap(), 24000.0, 1e-13);
+    sound(&cut).unwrap();
     let cyl = base(Base::CylRim, Build::Direct).unwrap();
     let rim = cut_edge(&cyl, [0.0, 15.0, 20.0], [-15.0, 0.0, 20.0]).unwrap();
     assert_eq!(rim.edges().len(), cyl.edges().len() + 1);
+    close(vol(&rim).unwrap(), 4500.0 * PI, 1e-13);
+    sound(&rim).unwrap();
     let turned = turn(&cyl, [0.0, 15.0, 6.0], 0.3125).unwrap();
     close(vol(&turned).unwrap(), 4500.0 * PI, 1e-13);
     sound(&turned).unwrap();
@@ -434,14 +464,116 @@ const CASES: &[Case] = &[
         },
     )
     .quick(),
+    // a deliberately wrong face count
+    Case::new(
+        "box-none-round-wrong-faces",
+        Base::Box,
+        &[],
+        &FRONT,
+        Kind::Round,
+        4.0,
+        Expect::Volume {
+            mm3: box_round,
+            faces: 8,
+        },
+    )
+    .quick(),
+    // a deliberately different body against its reference: the judge must see it differ
+    Case::new(
+        "box-none-round-4.5",
+        Base::Box,
+        &[],
+        &FRONT,
+        Kind::Round,
+        4.5,
+        Expect::Same {
+            of: "box-none-round",
+        },
+    )
+    .quick(),
+    // the other kinds, through scx: two distances (4 along the top, 2.5 down the front),
+    // a G2 round inside the square prism's bounds, a linear law
+    Case::new(
+        "box-none-chamfer2",
+        Base::Box,
+        &[],
+        &FRONT,
+        Kind::Chamfer2 {
+            second: 0.625,
+            along: [0.0, 1.0, 0.0],
+        },
+        4.0,
+        Expect::Volume {
+            mm3: box_chamfer2,
+            faces: 7,
+        },
+    ),
+    Case::new(
+        "box-none-g2",
+        Base::Box,
+        &[],
+        &FRONT,
+        Kind::G2,
+        4.0,
+        Expect::Bounds {
+            lo: box_less_prism,
+            hi: box_volume,
+        },
+    ),
+    Case::new(
+        "box-none-law",
+        Base::Box,
+        &[],
+        &FRONT,
+        Kind::Law {
+            from: 0.75,
+            to: 1.25,
+        },
+        4.0,
+        Expect::Volume {
+            mm3: box_law,
+            faces: 7,
+        },
+    ),
 ];
 
-/// The deliberate miss of [`CASES`].
-const KNOWN: &[Known] = &[Known {
-    case: "box-none-round-wrong-truth",
-    cause: "wrong: the truth is off by one on purpose, volume off by -4.2e-5",
-    row: "selftest/box-none-round",
-}];
+fn box_chamfer2() -> f64 {
+    24000.0 - straight_chamfer(4.0, 2.5, 40.0)
+}
+
+fn box_volume() -> f64 {
+    24000.0
+}
+
+fn box_less_prism() -> f64 {
+    24000.0 - 16.0 * 40.0
+}
+
+/// A linear law between square planes: each section is the spandrel of its local radius,
+/// `r(x) = 4 (0.75 + 0.5 x / 40)`, so `(1 − π/4) ∫ r²`.
+fn box_law() -> f64 {
+    let r = |x: f64| 4.0 * (0.75 + 0.5 * x / 40.0);
+    24000.0 - (1.0 - PI / 4.0) * integral(|x| r(x) * r(x), 0.0, 40.0)
+}
+
+/// The deliberate misses of [`CASES`].
+const KNOWN: &[Known] = &[
+    Known {
+        case: "box-none-round-wrong-truth",
+        cause: "wrong: the truth is off by one on purpose, volume off by -4.2e-5",
+        row: "selftest/box-none-round",
+    },
+    Known {
+        case: "box-none-round-wrong-faces",
+        cause: "wrong: the face count is off by one on purpose, volume off by 0",
+        row: "selftest/box-none-round",
+    },
+    Known {
+        case: "box-none-round-4.5",
+        cause: "differs from unsplit: a larger round on purpose",
+        row: "selftest/box-none-round",
+    },
+];
 
 #[test]
 fn the_judges_pass_a_right_body_and_see_a_wrong_truth() {
@@ -450,9 +582,10 @@ fn the_judges_pass_a_right_body_and_see_a_wrong_truth() {
     let report = tally.report("selftest, box");
     println!("{report}");
     assert!(tally.clean(), "{report}");
-    assert_eq!(tally.by_class.get(&Class::Right), Some(&4), "{report}");
-    assert_eq!(tally.by_class.get(&Class::Wrong), Some(&1), "{report}");
-    assert_eq!(tally.sweep.known.len(), 1, "{report}");
+    assert_eq!(tally.by_class.get(&Class::Right), Some(&7), "{report}");
+    assert_eq!(tally.by_class.get(&Class::Wrong), Some(&2), "{report}");
+    assert_eq!(tally.by_class.get(&Class::Differs), Some(&1), "{report}");
+    assert_eq!(tally.sweep.known.len(), 3, "{report}");
     for inv in [
         Invariant::Contract,
         Invariant::Truth,
@@ -462,8 +595,11 @@ fn the_judges_pass_a_right_body_and_see_a_wrong_truth() {
     ] {
         let (held, checked) = tally.invariants[&inv];
         assert!(checked > 0, "{inv:?} never ran: {report}");
-        if inv != Invariant::Truth {
-            assert_eq!(held, checked, "{inv:?}: {report}");
+        match inv {
+            // the two deliberate misses, and the deliberately different body
+            Invariant::Truth => assert_eq!(held + 2, checked, "{report}"),
+            Invariant::SplitSame => assert_eq!(held + 1, checked, "{report}"),
+            _ => assert_eq!(held, checked, "{inv:?}: {report}"),
         }
     }
 }
@@ -542,6 +678,40 @@ fn a_sized_refusal_is_put_through_the_named_size_check() {
         error,
     };
     assert!(named_size(&b, &a, &BlendOptions::default(), &claimed).is_err());
+    // I3 sees refusals that name another size or another error, and a body against a
+    // refusal
+    let real = run(&b, &a, &BlendOptions::default());
+    assert!(same(&real, &real).is_ok());
+    assert!(same(&real, &claimed).is_err());
+    let Outcome::Refused {
+        kind,
+        row,
+        fits,
+        edge,
+        text,
+        error,
+        ..
+    } = real.clone()
+    else {
+        panic!("refused above");
+    };
+    let renamed = Outcome::Refused {
+        kind,
+        name: "blend_other",
+        row,
+        fits,
+        edge,
+        text,
+        error,
+    };
+    assert!(same(&real, &renamed).is_err());
+    let built = run(
+        &b,
+        &asks(&b, &[[15.0, 0.0, 10.0]], Kind::Chamfer, 0.5).unwrap(),
+        &BlendOptions::default(),
+    );
+    assert!(built.body().is_some());
+    assert!(same(&built, &real).is_err() && same(&real, &built).is_err());
 }
 
 const STALE: &[Known] = &[Known {
@@ -595,5 +765,5 @@ fn the_tally_fails_on_a_stale_or_class_changed_known_entry() {
     assert!(!t.clean());
     assert!(BAD.iter().all(|k| malformed(k).is_some()));
     assert!(malformed(&KNOWN[0]).is_none());
-    assert_eq!(Tally::new(KNOWN).unused(), ["box-none-round-wrong-truth"]);
+    assert_eq!(Tally::new(KNOWN).unused().len(), KNOWN.len());
 }

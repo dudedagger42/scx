@@ -24,7 +24,9 @@
 //! adds; a `wrong:` cause gives the measured volume error (`volume off by ...`). A `row` is
 //! `<family>/<recipe id>` (`S/box-2strips`): the suite's own family and recipe, not a scx
 //! plan row. [`judge::Tally::new`] fails a malformed entry; a pass on a known case is stale;
-//! a known case that changes class is a new break.
+//! a known case that changes class is a new break. An entry that covers no case is not a
+//! failure of one test (a family's tests each run a slice of its table): each family asserts
+//! [`judge::Tally::unused`] over all its tallies, in a guard test of its own.
 //!
 //! **Settled by `suite_selftest` at the commit above** (plan 2.2 and 3.1):
 //!

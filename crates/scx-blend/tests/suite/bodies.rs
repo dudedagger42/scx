@@ -161,7 +161,9 @@ pub fn combine(a: &Brep, b: &Brep, op: BooleanOp) -> Result<Brep, String> {
 }
 
 /// The base `b` built `how`, its volume checked against [`Base::volume`] to `1e-12`
-/// relative. A base with no second build gives its one build for [`Build::Joined`].
+/// relative. A base with no second build of its own gives its one build for
+/// [`Build::Joined`], except [`Base::Chain`] and nothing else built on [`Base::Box`]: the chain
+/// is rounded on the joined box.
 ///
 /// # Errors
 ///

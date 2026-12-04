@@ -203,16 +203,20 @@ pub enum Kind {
     Round,
     /// `Chamfer::Equal` with `Section::Chord`.
     Chamfer,
-    /// `Chamfer::Distances`: the size along the run's first edge's lower-id face, `second`
-    /// (a share of the size) along the other.
+    /// `Chamfer::Distances`: the size along each edge's face that lies in the direction
+    /// `along` from the edge, `second` (a share of the size) along the other. scx takes one
+    /// `along` face per ask, so the edges are asked in groups by that face.
     Chamfer2 {
         /// The second distance as a share of the size.
         second: f64,
+        /// A direction from the edges into the face the first distance is on.
+        along: [f64; 3],
     },
     /// `Size::Radius` with `Section::Smooth` of order G2 and the default fullness.
     G2,
     /// A linear radius law (cross-section round) from `from` to `to` times the size, from the
-    /// run's first vertex.
+    /// run's first vertex: of the run's two ends, the least by (x, y, z), so the law does not
+    /// turn with an edge's orientation or ids.
     Law {
         /// The share of the size at the run's first vertex.
         from: f64,
@@ -234,11 +238,62 @@ impl Kind {
     }
 }
 
-/// The lower-id face along `edge`: the face a two-distance chamfer's first distance is on.
-fn first_face(body: &Brep, edge: EdgeId) -> Result<FaceId, String> {
-    body.edge(edge)
-        .and_then(|e| e.fins().map(|f| f.face).min())
-        .ok_or_else(|| format!("edge {edge:?} bounds no face"))
+/// The face of `edge` that lies in the direction `dir` from its middle: of its faces, the
+/// one nearest the point `1e-3` mm that way.
+fn face_toward(body: &Brep, edge: EdgeId, dir: [f64; 3]) -> Result<FaceId, String> {
+    let e = body.edge(edge).ok_or("edge gone")?;
+    let EdgeShape::Curve { curve, interval } = e.shape() else {
+        return Err("a collapsed edge".into());
+    };
+    let d = unit(Vec3::new(dir[0], dir[1], dir[2])) * 1e-3;
+    let q = curve.point(interval.mid()) + d;
+    let mine: Vec<FaceId> = e.fins().map(|f| f.face).collect();
+    let near = pick_at(
+        body,
+        &[q],
+        EntityKind::Face,
+        mm(1e-2),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .map_err(|x| format!("pick: {x:?}"))?;
+    near.into_iter()
+        .flatten()
+        .find_map(|p| match p.entity {
+            Entity::Face(f) if mine.contains(&f) => Some(f),
+            _ => None,
+        })
+        .ok_or_else(|| format!("no face of edge {edge:?} along {dir:?}"))
+}
+
+/// The first vertex of the run `edges`: of its ends (vertices one edge of the run ends at),
+/// the least by (x, y, z); a closed run's first edge's start.
+fn run_start(body: &Brep, edges: &[EdgeId]) -> Result<VertexId, String> {
+    let mut count: std::collections::BTreeMap<VertexId, usize> = std::collections::BTreeMap::new();
+    for &e in edges {
+        for v in body.edge(e).ok_or("edge gone")?.ends() {
+            *count.entry(v).or_default() += 1;
+        }
+    }
+    let key = |v: VertexId| body.vertex(v).map(scx_brep::Vertex::point);
+    let ends = count
+        .into_iter()
+        .filter(|&(_, n)| n == 1)
+        .filter_map(|(v, _)| key(v).map(|p| (v, p)))
+        .min_by(|a, b| {
+            a.1.x
+                .total_cmp(&b.1.x)
+                .then(a.1.y.total_cmp(&b.1.y))
+                .then(a.1.z.total_cmp(&b.1.z))
+        });
+    match ends {
+        Some((v, _)) => Ok(v),
+        None => edges
+            .first()
+            .and_then(|&e| body.edge(e))
+            .map(|e| e.ends()[0])
+            .ok_or_else(|| "an empty run".into()),
+    }
 }
 
 /// The ask of `kind` at `size` on the run `edges`.
@@ -251,11 +306,11 @@ pub fn ask_of(body: &Brep, edges: Vec<EdgeId>, kind: Kind, size: f64) -> Result<
     let (size, section) = match kind {
         Kind::Round => (Size::Radius(mm(size)), Section::Circle),
         Kind::Chamfer => (Size::Chamfer(Chamfer::Equal(mm(size))), Section::Chord),
-        Kind::Chamfer2 { second } => (
+        Kind::Chamfer2 { second, along } => (
             Size::Chamfer(Chamfer::Distances {
                 first: mm(size),
                 second: mm(size * second),
-                along: first_face(body, first)?,
+                along: face_toward(body, first, along)?,
             }),
             Section::Chord,
         ),
@@ -267,15 +322,7 @@ pub fn ask_of(body: &Brep, edges: Vec<EdgeId>, kind: Kind, size: f64) -> Result<
             },
         ),
         Kind::Law { from, to } => {
-            let [a, b] = body
-                .edge(first)
-                .map(scx_brep::Edge::ends)
-                .ok_or("the run's first edge is gone")?;
-            // the run's first vertex: the end of its first edge that the second does not share
-            let v0 = match edges.get(1).and_then(|&next| body.edge(next)) {
-                Some(n) if n.ends().contains(&a) => b,
-                _ => a,
-            };
+            let v0 = run_start(body, &edges)?;
             let law = EdgeLaw::new(
                 Measure::Radius,
                 LawRound::CrossSection,
@@ -294,7 +341,9 @@ pub fn ask_of(body: &Brep, edges: Vec<EdgeId>, kind: Kind, size: f64) -> Result<
 }
 
 /// One ask of `kind` at `size` on every picked edge and its smooth run ([`chain`]), each
-/// edge once, in pick then run order. A law takes one run only.
+/// edge once, in pick then run order. A law takes one run only. A two-distance chamfer is
+/// one ask per face its first distance is on (scx takes one such face per ask), in order of
+/// each group's first edge.
 ///
 /// # Errors
 ///
@@ -322,6 +371,20 @@ pub fn asks(
     }
     if runs > 1 && matches!(kind, Kind::Law { .. }) {
         return Err(format!("a law over {runs} runs"));
+    }
+    if let Kind::Chamfer2 { along, .. } = kind {
+        let mut groups: Vec<(FaceId, Vec<EdgeId>)> = Vec::new();
+        for e in edges {
+            let f = face_toward(body, e, along)?;
+            match groups.iter_mut().find(|g| g.0 == f) {
+                Some(g) => g.1.push(e),
+                None => groups.push((f, vec![e])),
+            }
+        }
+        return groups
+            .into_iter()
+            .map(|(_, es)| ask_of(body, es, kind, size))
+            .collect();
     }
     Ok(vec![ask_of(body, edges, kind, size)?])
 }
@@ -376,6 +439,8 @@ pub enum Outcome {
         fills: usize,
         /// The work spent, in budget units (`Report::work`).
         work: u64,
+        /// I1 on the body ([`super::judge::sound`]), run once.
+        sound: Result<(), String>,
     },
     /// Refused, by scx's error.
     Refused {
@@ -499,6 +564,7 @@ pub fn outcome(r: Result<Blended, InsertError>) -> Outcome {
             let volume = vol(&body).unwrap_or(f64::NAN);
             let faces = body.faces().len();
             let healed_faces = healed(&body).ok().map(|h| h.faces().len());
+            let sound = super::judge::sound(&body);
             Outcome::Built {
                 volume,
                 faces,
@@ -506,6 +572,7 @@ pub fn outcome(r: Result<Blended, InsertError>) -> Outcome {
                 made: b.made.len(),
                 fills: b.fills.len(),
                 work: b.done.report.work,
+                sound,
                 body,
             }
         }
