@@ -373,9 +373,10 @@ const CORNERS: &[CaseN] = &[
     ),
 ];
 
-/// The rows of this family as a table, for the report and the sweep. The checks run by hand
-/// (the foot past 3, the corners with the others held, the wall at its fit) are not rows of
-/// a table; [`tallies`] runs them.
+/// The rows of this family as a table, for the every-sized-refusal sweep and the report's
+/// guard that every family is listed. The report itself reads [`tallies`] for family Z: it
+/// runs these rows with their `KNOWN` lists and the checks that are not rows of a table (the
+/// foot past 3, the corners held, the wall at its fit).
 pub(crate) fn cases() -> Vec<&'static CaseN> {
     SIZES.iter().chain(FEET_FLAT).chain(CORNERS).collect()
 }
@@ -568,8 +569,8 @@ fn other_class(out: &Outcome) -> Verdict {
 /// The foot of `kind` at 3 (its [`FEET_FLAT`] row's closed form) and at 4.5, 6 and 9
 /// (module doc): each of those builds within its bounds, or is refused naming one fit for
 /// all, at least 3.99, that meets I4; and nothing builds at a size larger than one that
-/// gives no body (the smaller row is then `refused, buildable`, or keeps `defect:` or
-/// `exhausted:` with the larger size named).
+/// gives no body (a smaller refusal is then `refused, buildable`; any other class keeps its
+/// own, scx's error kind, with the larger size named in its reason).
 fn feet(kind: Kind, tally: &mut Tally) {
     const FOOT_SIZES: [(f64, &str); 4] = [(3.0, "3"), (4.5, "4.5"), (6.0, "6"), (9.0, "9")];
     let body = plate_and_boss().unwrap();
@@ -607,18 +608,20 @@ fn feet(kind: Kind, tally: &mut Tally) {
                 let mut v = against_truth(out, &row.expect);
                 if out.body().is_some() {
                     tally.count(Invariant::Truth, v.class.passes());
-                } else if built_max > size
-                    && matches!(v.class, Class::Unsupported | Class::RefusedNoSize)
-                {
-                    v.class = Class::RefusedBuildable;
+                } else if built_max > size {
+                    if v.class == Class::RefusedNoSize {
+                        v.class = Class::RefusedBuildable;
+                    }
                     v.why = format!("{}; {built_max} builds", v.why);
                 }
                 v
             }
             Outcome::Built { sound: Err(e), .. } => {
+                tally.count(Invariant::Truth, false);
                 Verdict::new(Class::Defect, format!("built, but {e}"))
             }
             Outcome::Built { volume, .. } if !volume.is_finite() => {
+                tally.count(Invariant::Truth, false);
                 Verdict::new(Class::Defect, "built, but the volume does not measure")
             }
             Outcome::Built { volume, .. } => {
@@ -677,7 +680,7 @@ fn feet(kind: Kind, tally: &mut Tally) {
             other if built_max > size => {
                 // larger built while smaller not: what this row gives is out of order
                 let mut v = other_class(other);
-                if matches!(v.class, Class::Unsupported | Class::RefusedNoSize) {
+                if v.class == Class::RefusedNoSize {
                     v.class = Class::RefusedBuildable;
                 }
                 v.why = format!("{}; {built_max} builds", v.why);
@@ -800,8 +803,8 @@ fn corner_held(c: &CaseN, tally: &mut Tally) {
             edge,
             ..
         } => {
+            // a control of the helper against scx's meaning, not counted as I4
             let n = named_size_held(&body, &a, &opts, &out);
-            tally.count(Invariant::NamedSize, n.is_ok());
             if *edge != Some(third) {
                 Verdict::new(Class::RefusedWrongSize, "names another edge than the third")
             } else if *s <= at_least() || *s >= at_most() {
@@ -847,8 +850,8 @@ fn three_chamfers_at_a_corner_name_the_third_edge_and_the_size_that_closes_it() 
 }
 
 /// Every check of this family but the sweep, each with its own `KNOWN`, as its tests run
-/// them: for the hand-over report, which needs the checks [`cases`] leaves out (the foot
-/// past 3, the corners held, the wall at its fit).
+/// them: what the hand-over report reads for family Z, in place of running [`cases`] (which
+/// would count these rows twice and without their `KNOWN`).
 #[allow(dead_code, reason = "read by the suite's report (SX-27)")]
 pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
     vec![
@@ -926,7 +929,7 @@ impl Row {
 #[test]
 fn every_sized_refusal_of_the_family_tables_names_a_size_that_builds() {
     let mut tally = Tally::new(KNOWN_SWEEP);
-    let (mut plain, mut laws) = (0, 0);
+    let mut plain = 0;
     for &(family, table) in SWEEP {
         for c in table() {
             let id = format!("{family}/{}", c.id());
@@ -942,8 +945,13 @@ fn every_sized_refusal_of_the_family_tables_names_a_size_that_builds() {
                 continue;
             }
             if a.iter().any(|x| matches!(x.size, scx_blend::Size::Law(_))) {
-                // a law's size is not scaled (judge::named_size)
-                laws += 1;
+                tally.judge(
+                    &id,
+                    Verdict::new(
+                        Class::NotJudged,
+                        "a law's size is not scaled (judge::named_size)",
+                    ),
+                );
                 continue;
             }
             let n = named_size(&body, &a, &opts, &out);
@@ -955,8 +963,6 @@ fn every_sized_refusal_of_the_family_tables_names_a_size_that_builds() {
             tally.judge(&id, v);
         }
     }
-    println!(
-        "every sized refusal: {plain} cases gave no sized refusal, {laws} sized refusals of a law not scaled"
-    );
+    println!("every sized refusal: {plain} cases gave no sized refusal");
     finish(&tally, "named size: every sized refusal");
 }
