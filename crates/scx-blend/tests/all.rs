@@ -79,6 +79,7 @@ mod side_edge_turn;
 mod size;
 mod slant_rim;
 mod spindle_round;
+mod split_edges_and_seams;
 mod sub_reach;
 mod suite;
 mod suite_selftest;
