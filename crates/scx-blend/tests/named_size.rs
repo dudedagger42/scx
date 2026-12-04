@@ -892,10 +892,12 @@ pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
 /// through [`ones`] or [`many`] as it does, for example
 /// `("S", || ones(crate::split_rows::cases()))` (SX-27 checks the list is whole). It runs
 /// every case of the wide tables (S, A) again, so its test is in CI's slow tier. Family C's
-/// chamfer corners (`corner_chamfers_and_apexes.rs`) give no `cases()` yet and are not in it.
+/// rounds are in; its chamfer corners (`corner_chamfers_and_apexes.rs`) give no `cases()`
+/// yet and are not.
 const SWEEP: &[(&str, Table)] = &[
     ("S", || ones(crate::split_rows::cases())),
     ("A", || many(crate::split_axes::cases())),
+    ("C", || many(crate::corner_rounds::cases())),
     ("Z", || many(cases())),
 ];
 
