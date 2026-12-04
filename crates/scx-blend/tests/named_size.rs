@@ -338,7 +338,8 @@ const C123: &[(&[[f64; 3]], Kind, f64)] = &[
     (&[CORNER[2]], Kind::Chamfer, 3.0),
 ];
 
-/// The corner rows: the third chamfer is too wide while it is under the other two together.
+/// The corner rows: the third chamfer fits only while it is under the other two together;
+/// asked 3 it is too wide.
 const CORNERS: &[CaseN] = &[
     row(
         "corner-chamfers-1-1-3-mitre",
@@ -486,6 +487,9 @@ fn wall_at_fit(kind: Kind, tally: &mut Tally) {
                     Kind::Chamfer => 2.0 * straight_chamfer(s, s, 30.0),
                     _ => 2.0 * straight_round(s, 30.0),
                 };
+            if let Outcome::Built { sound, .. } = &at {
+                tally.count(Invariant::Contract, sound.is_ok());
+            }
             match at {
                 Outcome::Built { sound: Err(e), .. } => {
                     Verdict::new(Class::Defect, format!("built at {s}, but {e}"))
@@ -550,7 +554,8 @@ fn other_class(out: &Outcome) -> Verdict {
 
 /// The foot of `kind` at 4.5, 6 and 9 (module doc): each builds within its bounds, or is
 /// refused naming one fit for all, at least 3.99, that meets I4; and nothing builds at a size
-/// larger than one refused.
+/// larger than one refused (the smaller row is then `refused, buildable`). Size 3's order is
+/// its own `Volume` row's: a refusal there is `refused, buildable` already.
 fn feet(kind: Kind, tally: &mut Tally) {
     const FOOT_SIZES: [(f64, &str); 3] = [(4.5, "4.5"), (6.0, "6"), (9.0, "9")];
     let body = plate_and_boss().unwrap();
@@ -573,13 +578,6 @@ fn feet(kind: Kind, tally: &mut Tally) {
         .filter(|(_, r)| r.2.body().is_some())
         .map(|(s, _)| s.0)
         .fold(0.0, f64::max);
-    // the least listed size that gives no body: a larger one that builds is out of order
-    let least_unbuilt = FOOT_SIZES
-        .iter()
-        .zip(&ran)
-        .filter(|(_, r)| r.2.body().is_none() && !matches!(r.2, Outcome::SetUp(_)))
-        .map(|(s, _)| s.0)
-        .fold(f64::INFINITY, f64::min);
     let first_fit = ran.iter().find_map(|r| match r.2 {
         Outcome::Refused { fits: Some(s), .. } => Some(s),
         _ => None,
@@ -592,10 +590,6 @@ fn feet(kind: Kind, tally: &mut Tally) {
             Outcome::Built { volume, .. } if !volume.is_finite() => {
                 Verdict::new(Class::Defect, "built, but the volume does not measure")
             }
-            Outcome::Built { .. } if least_unbuilt < size => Verdict::new(
-                Class::Defect,
-                format!("builds at {size} where {least_unbuilt} gives no body"),
-            ),
             Outcome::Built { volume, .. } => {
                 let (lo, hi) = foot_bounds(kind, size);
                 let tol = 1e-9 * hi;
@@ -631,19 +625,32 @@ fn feet(kind: Kind, tally: &mut Tally) {
                     )
                 } else if let Err(e) = n {
                     Verdict::new(Class::RefusedWrongSize, e)
-                } else if *s < 3.99 || *s < built_max * (1.0 - 1e-3) {
+                } else if *s < 3.99 {
+                    Verdict::new(Class::RefusedWrongSize, format!("names {s}, under 3.99"))
+                } else if *s < built_max * (1.0 - 1e-3) {
                     Verdict::new(
                         Class::RefusedWrongSize,
-                        format!("names {s}, under 3.99 or under the {built_max} that builds"),
+                        format!("names {s}, under the {built_max} that builds"),
                     )
-                } else if first_fit.is_some_and(|f| (f - s).abs() > 1e-6 * s) {
+                } else if let Some(f) = first_fit.filter(|f| (f - s).abs() > 2e-3 * s) {
+                    // scx finds a fit by bisection over a bracket that depends on the size
+                    // asked, to about 1e-3 below the bound: the same fit within I4's step
                     Verdict::new(
                         Class::RefusedWrongSize,
-                        format!("names {s}, a smaller size named {first_fit:?}"),
+                        format!("names {s}, a smaller size named {f}"),
                     )
                 } else {
                     Verdict::new(Class::RefusedRight, format!("names {s}"))
                 }
+            }
+            other if built_max > size => {
+                // larger built while smaller not: what this row gives is out of order
+                let mut v = other_class(other);
+                if v.class == Class::RefusedNoSize {
+                    v.class = Class::RefusedBuildable;
+                }
+                v.why = format!("{}; {built_max} builds", v.why);
+                v
             }
             other => other_class(other),
         };
