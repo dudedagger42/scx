@@ -10,14 +10,16 @@
 //!   than two bands; chamfers and a round on a rounded rectangle's top loop up to, at and past
 //!   its corner radius (the conical chamfers' top rails shrink to the corners' axes); a round
 //!   at a radius a few zones wide (these rows gate on the healed face count only: the round
-//!   takes about 1e-8 of the box, under the volume's tolerance); the outline loop of a prism's
+//!   takes about 3e-8 mm³, 5e-12 of the box, far under the volume's tolerance); the outline loop of a prism's
 //!   end face, its corners turned; a barrel's rim (a sphere band) rounded whole and as a ring
 //!   of six edges split through the axis.
 //! - F5: a boss's foot round, concentric and with the boss off centre until its foot circle
 //!   touches the base's rim (the maintainer's reading of the report's design, in the issue's
 //!   comments: the boss stands 7.5 off centre and the shell and cut play no part); rounds on
 //!   a bored sphere's rim (the bore's and the band's seams, and planes through the axis, cross
-//!   the round), on a bore of 15 where 6 cannot fit and on one of 7 where 6 and 8 do; a
+//!   the round), on a bore of 15 where 6 cannot fit (a synthetic boundary case: the report's
+//!   part, a sphere cut off its centre by a cylinder, is rebuilt in its comments with room up
+//!   to 7.52) and on one of 7 where the report's 6 and 8 fit; a
 //!   cylinder's rim round beside a notch, the wall's seam inside, on and just outside the
 //!   notch; a socket's rim round where the channel above it has its seam on a sliver.
 //!
@@ -462,7 +464,8 @@ fn boss16404_r15() -> f64 {
 }
 
 /// Where the top face narrows to nothing, the round must taper there: it adds material, and
-/// no more than the full ring would.
+/// no more than the full ring would. These bounds do not tell a taper from a full ring that
+/// hangs past the rim (that adds exactly the upper bound): I1 and the bounds are the gate.
 fn boss16404_taper_lo() -> f64 {
     boss16404_v0()
 }
@@ -840,7 +843,7 @@ fn box3245() -> Result<Brep, String> {
 }
 
 /// The box's edge at `x = 10, z = 30`, 20 long between square ends, rounded `r`. At these
-/// radii the round takes about 1e-8 of the box, under the volume's tolerance: the healed face
+/// radii the round takes about 3e-8 mm³ (5e-12 of the box), far under the volume's tolerance: the healed face
 /// count (7: the round is there) is what the row gates on.
 fn box3245_round(r: f64) -> f64 {
     6000.0 - straight_round(r, 20.0)
@@ -1202,7 +1205,7 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "#17224",
         group: "F5",
-        what: "the same rounded 6: no ball of 6 touches both the bore and the sphere (5 is the largest)",
+        what: "the same rounded 6, a synthetic boundary case: no ball of 6 touches both the bore and the sphere (5 is the largest); the bore of 7 carries the report's 6 and 8",
         case: row(
             "17224-bored-sphere-rim-round-r6",
             bored17224,
