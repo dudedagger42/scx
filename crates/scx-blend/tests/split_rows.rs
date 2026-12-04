@@ -20,8 +20,8 @@
 //! commit in `suite`'s module doc: 36 rows right, 58 unsupported by name (48 `blend_unrolled`,
 //! BL16, a split line inside the band; 10 a rail at a seam or a crossing on a slanted cut) and
 //! 8 built with the right volume but one or three faces more once healed (the pieces of a
-//! chamfer, or of a round at the corner, over a split edge get one surface in frames that
-//! differ by rounding, or by 6e-7 mm on the short piece, so `Draft::heal` keeps them apart).
+//! chamfer, or of a round at the corner, over a split edge get one surface in frames or cone
+//! radii that differ by rounding, or by 6e-7 mm on the short piece, so `Draft::heal` keeps them apart).
 //! Those 8 are the `wrong` of the report's classes line; none of them, and no other row,
 //! builds a wrong volume (`the_rows_known_for_extra_faces_still_give_the_closed_form_volume`). The healed face counts worked by hand hold on
 //! every `none` row.
@@ -640,8 +640,8 @@ fn every_split_row_is_in_a_test() {
 }
 
 /// The rows known as `wrong:` for their healed face count alone (`volume off by 0`) still
-/// build the base's closed-form volume, pass the contract and have the healed face count their
-/// cause states: the class `wrong` covers a volume error and any face count, so without this
+/// build the base's closed-form volume, pass the contract and have no more healed faces than
+/// their cause states: the class `wrong` covers a volume error and any face count, so without this
 /// a wrong volume or a further face on one of them would count as known.
 #[test]
 fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
@@ -674,7 +674,7 @@ fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
             panic!("{} no longer builds", c.id);
         };
         sound.unwrap_or_else(|e| panic!("{}: {e}", c.id));
-        let Expect::Volume { mm3, .. } = c.expect else {
+        let Expect::Volume { mm3, faces } = c.expect else {
             panic!("{} has no closed-form volume", c.id);
         };
         let want = mm3();
@@ -683,10 +683,11 @@ fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
             "{}: volume {volume}, truth {want}: a wrong body, not only extra faces",
             c.id
         );
-        assert_eq!(
-            healed_faces,
-            Some(stated),
-            "{}: the healed faces moved",
+        // fewer extra faces is scx getting better; more is a new break
+        let healed = healed_faces.unwrap_or_else(|| panic!("{}: the heal refuses it", c.id));
+        assert!(
+            healed > faces && healed <= stated,
+            "{}: {healed} faces once healed, truth {faces}, known as {stated}",
             c.id
         );
     }
