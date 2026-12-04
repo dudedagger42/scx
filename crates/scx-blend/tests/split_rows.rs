@@ -16,8 +16,8 @@
 //! recipes; no reporter file or measurement. History: on that track's solidcore baseline 24
 //! of the 102 failed at one level or both (14 refused at both, 10 failed inside the corner
 //! step), and none built a wrong body. scx's own figure is `KNOWN` below, measured at the
-//! commit in `suite`'s module doc: 36 rows right, 58 unsupported by name (50 `blend_unrolled`,
-//! BL16, a split line inside the band; 8 a rail at a seam or a crossing on a slanted cut) and
+//! commit in `suite`'s module doc: 36 rows right, 58 unsupported by name (48 `blend_unrolled`,
+//! BL16, a split line inside the band; 10 a rail at a seam or a crossing on a slanted cut) and
 //! 8 built with the right volume but one or three faces more once healed (the pieces of a
 //! chamfer, or of a round at the corner, over a split edge get surfaces equal only to
 //! rounding). No row builds a wrong volume. The healed face counts worked by hand hold on
@@ -35,12 +35,13 @@
 
 use core::f64::consts::PI;
 
+use scx_blend::BlendOptions;
 use scx_testkit::relations::Known;
 
-use crate::suite::alter::Alter;
-use crate::suite::bodies::Base;
+use crate::suite::alter::{Alter, apply};
+use crate::suite::bodies::{Base, Build, base};
 use crate::suite::judge::{Case, Expect, Tally, table};
-use crate::suite::run::Kind;
+use crate::suite::run::{Kind, Outcome, asks, run};
 use crate::suite::truth::{
     ball_corner, chamfer_mitre3, ring_chamfer, ring_round, straight_chamfer, straight_round,
 };
@@ -507,42 +508,42 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "box-across-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9), but 8 faces once healed, not 7: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 8 faces once healed, not 7: the two chamfer planes over the split edge's pieces are one plane whose frames' origins differ by rounding (x 1.5e-22 against 1.4e-14), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
         row: "S/box-across",
     },
     Known {
         case: "box-across-1pick-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9), but 8 faces once healed, not 7: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 8 faces once healed, not 7: the two chamfer planes over the split edge's pieces are one plane whose frames' origins differ by rounding (x 1.5e-22 against 1.4e-14), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
         row: "S/box-across-1pick",
     },
     Known {
         case: "box-across-short-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9), but 8 faces once healed, not 7: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 8 faces once healed, not 7: the two chamfer planes over the split edge's pieces are one plane whose frames' origins differ by rounding (x 2.6e-23 against 6.0e-7), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
         row: "S/box-across-short",
     },
     Known {
         case: "lblock-across-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9), but 10 faces once healed, not 9: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 10 faces once healed, not 9: the two chamfer planes over the split edge's pieces are one plane whose frames' origins differ by rounding (x 1.5e-22 against 1.4e-14), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
         row: "S/lblock-across",
     },
     Known {
         case: "cylrim-across-top-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9), but 7 faces once healed, not 4: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 7 faces once healed, not 4: the four chamfer cones over the rim's pieces are one cone whose radii differ by rounding (15, 15.000000000000002, 15.000000000000004), so `Draft::heal`, which merges faces on one surface by `==`, keeps them apart",
         row: "S/cylrim-across-top",
     },
     Known {
         case: "cylrim-across-top-1pick-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9), but 7 faces once healed, not 4: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 7 faces once healed, not 4: the four chamfer cones over the rim's pieces are one cone whose radii differ by rounding (15, 15.000000000000002, 15.000000000000004), so `Draft::heal`, which merges faces on one surface by `==`, keeps them apart",
         row: "S/cylrim-across-top-1pick",
     },
     Known {
         case: "corner3-corner-strip-far-round",
-        cause: "wrong: volume off by 0 (within 1e-9), but 11 faces once healed, not 10: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 11 faces once healed, not 10: the two round cylinders over the split top edge's pieces are one cylinder whose frames' origins differ by rounding (y 0 against 4.4e-16), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
         row: "S/corner3-corner-strip-far",
     },
     Known {
         case: "corner3-corner-strip-far-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9), but 10 faces once healed, not 9: the blend's pieces over a split edge get surfaces equal only to rounding (a plane origin 1e-22 against 1e-14, a cone radius 15 against 15.000000000000004), so `Draft::heal` does not merge them",
+        cause: "wrong: volume off by 0 (within 1e-9); 10 faces once healed, not 9: the two chamfer planes over the split top edge's pieces are one plane whose frames' origins differ by rounding (y 1.6e-22 against 4.4e-16), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
         row: "S/corner3-corner-strip-far",
     },
 ];
@@ -610,7 +611,11 @@ fn every_split_row_is_in_a_test() {
     for c in CASES.iter().filter(|c| c.kind == Kind::Round) {
         let twin = c.id.replace("-round", "-chamfer");
         assert!(
-            CASES.iter().any(|d| d.id == twin && d.alters == c.alters),
+            CASES.iter().any(|d| d.id == twin
+                && d.kind == Kind::Chamfer
+                && d.base == c.base
+                && d.alters == c.alters
+                && d.picks == c.picks),
             "{} has no chamfer twin",
             c.id
         );
@@ -624,4 +629,42 @@ fn every_split_row_is_in_a_test() {
         unused.is_empty(),
         "KNOWN entries covering no row: {unused:?}"
     );
+    // a tally takes the first entry that covers a row, so a second one would never be used
+    for c in CASES {
+        let n = KNOWN.iter().filter(|k| k.covers(c.id)).count();
+        assert!(n <= 1, "{} is covered by {n} KNOWN entries", c.id);
+    }
+}
+
+/// The rows known as `wrong:` for their healed face count alone still build the base's
+/// closed-form volume and pass the contract: the class `wrong` covers a volume error too, so
+/// without this a wrong volume on one of them would count as known.
+#[test]
+fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
+    let rows: Vec<&Case> = CASES
+        .iter()
+        .filter(|c| {
+            KNOWN
+                .iter()
+                .any(|k| k.cause.starts_with("wrong:") && k.covers(c.id))
+        })
+        .collect();
+    assert_eq!(rows.len(), 8);
+    for c in rows {
+        let body = apply(&base(c.base, Build::Direct).unwrap(), c.alters).unwrap();
+        let a = asks(&body, c.picks, c.kind, c.size).unwrap();
+        let Outcome::Built { volume, sound, .. } = run(&body, &a, &BlendOptions::default()) else {
+            panic!("{} no longer builds", c.id);
+        };
+        sound.unwrap_or_else(|e| panic!("{}: {e}", c.id));
+        let Expect::Volume { mm3, .. } = c.expect else {
+            panic!("{} has no closed-form volume", c.id);
+        };
+        let want = mm3();
+        assert!(
+            (volume - want).abs() <= 1e-9 * want,
+            "{}: volume {volume}, truth {want}: a wrong body, not only extra faces",
+            c.id
+        );
+    }
 }
