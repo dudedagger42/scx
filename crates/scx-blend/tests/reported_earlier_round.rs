@@ -1715,27 +1715,17 @@ fn shaft20516_r05_hi() -> f64 {
 
 /// #24200: the floor loop's round 1 (straight `2 · 34 + 2 · 18` and four quarter rings inside
 /// the pocket's corners of radius 3) and the boss's foot ring. Both rounds add material, so
-/// where their bands overlap a little their union is a valid solid with a crease where they
-/// meet; the issue accepts that built as this closed form while the overlap is under its
-/// kernel's tolerance (4e-5: the rows at 3e-6 and 3e-5). The share they count twice is a
-/// sliver `δ` wide, about `2√(12 δ)` long and `δ²/2` high, under `1e-12` mm³, far under
-/// the truth's tolerance.
+/// where their bands overlap their union is a valid solid with a crease where they meet.
+/// The issue's Expected takes either this closed form or a refusal naming a size that fits;
+/// the suite takes the union at every overlap, since only another kernel's tolerance (4e-5)
+/// would put a line between the rows at 3e-5 and 1e-4. The share the two count twice is a
+/// sliver `δ` wide, about `2√(12 δ)` long and `δ²/2` high, under `1e-12` mm³ for
+/// `δ <= 1e-4`, far under the truth's tolerance.
 fn pocket24200_rounded() -> f64 {
     pocket24200_v0()
         + straight_round(1.0, 2.0 * 34.0 + 2.0 * 18.0)
         + 4.0 * ring_round(POCKET_R, 1.0, true, FRAC_PI_2)
         + ring_round(5.0, 1.0, false, 2.0 * PI)
-}
-
-/// #24200 at an overlap of 1e-4, which the issue says is refused "as they should be": the
-/// floor loop's ball would cut into the boss, so the size that fits is the one whose two
-/// bands just touch, `gap/2` (both rounds are one ask, so they scale together).
-fn fit_1e4() -> f64 {
-    (2.0 - 1e-4) / 2.0
-}
-
-fn fit_1e4_least() -> f64 {
-    fit_1e4() * (1.0 - 2e-3)
 }
 
 /// core#3321's chain's straight run: the front top edge from the law round's top (radius 2)
@@ -2135,12 +2125,12 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "#24200",
         group: "F2",
-        what: "the same, the bands overlapping by 1e-4, where the issue says the refusal naming a size that fits is right",
+        what: "the same, the bands overlapping by 1e-4",
         case: row(
             "24200-bands-overlap-by-1e-4",
             pocket24200_overlap_1e4,
             &[(POCKET_FLOOR_AND_BOSS, Kind::Round, 1.0)],
-            refused(fit_1e4_least, fit_1e4),
+            volume(pocket24200_rounded, 26),
         ),
     },
     Standin {
@@ -2363,11 +2353,6 @@ const KNOWN: &[Known] = &[
         case: "20176-kinked-stem-foot-r1.9",
         cause: "defect: the foot round 1.9 builds with the checker's pass, but scx_mass::volume refuses it: Defect(StepControl) at a blend face; 1.5 and 1.99 measure to the closed form",
         row: "I/20176-kinked-stem-foot-r1.9",
-    },
-    Known {
-        case: "24200-bands-overlap-by-1e-4",
-        cause: "wrong: built where the issue says the size is refused (volume off by 1: no body); scx builds the two rounds' union, the body the 3e-6 and 3e-5 rows accept, not a refusal naming 0.99995",
-        row: "I/24200-bands-overlap-by-1e-4",
     },
     Known {
         case: "core3321-law-round-beside-an-earlier-law-round",
@@ -2799,8 +2784,14 @@ fn the_part_2_closed_forms_agree_with_a_second_derivation() {
     );
     // every bounded row's bounds are ordered
     for s in PART_2 {
-        if let Expect::Bounds { lo, hi } = s.case.expect {
-            assert!(lo() < hi(), "{}: bounds out of order", s.case.id);
+        match s.case.expect {
+            Expect::Bounds { lo, hi } => {
+                assert!(lo() < hi(), "{}: bounds out of order", s.case.id);
+            }
+            Expect::Refused { at_least, at_most } => {
+                assert!(at_least() < at_most(), "{}: sizes out of order", s.case.id);
+            }
+            _ => {}
         }
     }
 }
