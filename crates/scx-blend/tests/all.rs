@@ -41,6 +41,7 @@ mod mixed_setback;
 mod mixed_vertices;
 mod mixed_wrap;
 mod moved;
+mod named_size;
 mod near_straight;
 mod neighbour;
 mod nurbs_support;
