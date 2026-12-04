@@ -1,18 +1,24 @@
 // Written for solidcorex. Apache-2.0.
-//! Family I, groups F4 and F5 (plan 3.9): a round's rail that must be trimmed where it meets
-//! another face's edge (F4), and a closed surface's seam, or a split line, inside the band a
-//! round takes (F5). Each row is a stand-in, the smallest synthetic body that shows the
-//! geometry a public issue's text describes:
+//! Family I, groups F4 and F5 (plan 3.9; the issues split between them as blend-track
+//! DESIGN.md's table does): a round's rail that must be trimmed where it meets another face's
+//! edge (F4), and a closed surface's seam, or a split line, inside the band a round takes
+//! (F5). Each row is a stand-in, the smallest synthetic body that shows the geometry a public
+//! issue's text describes:
 //!
 //! - F4: a round on a step whose riser is lower than the round (the rail runs into the
 //!   concave corner below it, or lands exactly on it); a slot's rim round on a web narrower
 //!   than two bands; chamfers and a round on a rounded rectangle's top loop up to, at and past
-//!   its corner radius (the conical chamfers' top rails shrink to the corners' axes); a
-//!   boss's foot round where the base's top face narrows to a point; a round at a radius a
-//!   few zones wide; the outline loop of a prism's end face, its corners turned.
-//! - F5: rounds on a bored sphere's rim and on a barrel's rim (sphere bands whose seams, and
-//!   the planes that split them, cross the round), with the faces split through the axis;
-//!   a cylinder's rim round beside a notch, the wall's seam inside, on and just outside the
+//!   its corner radius (the conical chamfers' top rails shrink to the corners' axes); a round
+//!   at a radius a few zones wide (these rows gate on the healed face count only: the round
+//!   takes about 1e-8 of the box, under the volume's tolerance); the outline loop of a prism's
+//!   end face, its corners turned; a barrel's rim (a sphere band) rounded whole and as a ring
+//!   of six edges split through the axis.
+//! - F5: a boss's foot round, concentric and with the boss off centre until its foot circle
+//!   touches the base's rim (the maintainer's reading of the report's design, in the issue's
+//!   comments: the boss stands 7.5 off centre and the shell and cut play no part); rounds on
+//!   a bored sphere's rim (the bore's and the band's seams, and planes through the axis, cross
+//!   the round), on a bore of 15 where 6 cannot fit and on one of 7 where 6 and 8 do; a
+//!   cylinder's rim round beside a notch, the wall's seam inside, on and just outside the
 //!   notch; a socket's rim round where the channel above it has its seam on a sliver.
 //!
 //! Recipes: synthetic stand-ins from the public text of the issues each row names (read with
@@ -353,10 +359,11 @@ fn rounded_rect() -> Result<Brep, String> {
     checked(b, rr_v0(), "#12127's rounded rectangle")
 }
 
-/// What an equal chamfer `d <= R` on the whole top loop takes. At depth `s` below the
-/// chamfer's foot the section is the plan inset by `s`: the rectangle `(W − 2s)(D − 2s)` with
-/// its corners rounded `R − s`, so the plan less it is `2s (W + D − (4 − π) R) − π s²`, and
-/// integrated over `s` from 0 to `d`: `d² (W + D − (4 − π) R) − π d³ / 3`. (Its second
+/// What an equal chamfer `d <= R` on the whole top loop takes. At the height `s` above the
+/// chamfer's foot on the wall (`z = H − d + s`) the section left is the plan inset by `s`:
+/// the rectangle `(W − 2s)(D − 2s)` with its corners rounded `R − s`, so the chamfer takes
+/// the plan less it, `2s (W + D − (4 − π) R) − π s²`, and integrated over `s` from 0 to `d`:
+/// `d² (W + D − (4 − π) R) − π d³ / 3`. (Its second
 /// derivation, the straight chamfers and four conical quarter rings, is in the test below.)
 fn rr_chamfer_taken(d: f64) -> f64 {
     d * d * (RR_W + RR_D - (4.0 - PI) * RR_R) - PI * d * d * d / 3.0
@@ -466,47 +473,56 @@ fn boss16404_taper_hi() -> f64 {
 
 // ---- #17224: a round on a bored sphere's rim -------------------------------------------------
 
-/// The bored sphere: radius 25 less a coaxial bore of radius 15 along z, so its rims are the
-/// circles of radius 15 at `z = ±20` and the sphere is a band with no pole.
-fn bored_section() -> ([f64; 2], [Piece; 2]) {
+/// The bored sphere: radius 25 less a coaxial bore of radius `b` along z, so its rims are
+/// the circles of radius `b` at `z = ±z₀`, `z₀ = √(625 − b²)`, and the sphere is a band with
+/// no pole. The bores are 15 (`z₀` 20) and 7 (`z₀` 24).
+fn bored_section(b: f64) -> ([f64; 2], [Piece; 2]) {
+    let z0 = (625.0 - b * b).sqrt();
     (
-        [15.0, -20.0],
+        [b, -z0],
         [
             Piece::Arc {
                 centre: [0.0, 0.0],
-                to: [15.0, 20.0],
+                to: [b, z0],
                 ccw: true,
             },
-            Piece::To([15.0, -20.0]),
+            Piece::To([b, -z0]),
         ],
     )
 }
 
-fn bored17224() -> Result<Brep, String> {
-    let (s, p) = bored_section();
-    checked(turned(s, &p)?, bored17224_v0(), "#17224's bored sphere")
+fn bored(b: f64) -> Result<Brep, String> {
+    let (s, p) = bored_section(b);
+    checked(turned(s, &p)?, bored_v0(b), "#17224's bored sphere")
 }
 
-fn bored17224_v0() -> f64 {
-    let (s, p) = bored_section();
+fn bored_v0(b: f64) -> f64 {
+    let (s, p) = bored_section(b);
     swept(s, &p)
 }
 
-/// The section a round `r` takes off the top rim `P = (15, 20)`: the ball touches the bore
-/// (its centre at `ρ = 15 + r`) and the sphere from inside (`25 − r` from the centre), so its
-/// centre is `C = (15 + r, √((25 − r)² − (15 + r)²))`, the bore's touch `(15, C_z)` and the
+fn bored17224() -> Result<Brep, String> {
+    bored(15.0)
+}
+
+fn bored17224_narrow() -> Result<Brep, String> {
+    bored(7.0)
+}
+
+/// The section a round `r` takes off the top rim `P = (b, z₀)`: the ball touches the bore
+/// (its centre at `ρ = b + r`) and the sphere from inside (`25 − r` from the centre), so its
+/// centre is `C = (b + r, √((25 − r)² − (b + r)²))`, the bore's touch `(b, C_z)` and the
 /// sphere's `C · 25 / (25 − r)`. The loop: down the bore from `P`, over the ball's top to the
-/// sphere, up the sphere to `P`. The ball fits up to `r = 5`, where `C_z = 0`.
-fn bored_round_section(r: f64) -> ([f64; 2], [Piece; 3]) {
-    let c = [
-        15.0 + r,
-        ((25.0 - r) * (25.0 - r) - (15.0 + r) * (15.0 + r)).sqrt(),
-    ];
+/// sphere, up the sphere to `P`. The ball fits up to `25 − r = b + r`, where `C_z = 0`: 5 in
+/// the bore of 15, 9 in the bore of 7.
+fn bored_round_section(b: f64, r: f64) -> ([f64; 2], [Piece; 3]) {
+    let z0 = (625.0 - b * b).sqrt();
+    let c = [b + r, ((25.0 - r) * (25.0 - r) - (b + r) * (b + r)).sqrt()];
     let k = 25.0 / (25.0 - r);
     (
-        [15.0, 20.0],
+        [b, z0],
         [
-            Piece::To([15.0, c[1]]),
+            Piece::To([b, c[1]]),
             Piece::Arc {
                 centre: c,
                 to: [k * c[0], k * c[1]],
@@ -514,24 +530,32 @@ fn bored_round_section(r: f64) -> ([f64; 2], [Piece; 3]) {
             },
             Piece::Arc {
                 centre: [0.0, 0.0],
-                to: [15.0, 20.0],
+                to: [b, z0],
                 ccw: true,
             },
         ],
     )
 }
 
-fn bored17224_round(r: f64) -> f64 {
-    let (s, p) = bored_round_section(r);
-    bored17224_v0() - swept(s, &p)
+fn bored_round(b: f64, r: f64) -> f64 {
+    let (s, p) = bored_round_section(b, r);
+    bored_v0(b) - swept(s, &p)
 }
 
 fn bored17224_r2() -> f64 {
-    bored17224_round(2.0)
+    bored_round(15.0, 2.0)
 }
 
 fn bored17224_r45() -> f64 {
-    bored17224_round(4.5)
+    bored_round(15.0, 4.5)
+}
+
+fn bored17224_narrow_r6() -> f64 {
+    bored_round(7.0, 6.0)
+}
+
+fn bored17224_narrow_r8() -> f64 {
+    bored_round(7.0, 8.0)
 }
 
 /// The largest ball that touches the bore and the sphere: `25 − r = 15 + r`.
@@ -939,6 +963,7 @@ const SLOT_LOOP: &[[f64; 3]] = &[[25.0, 1.0, 3.0]];
 const SLOT_AND_FRONT: &[[f64; 3]] = &[[25.0, 1.0, 3.0], [25.0, 0.0, 3.0]];
 const RR_LOOP: &[[f64; 3]] = &[[20.0, 0.0, 10.0]];
 const BORED_RIM: &[[f64; 3]] = &[[-15.0, 0.0, 20.0]];
+const NARROW_BORED_RIM: &[[f64; 3]] = &[[-7.0, 0.0, 24.0]];
 const BARREL_RIM: &[[f64; 3]] = &[[-12.0, 0.0, 16.0]];
 const NOTCHED_RIM: &[[f64; 3]] = &[[0.0, 30.0, 25.0]];
 /// The socket's rim at 225° in the face, off the ball's seam at (1, 0, 5).
@@ -1109,7 +1134,7 @@ pub(crate) const PART_1: &[Standin] = &[
     // #16404
     Standin {
         issue: "#16404",
-        group: "F4",
+        group: "F5",
         what: "control: the foot of a boss standing concentric on a wider cylinder, rounded 2",
         case: row(
             "16404-control-concentric-boss-foot-round",
@@ -1120,7 +1145,7 @@ pub(crate) const PART_1: &[Standin] = &[
     },
     Standin {
         issue: "#16404",
-        group: "F4",
+        group: "F5",
         what: "the boss 5.5 off centre, the base's top 2 wide at its narrowest; rounded 1.5",
         case: row(
             "16404-offset-boss-foot-round-fits",
@@ -1131,7 +1156,7 @@ pub(crate) const PART_1: &[Standin] = &[
     },
     Standin {
         issue: "#16404",
-        group: "F4",
+        group: "F5",
         what: "the same rounded 2: the round's rail on the top touches the base's rim at one point",
         case: row(
             "16404-offset-boss-foot-round-rail-touches-the-rim",
@@ -1142,8 +1167,8 @@ pub(crate) const PART_1: &[Standin] = &[
     },
     Standin {
         issue: "#16404",
-        group: "F4",
-        what: "the boss 7.5 off centre, its foot circle touching the base's rim: the top face narrows to a point, where the round must taper to nothing",
+        group: "F5",
+        what: "the boss 7.5 off centre (the report's design, by the maintainer's comment), its foot circle touching the base's rim: the top face narrows to a point, where the round must taper to nothing",
         case: row(
             "16404-boss-foot-touches-the-base-rim",
             boss16404_off75,
@@ -1183,6 +1208,28 @@ pub(crate) const PART_1: &[Standin] = &[
             bored17224,
             &[(BORED_RIM, Kind::Round, 6.0)],
             refused(just_under_five, five),
+        ),
+    },
+    Standin {
+        issue: "#17224",
+        group: "F5",
+        what: "a sphere bored by a narrower cylinder (radius 7), its rim rounded 6, which fits there",
+        case: row(
+            "17224-narrow-bored-sphere-rim-round-r6",
+            bored17224_narrow,
+            &[(NARROW_BORED_RIM, Kind::Round, 6.0)],
+            volume(bored17224_narrow_r6, 3),
+        ),
+    },
+    Standin {
+        issue: "#17224",
+        group: "F5",
+        what: "the narrower bore's rim rounded 8 (9 is the largest ball there)",
+        case: row(
+            "17224-narrow-bored-sphere-rim-round-r8",
+            bored17224_narrow,
+            &[(NARROW_BORED_RIM, Kind::Round, 8.0)],
+            volume(bored17224_narrow_r8, 3),
         ),
     },
     Standin {
@@ -1344,7 +1391,7 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "core#3245",
         group: "F4",
-        what: "the same at 12 zones, where the round's end arcs first clear the corner's tolerance",
+        what: "control: the same at 12 zones, above the limit",
         case: row(
             "core3245-round-at-twelve-zones",
             box3245,
@@ -1392,7 +1439,7 @@ pub(crate) const PART_1: &[Standin] = &[
     // core#3422
     Standin {
         issue: "core#3422",
-        group: "F5",
+        group: "F4",
         what: "a barrel (a sphere between two planes) with its top rim rounded 1",
         case: row(
             "core3422-barrel-rim-round",
@@ -1403,7 +1450,7 @@ pub(crate) const PART_1: &[Standin] = &[
     },
     Standin {
         issue: "core#3422",
-        group: "F5",
+        group: "F4",
         what: "the same with the band split by three planes through the axis, so the rim is a ring of six edges",
         case: altered(
             "core3422-barrel-rim-round-ring-of-six",
@@ -1415,7 +1462,7 @@ pub(crate) const PART_1: &[Standin] = &[
     },
     Standin {
         issue: "core#3422",
-        group: "F5",
+        group: "F4",
         what: "the same with the band's seam turned a quarter",
         case: altered(
             "core3422-barrel-rim-round-seam-turned",
@@ -1484,7 +1531,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "18376-rim-round-beside-a-notch-seam-*-out",
-        cause: "differs from unsplit: 7 faces once healed against 6, the volume the same: with the wall's seam outside the notch the rim is two edges and the round two tori either side of the seam's vertex, not one surface by ==, so the heal does not merge them",
+        cause: "differs from unsplit: 7 faces once healed against 6, the volume the same: the short rim piece between the notch and the wall's seam vertex (2e-5 or 0.5 long) gets a torus of its own, not one surface by == with the long piece's, so the heal leaves two (the reference, its seam vertex far from the notch, heals to one)",
         row: "I/18376-rim-round-beside-a-notch",
     },
 ];
@@ -1567,7 +1614,12 @@ fn the_rail_and_seam_closed_forms_agree_with_a_second_derivation() {
         );
     };
     // the bored sphere is a napkin ring 40 high: π h³ / 6, whatever the sphere's radius
-    close(bored17224_v0(), PI * 64000.0 / 6.0, "napkin ring");
+    close(bored_v0(15.0), PI * 64000.0 / 6.0, "napkin ring");
+    close(
+        bored_v0(7.0),
+        PI * 48.0 * 48.0 * 48.0 / 6.0,
+        "napkin ring 48 high",
+    );
     // the barrel: the ball less two caps 4 high, π h² (3R − h)/3 each
     close(
         barrel3422_v0(),
@@ -1575,16 +1627,18 @@ fn the_rail_and_seam_closed_forms_agree_with_a_second_derivation() {
         "barrel",
     );
     // the fillet sections by Pappus on triangles, a sector and a segment
-    for r in [2.0_f64, 4.5] {
-        let c = [
-            15.0 + r,
-            ((25.0 - r) * (25.0 - r) - (15.0 + r) * (15.0 + r)).sqrt(),
-        ];
+    for (b, z0, r) in [
+        (15.0_f64, 20.0, 2.0_f64),
+        (15.0, 20.0, 4.5),
+        (7.0, 24.0, 6.0),
+        (7.0, 24.0, 8.0),
+    ] {
+        let c = [b + r, ((25.0 - r) * (25.0 - r) - (b + r) * (b + r)).sqrt()];
         let k = 25.0 / (25.0 - r);
-        let (s, p) = bored_round_section(r);
+        let (s, p) = bored_round_section(b, r);
         close(
             swept(s, &p),
-            pappus_fillet([15.0, 20.0], [15.0, c[1]], c, [k * c[0], k * c[1]], 25.0),
+            pappus_fillet([b, z0], [b, c[1]], c, [k * c[0], k * c[1]], 25.0),
             "bored sphere's fillet",
         );
     }
@@ -1683,7 +1737,6 @@ fn the_rail_and_seam_closed_forms_agree_with_a_second_derivation() {
 #[test]
 fn every_rail_and_seam_row_names_its_issue_and_every_known_entry_covers_a_case() {
     let mut seen = std::collections::BTreeSet::new();
-    assert_eq!(cases().len(), PART_1.len());
     for s in PART_1 {
         assert!(
             seen.insert(s.case.id),
@@ -1705,6 +1758,8 @@ fn every_rail_and_seam_row_names_its_issue_and_every_known_entry_covers_a_case()
         );
         assert!(!s.what.is_empty(), "{}", s.case.id);
     }
+    // the two group tests run every row once between them (each row is F4 or F5), so an entry
+    // that covers no row of the table covers no case of either tally
     let unused: Vec<&str> = KNOWN
         .iter()
         .filter(|k| !PART_1.iter().any(|s| k.covers(s.case.id)))
