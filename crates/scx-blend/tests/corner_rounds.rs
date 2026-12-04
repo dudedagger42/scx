@@ -31,6 +31,7 @@ use std::fmt::Write as _;
 
 use scx_blend::{BlendOptions, ChamferCorner, TurnChoice};
 use scx_brep::Brep;
+use scx_num::error::ErrorKind;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
@@ -45,7 +46,7 @@ use crate::suite::bodies::{Base, Build, base, block_at, prism_in};
 use crate::suite::judge::{
     CaseN, Class, Expect, Invariant, Tally, Verdict, against_truth, any_order, table_n, twice,
 };
-use crate::suite::run::{Kind, Outcome, ask_of, doc, edge_at, run, vol};
+use crate::suite::run::{Kind, Outcome, ask_of, doc, run, try_edge_at, vol};
 use crate::suite::truth::{
     ball_corner, chamfer_mitre3, convex_volume, integral, mitre_turn, ring_chamfer, ring_round,
     spandrel, spandrel_centroid, spandrel_moment, straight_chamfer, straight_round, wedge_spandrel,
@@ -839,8 +840,8 @@ const GROUPS: [(&str, &[CaseN]); 12] = [
     (BALL, &BALL_OTHER),
 ];
 
-/// The rows of the family that are tables (not the capped Ends), for the report and the
-/// sized-refusal sweep.
+/// The rows of the family that are tables (not the capped Ends): what the report (SX-27)
+/// and the sized-refusal sweep (SX-05) read; this file's guard uses it today.
 pub(crate) fn cases() -> Vec<CaseN> {
     GROUPS.iter().flat_map(|g| g.1.iter().copied()).collect()
 }
@@ -1137,7 +1138,7 @@ fn run_capped() -> Tally {
     let mut done: Vec<(&str, Outcome)> = Vec::new();
     for c in &CAPPED {
         let prepared = (c.body)().and_then(|b| apply(&b, c.alters)).and_then(|b| {
-            let a = ask_of(&b, vec![edge_at(&b, c.pick)], Kind::Round, c.r)?;
+            let a = ask_of(&b, vec![try_edge_at(&b, c.pick)?], Kind::Round, c.r)?;
             Ok((b, vec![a]))
         });
         let (b, a) = match prepared {
@@ -1156,22 +1157,43 @@ fn run_capped() -> Tally {
         if out.body().is_some() {
             tally.count(Invariant::Truth, v.class.passes());
         }
+        if let Some(of) = c.same_as
+            && !CAPPED.iter().any(|r| r.id == of)
+        {
+            tally
+                .faults
+                .push(format!("{}: no capped row {of} to compare with", c.id));
+        }
         let reference = c
             .same_as
             .and_then(|of| done.iter().find(|d| d.0 == of))
             .map(|d| &d.1);
-        if let (Some(Outcome::Built { volume: r, .. }), Outcome::Built { volume: x, .. }) =
-            (reference, &out)
-        {
-            // each may lie 1e-9 off the same truth
-            let held = (r - x).abs() <= 2e-9 * r.abs();
-            tally.count(Invariant::SplitSame, held);
-            if !held && v.class.passes() {
+        match (reference, &out) {
+            (Some(Outcome::Built { volume: r, .. }), Outcome::Built { volume: x, .. }) => {
+                // each may lie 1e-9 off the same truth
+                let held = (r - x).abs() <= 2e-9 * r.abs();
+                tally.count(Invariant::SplitSame, held);
+                if !held && v.class.passes() {
+                    v = Verdict::new(
+                        Class::Differs,
+                        format!("volume {x}, the same point set's {r}"),
+                    );
+                }
+            }
+            (
+                Some(Outcome::Built { .. }),
+                Outcome::Refused {
+                    kind: ErrorKind::Refused | ErrorKind::Unsupported,
+                    ..
+                },
+            ) => {
+                tally.count(Invariant::SplitSame, false);
                 v = Verdict::new(
                     Class::Differs,
-                    format!("volume {x}, the same point set's {r}"),
+                    format!("{}; the same point set builds", out.line()),
                 );
             }
+            _ => {}
         }
         let d = twice(&b, &a, &opts);
         tally.count(Invariant::Determinism, d.is_ok());
