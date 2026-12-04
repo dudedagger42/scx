@@ -63,6 +63,7 @@ mod pole_rim;
 mod query;
 mod rails_cross;
 mod relations;
+mod reported_fit_size;
 mod rim_full_width;
 mod ring_end;
 mod roll_on;
