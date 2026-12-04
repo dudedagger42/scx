@@ -2,8 +2,8 @@
 //! The blend suite's family C, chamfer corners and apexes (plan 3.6, piece SX-07): three
 //! chamfers at a box corner, mitred and faceted, of equal, unequal and two distances; two
 //! chamfers at a square turn; a chamfer on a cone's rim; four and six rounds or chamfers at a
-//! pyramid's apex; and two vertices where the rounds have no one ball to meet on (a hip
-//! roof's ridge ends, three of a pyramid's four slant edges). The chamfer corners, the apex
+//! pyramid's apex; and two rows plan 3.6 lets build or be refused by name (a hip roof's hips
+//! and ridge, three of a pyramid's four slant edges). The chamfer corners, the apex
 //! chamfers and the apex rounds also run with a split near the corner (`-strip-in`,
 //! `-through-vertex`, `-arm-cut-near`), each judged the same as its unsplit row (I3).
 //!
@@ -201,7 +201,8 @@ fn cone() -> Result<Brep, String> {
 /// `u2 = (5, −12)/13`. The chamfer cuts the triangle `corner, corner + d u1, corner + d u2`
 /// of area `d² |u1 × u2| / 2 = 6 d²/13`, its centroid at `ρ = 10 + d (−1 + 5/13)/3 =
 /// 10 − 8d/39`; turned a whole turn (Pappus), `2π (10 − 8d/39) 6d²/13` is taken from the
-/// frustum's `π h (R² + R r + r²)/3 = 1900π`.
+/// frustum's `π h (R² + R r + r²)/3 = 1900π`. (Plan 3.6 asks only bounds here; the section
+/// is exact, as scx's `cone_chamfer.rs` has it, so the row holds the closed form.)
 fn cone_chamfer() -> f64 {
     let d = 2.0;
     1900.0 * PI - 2.0 * PI * (10.0 - 8.0 * d / 39.0) * (6.0 * d * d / 13.0)
@@ -456,7 +457,9 @@ fn square_round_hi() -> f64 {
 }
 
 /// Three of the four: the apex corner is no ball, so its blend (a setback and fill, or a
-/// crowded corner) is allowed twice the one ball's reach.
+/// crowded corner) is allowed twice the one ball's reach. The factor is an allowance, not a
+/// derived bound: a body below `lo` is reported for a look, and a right body there would
+/// call for a wider allowance, never for a `KNOWN` line.
 fn three_of_four_lo() -> f64 {
     Pyramid::square().round_bounds(3.0, &[0, 1, 2], 2.0).0
 }
@@ -892,15 +895,20 @@ const CASES: &[CaseN] = &[
     ),
 ];
 
-/// A row that may build within its bounds or be refused (kind `Refused`) by one of `names`:
-/// either is right. Anything else (a defect, a body off its bounds, another refusal, an
-/// `Unsupported`) is judged as its row.
+/// A row that may build within its bounds or be refused by one of `names` (kind `Refused` or
+/// `Unsupported`: the plan's "refused by name"): either is right. Anything else (a defect, a
+/// body off its bounds, another refusal) is judged as its row.
 struct Either {
     case: CaseN,
     names: &'static [&'static str],
 }
 
-/// The vertices where the rounds have no one ball to meet on.
+/// The rows plan 3.6 lets build or be refused by name. The hip roof's picks are its four hips
+/// and its ridge (the plan's "four hip edges at one ridge end and the ridge" names more hips
+/// than one ridge end has): each ridge end is a corner of three rounds, which has one ball, so
+/// the row is two such corners joined by the ridge round, its acceptance of
+/// `blend_split_apex` the plan's. Three of a pyramid's four slant edges leave a vertex of four
+/// edges with no one ball.
 const EITHER: &[Either] = &[
     Either {
         case: row(
@@ -938,13 +946,15 @@ const EITHER: &[Either] = &[
 
 /// The rows whose body is judged for its symmetry too: the rounds of every slant edge turn
 /// into themselves by a `1/n` turn about the axis.
-/// A symmetry row: its id, body, picks, radius and the order of its turn.
+/// A symmetry row: its id, body, picks, radius, the order of its turn and the base's
+/// circumradius.
 type Symmetric = (
     &'static str,
     fn() -> Result<Brep, String>,
     &'static [V3],
     f64,
     usize,
+    f64,
 );
 
 const SYMMETRIC: &[Symmetric] = &[
@@ -954,6 +964,7 @@ const SYMMETRIC: &[Symmetric] = &[
         &SQUARE_SLANTS,
         3.0,
         4,
+        28.284271247461902,
     ),
     (
         "apex6-hex-pyramid-round-sixth-turn",
@@ -961,6 +972,7 @@ const SYMMETRIC: &[Symmetric] = &[
         &HEX_SLANTS,
         2.0,
         6,
+        15.0,
     ),
 ];
 
@@ -968,49 +980,47 @@ const SYMMETRIC: &[Symmetric] = &[
 const KNOWN: &[Known] = &[
     Known {
         case: "chamfer3-*-strip-in",
-        cause: "differs from unsplit: blend_unrolled (BL16), Unsupported: the face the chamfer                 is off runs on smoothly across the edge (the strip's split line); unsplit, it builds",
+        cause: "differs from unsplit: blend_unrolled (BL16), Unsupported: the face the chamfer is off runs on smoothly across the edge (the strip's split line); unsplit, it builds",
         row: "C/chamfer3-strip-in",
     },
     Known {
         case: "apex4-*-strip-in",
-        cause: "differs from unsplit: blend_unrolled (BL16), Unsupported: the face the blend is                 off runs on smoothly across the edge (the strip's split line); unsplit, it builds",
+        cause: "differs from unsplit: blend_unrolled (BL16), Unsupported: the face the blend is off runs on smoothly across the edge (the strip's split line); unsplit, it builds",
         row: "C/apex4-strip-in",
     },
     Known {
         case: "chamfer3-*-through-vertex",
-        cause: "differs from unsplit: blend_corner (BL9), Unsupported: a split line at the                 vertex makes it a meeting of three or more rounds; unsplit, it builds",
+        cause: "differs from unsplit: blend_corner (BL9), Unsupported: a split line at the vertex makes it a meeting of three or more rounds; unsplit, it builds",
         row: "C/chamfer3-through-vertex",
     },
     Known {
         case: "apex4-pyramid-chamfer-through-vertex",
-        cause: "differs from unsplit: blend_corner (BL9), Unsupported: a split line at the apex                 makes it a meeting of three or more rounds; unsplit, it builds",
+        cause: "differs from unsplit: blend_corner (BL9), Unsupported: a split line at the apex makes it a meeting of three or more rounds; unsplit, it builds",
         row: "C/apex4-pyramid-chamfer-through-vertex",
     },
     Known {
         case: "apex4-square-pyramid-round-through-vertex",
-        cause: "differs from unsplit: blend_via_setback (BL14g), Unsupported: a split line at the                 apex leaves a corner no closed form takes and the fill does not take its hole;                 unsplit, it builds",
+        cause: "differs from unsplit: blend_via_setback (BL14g), Unsupported: a split line at the apex leaves a corner no closed form takes and the fill does not take its hole; unsplit, it builds",
         row: "C/apex4-square-pyramid-round-through-vertex",
     },
     Known {
         case: "chamfer3-*-arm-cut-near",
-        cause: "defect: blend_corner_solve, Defect: the corner does not close, a rail of the                 edge does not cross the corner, when the x edge is cut 2 from the vertex and                 both pieces are asked",
+        cause: "defect: blend_corner_solve, Defect: the corner does not close, a rail of the edge does not cross the corner, when the x edge is cut 2 from the vertex and both pieces are asked",
         row: "C/chamfer3-arm-cut-near",
     },
     Known {
         case: "apex4-*-arm-cut-near",
-        cause: "differs from unsplit: blend_unrolled (BL16), Unsupported: chain 1 changes the                 same faces (the slant edge cut 1.5 from the apex, both pieces asked); unsplit,                 it builds",
+        cause: "differs from unsplit: blend_unrolled (BL16), Unsupported: chain 1 changes the same faces (the slant edge cut 1.5 from the apex, both pieces asked); unsplit, it builds",
         row: "C/apex4-arm-cut-near",
-    },
-    Known {
-        case: "apex4-three-of-four",
-        cause: "unsupported: blend_via_setback (BL14g), Unsupported: a vertex of four edges,                 three rounded, has more edges than the closed form takes and the fill does not                 take its hole yet",
-        row: "C/apex4-three-of-four",
     },
 ];
 
-/// A body unchanged by a `1/n` turn about z: its centroid on the axis (to `1e-9` of the base's
-/// size) and its made faces' areas in `n` equal sets.
-fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize) -> Verdict {
+/// A body unchanged by a `1/n` turn about z: its centroid on the axis (to `1e-9` of `size`,
+/// the base's circumradius) and its made faces' areas in sets of equal area, each of `n` faces
+/// or a multiple (one orbit or several of one area), or of one face (a patch on the axis), at
+/// least `n` made faces in all. A break is a broken relation of a built body: `Defect`, as I6
+/// and I7 class theirs.
+fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize, size: f64) -> Verdict {
     let a = match asks(body, picks, Kind::Round, r) {
         Ok(a) => a,
         Err(e) => return Verdict::new(Class::NotJudged, e),
@@ -1055,17 +1065,19 @@ fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize) -> Verdict {
         }
     }
     areas.sort_by(f64::total_cmp);
-    let unequal = areas.len() % n != 0
-        || areas.chunks(n).any(|c| {
-            let (lo, hi) = (c[0], c[c.len() - 1]);
-            hi - lo > 1e-9 * hi.abs().max(1.0)
-        });
-    if off > 1e-9 * 20.0 || unequal {
+    let mut sets: Vec<Vec<f64>> = Vec::new();
+    for a in &areas {
+        match sets.last_mut() {
+            Some(s) if a - s[0] <= 1e-9 * a.abs().max(1.0) => s.push(*a),
+            _ => sets.push(vec![*a]),
+        }
+    }
+    let unequal = areas.len() < n || sets.iter().any(|s| s.len() != 1 && s.len() % n != 0);
+    if off > 1e-9 * size || unequal {
         Verdict::new(
-            Class::Wrong,
+            Class::Defect,
             format!(
-                "volume off by 0 (its bounds are another row's); centroid {off} off the axis, \
-                 made-face areas {areas:?} not in {n} equal sets"
+                "not unchanged by a 1/{n} turn: centroid {off} off the axis, made-face areas {areas:?}"
             ),
         )
     } else {
@@ -1089,7 +1101,7 @@ fn either(tally: &mut Tally) {
             }
             match run(&b, &a, &(e.case.opts)()) {
                 Outcome::Refused {
-                    kind: ErrorKind::Refused,
+                    kind: ErrorKind::Refused | ErrorKind::Unsupported,
                     name,
                     ..
                 } if e.names.contains(&name) => Some(name),
@@ -1154,9 +1166,9 @@ fn chamfers_at_a_pyramid_apex_mitre_to_the_planes_polytope() {
 fn rounds_at_a_pyramid_apex_meet_on_one_ball_and_keep_its_symmetry() {
     let mut tally = Tally::new(KNOWN);
     table_n(CASES, |c| starts(c.id, GROUPS[3]), &mut tally);
-    for &(id, body, picks, r, n) in SYMMETRIC {
+    for &(id, body, picks, r, n, size) in SYMMETRIC {
         let v = match body() {
-            Ok(b) => symmetry(&b, picks, r, n),
+            Ok(b) => symmetry(&b, picks, r, n, size),
             Err(e) => Verdict::new(Class::NotJudged, e),
         };
         tally.judge(id, v);
