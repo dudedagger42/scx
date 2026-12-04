@@ -45,6 +45,8 @@ scx-local = { path = "../scx-local" }
 scx-stitch = { path = "../scx-stitch" }
 # The mesh of a round that closes to a point (PF535).
 scx-tess = { path = "../scx-tess" }
+# The blend suite's picks: the face or edge within an aperture of a point (`tests/suite`).
+scx-bodyq = { path = "../scx-bodyq" }
 # The result relations (research 74 MR1).
 scx-testkit = { path = "../scx-testkit", features = ["relations"] }
 
