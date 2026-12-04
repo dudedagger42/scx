@@ -743,7 +743,7 @@ pub const PART_1: &[Standin] = &[
 const KNOWN_PART_1: &[Known] = &[
     Known {
         case: "9516-g2-across-the-full-top",
-        cause: "unsupported: plan_trace: along the edge, the station at t = pi is not proved (no Newton root); the G2 section's rail on the top meets the axis",
+        cause: "unsupported: plan_trace: along the edge, the station at t = pi is not proved (no Newton root), at the full width of the top",
         row: "I/9516-g2-across-the-full-top",
     },
     Known {
