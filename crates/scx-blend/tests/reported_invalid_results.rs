@@ -625,17 +625,19 @@ fn notch16657_past_zone() -> f64 {
 }
 
 /// A band wider than the face `x = 0` passes its sharp far edge. As plan 3.7's
-/// `roll-sharp-rim-step`: it builds, the round resting on the sharp rim (the body at least,
-/// at most the body and the square prism `r × r` over the plate's 5), or is refused naming a
-/// size of at most 10 (judged `refused, buildable` here).
+/// `roll-sharp-rim-step`, the round rests on the sharp rim at `(0, −10)`: in plan, the ball of
+/// radius `R` touches `y = 0` (its centre at `y = −R`) and passes through the rim, so its
+/// centre is at `x = c = √(R² − (R − 10)²) = √(20R − 100)`. It fills the notch between the
+/// two faces' planes and its arc, `∫₀^c (R − √(R² − (x − c)²)) dx
+/// = cR − ½ (c (R − 10) + R² asin(c/R))`, over the plate's 5. The face `x = 0` is filled over
+/// whole, so the body keeps 8 faces. (Plan 3.7 also takes a refusal naming at most 10, which
+/// this table would judge `refused, buildable`.)
 const NOTCH_PAST: f64 = 10.5;
 
-fn notch16657_v0_lo() -> f64 {
-    notch16657_v0()
-}
-
-fn notch16657_past_hi() -> f64 {
-    notch16657_v0() + 5.0 * NOTCH_PAST * NOTCH_PAST
+fn notch16657_on_the_rim() -> f64 {
+    let r = NOTCH_PAST;
+    let c = (20.0 * r - 100.0).sqrt();
+    notch16657_v0() + 5.0 * (c * r - 0.5 * (c * (r - NOTCH_FACE) + r * r * fmath::asin(c / r)))
 }
 
 /// #16822: the round `r` on the arc's rim takes at least the ring of its 240°
@@ -980,12 +982,12 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "#16657",
         group: "F14",
-        what: "the band 10.5 wider than the face, past its sharp far edge: the round rests on the sharp rim, or is refused naming at most 10",
+        what: "the band 10.5 wider than the face, past its sharp far edge: the round rests on the sharp rim",
         case: row(
             "16657-concave-corner-band-past-the-far-vertex",
             notch16657,
             &[(&[[0.0, 0.0, 2.5]], Kind::Round, NOTCH_PAST)],
-            bounds(notch16657_v0_lo, notch16657_past_hi),
+            volume(notch16657_on_the_rim, 8),
         ),
     },
     Standin {
@@ -1163,7 +1165,7 @@ pub(crate) const HAND_1: &[Hand] = &[
 
 /// One hand row judged into `tally` as `judge::table_n` judges a table's row: I1 and the
 /// truth, I4 on a sized refusal, I6 and I7.
-fn judge_hand(h: &Hand, tally: &mut Tally) {
+pub(crate) fn judge_hand(h: &Hand, tally: &mut Tally) {
     let (body, a) = match (h.body)().and_then(|b| (h.asks)(&b).map(|a| (b, a))) {
         Ok(x) => x,
         Err(e) => {
@@ -1470,6 +1472,37 @@ fn the_invalid_result_closed_forms_agree_with_a_second_derivation() {
         close((D_R - r) * fmath::cos(end), -5.0, "overshoot");
         assert!(delta > 0.0);
     }
+    // every body this file builds is set up (a failure here would leave its rows not judged)
+    for (name, body) in [
+        ("L", l10293 as fn() -> Result<Brep, String>),
+        ("T", t10293),
+        ("frustum", frustum_analytic),
+        ("NURBS frustum", frustum_nurbs),
+        ("cube", cube13696),
+        ("sphere", sphere_less_three_holes),
+        ("teardrop", teardrop),
+        ("notch", notch16657),
+        ("D prism", d_prism_analytic),
+        ("NURBS D prism", d_prism_nurbs),
+        ("wall", wall17390),
+    ] {
+        if let Err(e) = body() {
+            panic!("{name}: {e}");
+        }
+    }
+    // the ball resting on the notch's rim: tangent to y = 0, through (0, −10)
+    let c = (20.0 * NOTCH_PAST - 100.0).sqrt();
+    close(
+        fmath::hypot(c, NOTCH_PAST - NOTCH_FACE),
+        NOTCH_PAST,
+        "rim ball",
+    );
+    let arc = |x: f64| NOTCH_PAST - (NOTCH_PAST * NOTCH_PAST - (x - c) * (x - c)).sqrt();
+    close(
+        notch16657_v0() + 5.0 * integral(arc, 0.0, c),
+        notch16657_on_the_rim(),
+        "rim fill",
+    );
     // the notch plan's area
     let n = NOTCH_PLAN.len();
     let twice_area: f64 = (0..n)
