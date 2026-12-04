@@ -14,8 +14,10 @@
 //! file, name, part or attachment coordinate is in any of them. Truths are closed forms
 //! derived here or from `suite::truth`, or closed-form bounds; never a kernel's output.
 //! `PART_2` is piece SX-16 (#15641 #16948 #18424 #24318 core#3295 core#3314 core#3374
-//! core#3456). #15641's second item shares its first item's cause (the issue's own reading)
-//! and has no row of its own.
+//! core#3456). #15641's second item (a profile arc of radius 9 or more running into an
+//! earlier rounded edge) has no row: the text does not give that round's size and place,
+//! so it needs the reporter's file. (The issue's to-do guesses items 2 and 3 share a cause;
+//! its reproduction comment reads item 2 as item 1's.)
 //!
 //! **Bounds.** Where the corner's shape is a construction choice (scx's or anyone's), a row
 //! asks I1 and closed-form bounds, not one volume. Two kinds are used. Near a vertex: every
@@ -259,7 +261,11 @@ fn opts() -> BlendOptions {
 /// #15641's boss centre: the arm's lower end is the half disc of radius 18 about it.
 const B15641: [f64; 2] = [-54.0, -90.0];
 
-/// #15641's arm, 5 thick: the section `x ∈ [−72, 0], y ∈ [−65, −40]`, joined below by
+/// #15641's arm, a hypothesis of the geometry the issue's reproduction comment describes for
+/// item 1 (a side 25 long running tangentially into a boss of radius 18, rounded at R28,
+/// which builds to R25; the ball's centre `−54 + √(46² − 3²)` across). The 5 thickness and
+/// the spans of 72, 36 and 25 beyond that side are invented (the probe's seed). The arm, 5
+/// thick: the section `x ∈ [−72, 0], y ∈ [−65, −40]`, joined below by
 /// `x ∈ [−72, −36]` down to `y = −90` and the lower half of the circle of radius 18 about
 /// `(−54, −90)`. The side `x = −36` is 25 long and runs into the half circle tangentially at
 /// `(−36, −90)`; the corner `(−36, −65)` between it and the face `y = −65` is concave.
@@ -434,13 +440,13 @@ fn cross18424(rho: f64) -> [f64; 2] {
     [x, (rho * rho - x * x).sqrt()]
 }
 
-/// #18424's plug before its chamfer: the disc of radius 14, 4 high, with a groove from below
+/// #18424's grooved disc before its chamfer: the disc of radius 14, 4 high, with a groove from below
 /// (radius 10.5 to 12, 2 deep), widened at `z ∈ [1, 2]` on the left into the crescent inside
 /// the circle of radius 12 about `(−1, 0)`, whose floor is a shelf at `z = 1` that narrows to
 /// nothing at `(−0.5, ±11.99)`. The crescent's cut is the region inside that circle and
 /// outside radius 11.25 about the origin (its part inside radius 12 lies in the groove), so
 /// no two cut faces coincide.
-fn plug18424() -> Result<Brep, String> {
+fn disc18424() -> Result<Brep, String> {
     let plate = cylinder_at([0.0; 3], 14.0, 4.0)?;
     let groove = combine(
         &cylinder_at([0.0, 0.0, -1.0], 12.0, 3.0)?,
@@ -465,7 +471,7 @@ fn plug18424() -> Result<Brep, String> {
     )?;
     let b = combine(&plate, &groove, BooleanOp::Subtract)?;
     let b = combine(&b, &crescent, BooleanOp::Subtract)?;
-    checked(b, plug18424_v0(), "#18424's plug")
+    checked(b, disc18424_v0(), "#18424's grooved disc")
 }
 
 /// The crescent: the disc of radius 12 about `(−1, 0)` less its lens with the disc about the
@@ -474,20 +480,20 @@ fn crescent18424() -> f64 {
     144.0 * PI - (288.0 * fmath::acos(1.0 / 24.0) - 0.5 * 575.0_f64.sqrt())
 }
 
-fn plug18424_v0() -> f64 {
+fn disc18424_v0() -> f64 {
     784.0 * PI - 2.0 * PI * (144.0 - 110.25) - crescent18424()
 }
 
-/// The plug with the groove's outer bottom edge chamfered `up` the wall and `across` the
+/// The grooved disc with the groove's outer bottom edge chamfered `up` the wall and `across` the
 /// bottom: less the ring of the triangle `(12, 0) (12 + across, 0) (12, up)` (Pappus, its
 /// centroid at `ρ = 12 + across/3`). At `up = 1` the chamfer reaches the shelf; 10 faces.
 fn chamfered18424_v(up: f64, across: f64) -> f64 {
-    plug18424_v0() - 2.0 * PI * (12.0 + across / 3.0) * (up * across / 2.0)
+    disc18424_v0() - 2.0 * PI * (12.0 + across / 3.0) * (up * across / 2.0)
 }
 
 fn chamfered18424(up: f64, across: f64) -> Result<Brep, String> {
     earlier(
-        &plug18424()?,
+        &disc18424()?,
         &[[-12.0, 0.0, 0.0]],
         Kind::Chamfer2 {
             second: across / up,
@@ -495,11 +501,11 @@ fn chamfered18424(up: f64, across: f64) -> Result<Brep, String> {
         },
         up,
         chamfered18424_v(up, across),
-        "#18424's chamfered plug",
+        "#18424's chamfered disc",
     )
 }
 
-/// The plug with the 1 mm chamfer, cut as the ring between a cone (radius 13 at `z = −1`,
+/// The grooved disc with the 1 mm chamfer, cut as the ring between a cone (radius 13 at `z = −1`,
 /// shrinking 0.5 per unit of height, so 12.5 at the bottom and 12 at the shelf) and a
 /// cylinder of radius 11 inside the groove; above the shelf the cone runs inside the groove,
 /// so it cuts nothing else. The row `18424-chamfer-that-ends-exactly-on-a-shelf` asks scx
@@ -517,9 +523,9 @@ fn shelf18424() -> Result<Brep, String> {
         BooleanOp::Subtract,
     )?;
     checked(
-        combine(&plug18424()?, &ring, BooleanOp::Subtract)?,
+        combine(&disc18424()?, &ring, BooleanOp::Subtract)?,
         chamfered18424_v(1.0, 0.5),
-        "#18424's chamfered plug",
+        "#18424's chamfered disc",
     )
 }
 
@@ -527,7 +533,7 @@ fn below18424() -> Result<Brep, String> {
     chamfered18424(0.9, 0.5)
 }
 
-/// The plug with the 1 mm chamfer ([`chamfered18424_v`]).
+/// The grooved disc with the 1 mm chamfer ([`chamfered18424_v`]).
 fn chamfer18424_v() -> f64 {
     chamfered18424_v(1.0, 0.5)
 }
@@ -618,8 +624,8 @@ fn step24318() -> Result<Brep, String> {
         Segment::arc(pt(cl), pt([-4.9, zc]), pt(l29), Sense::Reversed),
     ];
     // the step is the upper section carried on to x = 14 less the wedge x + z > 43 beyond
-    // x = 10 (scx refuses the chamfer 4 that makes it as the reports did, a band exactly as
-    // wide as the top it runs on: `blend_unrolled`, the overflow is not built)
+    // x = 10: the same solid as the reports' chamfer 4, a band exactly as wide as the top it
+    // runs on, built here by a cut
     let wedge = prism_in(
         &frame_at([0.0, -10.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])?,
         &[
@@ -701,8 +707,9 @@ fn chain24318() -> f64 {
     wall + round + end_round + end_side
 }
 
-/// Each edge of the chain is convex with an interior angle of at least 90°, so its round
-/// takes less than `r²` per length; the fold where the corner's ball touches the leaning
+/// Each edge of the chain is convex with an interior angle of at least 82° (the step against
+/// the round, 82.2° at `z = 29`; the others 90° or 135°), and a round in a wedge of at least
+/// about 52° takes less than `r²` per length; the fold where the corner's ball touches the leaning
 /// side past the narrow round, and the chain's two other ends, each change it by at most
 /// `(2r)³`. Nothing is added.
 fn fold24318_bounds(r: f64) -> (f64, f64) {
@@ -936,7 +943,7 @@ fn bores3374_build() -> Result<Brep, String> {
         cube3374_v(),
         "core#3374's rounded cube",
     )?;
-    // seams set off every picked edge and every triple corner
+    // seams set off the edges the one- and two-edge rows pick and every triple corner
     let (c, s) = (3.0_f64.sqrt() / 2.0, 0.5);
     for (o, z, x) in [
         ([-60.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, c, s]),
@@ -1229,7 +1236,7 @@ pub(crate) const PART_2: &[Standin] = &[
         what: "the first chamfer, 1 up the groove's wall and 0.5 across its bottom: it ends exactly on the shelf",
         case: row(
             "18424-chamfer-that-ends-exactly-on-a-shelf",
-            plug18424,
+            disc18424,
             &[(
                 &[[-12.0, 0.0, 0.0]],
                 Kind::Chamfer2 {
@@ -1435,7 +1442,7 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "core#3374",
         group: "F1",
-        what: "every bore edge in one round 2: refused with no size, which matches no size",
+        what: "every bore edge in one round 2, the twelve meeting in threes at the triple corners",
         case: quick(row(
             "core3374-every-bore-edge-in-one-round",
             bores3374,
@@ -1747,16 +1754,25 @@ fn the_part_2_corner_closed_forms_agree_with_a_second_derivation() {
         // the ball is clear of the front, and touches the round above the front's top
         assert!(yc > r && p[1] > c[1]);
     }
-    // core#3374: the bore edge's length on the other plane, x = z, is the same curve
-    close(
-        R3374
-            * integral(
-                |s| (2.0 * fmath::sin(s) * fmath::sin(s) + fmath::cos(s) * fmath::cos(s)).sqrt(),
-                -FRAC_PI_4,
-                FRAC_PI_4,
-            ),
-        bore3374_edge(),
-        "bore edge",
+    // core#3374: the bore edge's length as a polyline of 10⁵ chords through its points
+    // (R cos t, −R cos t, R sin t)
+    let n = 100_000;
+    let at = |i: i32| {
+        let t = -FRAC_PI_4 + FRAC_PI_2 * f64::from(i) / f64::from(n);
+        let (c, s) = (fmath::cos(t), fmath::sin(t));
+        [R3374 * c, -R3374 * c, R3374 * s]
+    };
+    let chords: f64 = (0..n)
+        .map(|i| {
+            let (p, q) = (at(i), at(i + 1));
+            let d = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
+        })
+        .sum();
+    assert!(
+        (chords - bore3374_edge()).abs() <= 1e-8 * bore3374_edge(),
+        "bore edge: {chords} != {}",
+        bore3374_edge()
     );
     // every bounded row's bounds are ordered
     for s in PART_2 {
