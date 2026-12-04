@@ -21,8 +21,8 @@
 //!   foot is 4 from where the plate's R 8 round starts. At 3 the band keeps on the flat
 //!   top: `ring_round` / `ring_chamfer` (concave, a whole turn). Past 4 either the blend
 //!   builds onto the round, then the volume lies between the size-3 body (a larger concave
-//!   blend holds a smaller one) and that body plus `π((10+s)² − 100) s` and the round's own
-//!   `40 A(8)` (the fill lies within radius `10 + s` of the axis, at most `s` above the
+//!   blend holds a smaller one) and the plate and boss plus `π((10+s)² − 100) s` and the
+//!   round's own `40 A(8)` (the fill lies within radius `10 + s` of the axis, at most `s` above the
 //!   plate, and below the top only where the round took material away), and it
 //!   builds at every smaller listed size too; or it is refused with one fit for all three,
 //!   at least 3.99, that meets I4. Never larger built while smaller refused.
@@ -205,7 +205,7 @@ fn just_under_three() -> f64 {
 const WALL_TOP: &[[f64; 3]] = &[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]];
 const BOX_TOP: &[[f64; 3]] = &[[20.0, 0.0, 20.0], [20.0, 30.0, 20.0]];
 const CREASE_EDGE: &[[f64; 3]] = &[[10.0, 0.0, 2.5]];
-/// A point on the boss's foot circle, on the side away from the plate's round.
+/// A point on the boss's foot circle: its +y point, a quarter turn from the plate's round.
 const FOOT: &[[f64; 3]] = &[[38.0, 30.0, 10.0]];
 /// The three edges at the block's corner (40, 30, 20).
 const CORNER: [[f64; 3]; 3] = [[20.0, 30.0, 20.0], [40.0, 15.0, 20.0], [40.0, 30.0, 10.0]];
@@ -370,7 +370,9 @@ const CORNERS: &[CaseN] = &[
     ),
 ];
 
-/// Every row of this family that runs through `judge::table_n`, for the report and the sweep.
+/// The rows of this family that run through `judge::table_n`, for the report and the sweep.
+/// The checks run by hand (the foot past 3, the corners with the others held, the wall at
+/// its fit) are not rows of a table and stay out of it.
 pub(crate) fn cases() -> Vec<&'static CaseN> {
     SIZES.iter().chain(FEET_FLAT).chain(CORNERS).collect()
 }
@@ -383,19 +385,34 @@ const KNOWN_SIZES: &[Known] = &[];
 /// The foot rows.
 const KNOWN_FEET: &[Known] = &[
     Known {
-        case: "foot-*-4.5",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (round and chamfer; 3 builds right)",
-        row: "Z/foot",
+        case: "foot-round-4.5",
+        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        row: "Z/foot-round",
     },
     Known {
-        case: "foot-*-6",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (round and chamfer; 3 builds right)",
-        row: "Z/foot",
+        case: "foot-round-6",
+        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        row: "Z/foot-round",
     },
     Known {
-        case: "foot-*-9",
-        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (round and chamfer; 3 builds right)",
-        row: "Z/foot",
+        case: "foot-round-9",
+        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        row: "Z/foot-round",
+    },
+    Known {
+        case: "foot-chamfer-4.5",
+        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        row: "Z/foot-chamfer",
+    },
+    Known {
+        case: "foot-chamfer-6",
+        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        row: "Z/foot-chamfer",
+    },
+    Known {
+        case: "foot-chamfer-9",
+        cause: "unsupported: geom_rail_at_seam: past the flat top the rail along the foot's closed edge stops at the boss's seam instead of running on across it (3 builds right)",
+        row: "Z/foot-chamfer",
     },
 ];
 
@@ -404,23 +421,40 @@ const KNOWN_FEET: &[Known] = &[
 /// the `-held` rows check the fit as scx means it, and they pass.
 const KNOWN_CORNERS: &[Known] = &[
     Known {
-        case: "corner-chamfers-*-mitre",
-        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; scaled with them, as the suite's I4 asks, it is refused again",
-        row: "Z/corner-chamfers",
+        case: "corner-chamfers-1-1-3-mitre",
+        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; the suite's I4 scales all three by fit/3, and at 0.67, 0.67, 2 the third is again wider than the two others together, so it is refused at the named size",
+        row: "Z/corner-chamfers-1-1-3",
     },
     Known {
-        case: "corner-chamfers-*-facet",
-        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; scaled with them, as the suite's I4 asks, it is refused again",
-        row: "Z/corner-chamfers",
+        case: "corner-chamfers-1-1-3-facet",
+        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; the suite's I4 scales all three by fit/3, and at 0.67, 0.67, 2 the third is again wider than the two others together, so it is refused at the named size",
+        row: "Z/corner-chamfers-1-1-3",
+    },
+    Known {
+        case: "corner-chamfers-1-2-3-mitre",
+        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; the suite's I4 scales all three by fit/3, which keeps the third on the open bound of the two others together, so it is refused again at the named size",
+        row: "Z/corner-chamfers-1-2-3",
+    },
+    Known {
+        case: "corner-chamfers-1-2-3-facet",
+        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; the suite's I4 scales all three by fit/3, which keeps the third on the open bound of the two others together, so it is refused again at the named size",
+        row: "Z/corner-chamfers-1-2-3",
     },
 ];
 
 /// The sweep, by `<family>/<case id>`.
-const KNOWN_SWEEP: &[Known] = &[Known {
-    case: "Z/corner-chamfers-*",
-    cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; scaled with them, as I4 asks, it is refused again",
-    row: "Z/corner-chamfers",
-}];
+const KNOWN_SWEEP: &[Known] = &[
+    Known {
+        case: "Z/corner-chamfers-1-1-3-*",
+        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; the suite's I4 scales all three by fit/3, and at 0.67, 0.67, 2 the third is again wider than the two others together, so it is refused at the named size",
+        row: "Z/corner-chamfers-1-1-3",
+    },
+    Known {
+        case: "Z/corner-chamfers-1-2-3-*",
+        cause: "refused, wrong size: blend_too_large (BL42, BL43) names the third edge's fit with the other asks held; the suite's I4 scales all three by fit/3, which keeps the third on the open bound of the two others together, so it is refused again at the named size",
+        row: "Z/corner-chamfers-1-2-3",
+    },
+];
 
 fn finish(tally: &Tally, name: &str) {
     let report = tally.report(name);
@@ -456,6 +490,10 @@ fn wall_at_fit(kind: Kind, tally: &mut Tally) {
                 Outcome::Built { sound: Err(e), .. } => {
                     Verdict::new(Class::Defect, format!("built at {s}, but {e}"))
                 }
+                Outcome::Built { volume, .. } if !volume.is_finite() => Verdict::new(
+                    Class::Defect,
+                    format!("built at {s}, but the volume does not measure"),
+                ),
                 Outcome::Built { volume, .. } if (volume - want).abs() <= 1e-9 * want => {
                     Verdict::new(Class::Right, format!("at {s}: volume {volume}"))
                 }
@@ -514,9 +552,9 @@ fn other_class(out: &Outcome) -> Verdict {
 /// refused naming one fit for all, at least 3.99, that meets I4; and nothing builds at a size
 /// larger than one refused.
 fn feet(kind: Kind, tally: &mut Tally) {
-    const SIZES: [(f64, &str); 3] = [(4.5, "4.5"), (6.0, "6"), (9.0, "9")];
+    const FOOT_SIZES: [(f64, &str); 3] = [(4.5, "4.5"), (6.0, "6"), (9.0, "9")];
     let body = plate_and_boss().unwrap();
-    let ran: Vec<(String, Option<Vec<BlendAsk>>, Outcome)> = SIZES
+    let ran: Vec<(String, Option<Vec<BlendAsk>>, Outcome)> = FOOT_SIZES
         .iter()
         .map(|&(s, label)| {
             let id = format!("foot-{}-{label}", kind.name());
@@ -529,21 +567,35 @@ fn feet(kind: Kind, tally: &mut Tally) {
             }
         })
         .collect();
-    let built_max = SIZES
+    let built_max = FOOT_SIZES
         .iter()
         .zip(&ran)
         .filter(|(_, r)| r.2.body().is_some())
         .map(|(s, _)| s.0)
         .fold(0.0, f64::max);
+    // the least listed size that gives no body: a larger one that builds is out of order
+    let least_unbuilt = FOOT_SIZES
+        .iter()
+        .zip(&ran)
+        .filter(|(_, r)| r.2.body().is_none() && !matches!(r.2, Outcome::SetUp(_)))
+        .map(|(s, _)| s.0)
+        .fold(f64::INFINITY, f64::min);
     let first_fit = ran.iter().find_map(|r| match r.2 {
         Outcome::Refused { fits: Some(s), .. } => Some(s),
         _ => None,
     });
-    for (&(size, _), (id, a, out)) in SIZES.iter().zip(&ran) {
+    for (&(size, _), (id, a, out)) in FOOT_SIZES.iter().zip(&ran) {
         let mut v = match out {
             Outcome::Built { sound: Err(e), .. } => {
                 Verdict::new(Class::Defect, format!("built, but {e}"))
             }
+            Outcome::Built { volume, .. } if !volume.is_finite() => {
+                Verdict::new(Class::Defect, "built, but the volume does not measure")
+            }
+            Outcome::Built { .. } if least_unbuilt < size => Verdict::new(
+                Class::Defect,
+                format!("builds at {size} where {least_unbuilt} gives no body"),
+            ),
             Outcome::Built { volume, .. } => {
                 let (lo, hi) = foot_bounds(kind, size);
                 let tol = 1e-9 * hi;
@@ -710,10 +762,11 @@ fn corner_held(c: &CaseN, tally: &mut Tally) {
             tally.count(Invariant::NamedSize, n.is_ok());
             if *edge != Some(third) {
                 Verdict::new(Class::RefusedWrongSize, "names another edge than the third")
-            } else if *s < at_least() || *s > at_most() {
+            } else if *s <= at_least() || *s >= at_most() {
+                // open at both ends, as scx's own test asks
                 Verdict::new(
                     Class::RefusedWrongSize,
-                    format!("names {s}, outside [{}, {}]", at_least(), at_most()),
+                    format!("names {s}, outside ({}, {})", at_least(), at_most()),
                 )
             } else if let Err(e) = n {
                 Verdict::new(Class::RefusedWrongSize, e)
