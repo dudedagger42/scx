@@ -21,6 +21,7 @@ mod consumed;
 mod corner;
 mod corner_chamfers_and_apexes;
 mod corner_rounds;
+mod corner_setbacks_and_mixed;
 mod crowded_ball;
 mod ellipse_rim;
 mod end;
