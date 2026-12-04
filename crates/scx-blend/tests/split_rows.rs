@@ -7,20 +7,23 @@
 //! Six bases at one size each (`Box`, `LBlock`, `Corner3` 4; `CylRim`, `BossFoot` 3;
 //! `TwoEdges` 6), each transform as a round and as an equal chamfer (50 transforms twice, and
 //! two across a closed rim as a chamfer only). Every row runs through `suite::judge::table`:
-//! its closed-form volume and healed face count (I2), the same body as the unsplit run (I3),
-//! the contract (I1), two runs alike (I6) and the asks in any order alike (I7).
+//! its closed-form volume and healed face count (I2), the same body as the unsplit run on
+//! the 90 rows with a split (I3), the contract (I1), two runs alike (I6) and the asks in any
+//! order alike (I7).
 //!
 //! **Origin.** Ported row for row from the blend track's split suite (`SPLIT_ROWS` in
 //! `solidcore-ops/tests/tangent_rollover.rs` on `blendtrack/blend-track`, from its
 //! `EXPERIMENT.md`): the same ids, splits and picks, written fresh for scx. Synthetic
 //! recipes; no reporter file or measurement. History: on that track's solidcore baseline 24
 //! of the 102 failed at one level or both (14 refused at both, 10 failed inside the corner
-//! step), and none built a wrong body. scx's own figure is `KNOWN` below, measured at the
+//! step at one level or both), and none built a wrong body. scx's own figure is `KNOWN` below, measured at the
 //! commit in `suite`'s module doc: 36 rows right, 58 unsupported by name (48 `blend_unrolled`,
 //! BL16, a split line inside the band; 10 a rail at a seam or a crossing on a slanted cut) and
 //! 8 built with the right volume but one or three faces more once healed (the pieces of a
-//! chamfer, or of a round at the corner, over a split edge get surfaces equal only to
-//! rounding). No row builds a wrong volume. The healed face counts worked by hand hold on
+//! chamfer, or of a round at the corner, over a split edge get one surface in frames that
+//! differ by rounding, or by 6e-7 mm on the short piece, so `Draft::heal` keeps them apart).
+//! Those 8 are the `wrong` of the report's classes line; none of them, and no other row,
+//! builds a wrong volume (`the_rows_known_for_extra_faces_still_give_the_closed_form_volume`). The healed face counts worked by hand hold on
 //! every `none` row.
 //!
 //! scx does not propagate an ask along tangent edges: `suite::run::asks` chains each pick over
@@ -518,7 +521,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "box-across-short-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9); 8 faces once healed, not 7: the two chamfer planes over the split edge's pieces are one plane whose frames' origins differ by rounding (x 2.6e-23 against 6.0e-7), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
+        cause: "wrong: volume off by 0 (within 1e-9); 8 faces once healed, not 7: the two chamfer planes over the split edge's pieces are one plane whose frames' origins differ along the edge by 6.0e-7 mm (x 2.6e-23 against 6.0e-7), more than rounding, so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
         row: "S/box-across-short",
     },
     Known {
@@ -528,12 +531,12 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "cylrim-across-top-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9); 7 faces once healed, not 4: the four chamfer cones over the rim's pieces are one cone whose radii differ by rounding (15, 15.000000000000002, 15.000000000000004), so `Draft::heal`, which merges faces on one surface by `==`, keeps them apart",
+        cause: "wrong: volume off by 0 (within 1e-9); 7 faces once healed, not 4: the chamfer over the rim's pieces comes out as four cone faces of one cone whose radii differ by rounding (15, 15.000000000000002 twice, not side by side, and 15.000000000000004), so `Draft::heal`, which merges neighbouring faces on one surface by `==`, keeps all four; the top's two pieces do merge",
         row: "S/cylrim-across-top",
     },
     Known {
         case: "cylrim-across-top-1pick-chamfer",
-        cause: "wrong: volume off by 0 (within 1e-9); 7 faces once healed, not 4: the four chamfer cones over the rim's pieces are one cone whose radii differ by rounding (15, 15.000000000000002, 15.000000000000004), so `Draft::heal`, which merges faces on one surface by `==`, keeps them apart",
+        cause: "wrong: volume off by 0 (within 1e-9); 7 faces once healed, not 4: the chamfer over the rim's pieces comes out as four cone faces of one cone whose radii differ by rounding (15, 15.000000000000002 twice, not side by side, and 15.000000000000004), so `Draft::heal`, which merges neighbouring faces on one surface by `==`, keeps all four; the top's two pieces do merge",
         row: "S/cylrim-across-top-1pick",
     },
     Known {
@@ -636,9 +639,10 @@ fn every_split_row_is_in_a_test() {
     }
 }
 
-/// The rows known as `wrong:` for their healed face count alone still build the base's
-/// closed-form volume and pass the contract: the class `wrong` covers a volume error too, so
-/// without this a wrong volume on one of them would count as known.
+/// The rows known as `wrong:` for their healed face count alone (`volume off by 0`) still
+/// build the base's closed-form volume, pass the contract and have the healed face count their
+/// cause states: the class `wrong` covers a volume error and any face count, so without this
+/// a wrong volume or a further face on one of them would count as known.
 #[test]
 fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
     let rows: Vec<&Case> = CASES
@@ -646,14 +650,27 @@ fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
         .filter(|c| {
             KNOWN
                 .iter()
-                .any(|k| k.cause.starts_with("wrong:") && k.covers(c.id))
+                .any(|k| k.cause.starts_with("wrong: volume off by 0 ") && k.covers(c.id))
         })
         .collect();
     assert_eq!(rows.len(), 8);
     for c in rows {
+        let cause = KNOWN.iter().find(|k| k.covers(c.id)).unwrap().cause;
+        // "...; <n> faces once healed, not <m>: ..."
+        let stated: usize = cause
+            .split_once("; ")
+            .and_then(|(_, t)| t.split_once(' '))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap_or_else(|| panic!("{}: no face count in the cause", c.id));
         let body = apply(&base(c.base, Build::Direct).unwrap(), c.alters).unwrap();
         let a = asks(&body, c.picks, c.kind, c.size).unwrap();
-        let Outcome::Built { volume, sound, .. } = run(&body, &a, &BlendOptions::default()) else {
+        let Outcome::Built {
+            volume,
+            sound,
+            healed_faces,
+            ..
+        } = run(&body, &a, &BlendOptions::default())
+        else {
             panic!("{} no longer builds", c.id);
         };
         sound.unwrap_or_else(|e| panic!("{}: {e}", c.id));
@@ -664,6 +681,12 @@ fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
         assert!(
             (volume - want).abs() <= 1e-9 * want,
             "{}: volume {volume}, truth {want}: a wrong body, not only extra faces",
+            c.id
+        );
+        assert_eq!(
+            healed_faces,
+            Some(stated),
+            "{}: the healed faces moved",
             c.id
         );
     }
