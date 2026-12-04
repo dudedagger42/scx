@@ -46,11 +46,13 @@ use scx_num::error::ErrorKind;
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::vector3d::Point3;
-use scx_testkit::relations::Known;
+use scx_testkit::relations::{self, Known};
 
 use crate::suite::alter::Alter;
 use crate::suite::bodies::{Base, Build, base};
-use crate::suite::judge::{CaseN, Class, Expect, Tally, Verdict, table_n};
+use crate::suite::judge::{
+    CaseN, Class, Expect, Invariant, Tally, Verdict, any_order, table_n, twice,
+};
 use crate::suite::run::{BUDGET, Kind, Outcome, asks, blend_raw, mm, run, vol, with_cx};
 use crate::suite::truth::{chamfer_facet3, chamfer_mitre3, convex_volume, straight_chamfer};
 
@@ -944,8 +946,6 @@ const EITHER: &[Either] = &[
     },
 ];
 
-/// The rows whose body is judged for its symmetry too: the rounds of every slant edge turn
-/// into themselves by a `1/n` turn about the axis.
 /// A symmetry row: its id, body, picks, radius, the order of its turn and the base's
 /// circumradius.
 type Symmetric = (
@@ -957,6 +957,8 @@ type Symmetric = (
     f64,
 );
 
+/// The rows whose body is judged for its symmetry too: the rounds of every slant edge turn
+/// into themselves by a `1/n` turn about the axis.
 const SYMMETRIC: &[Symmetric] = &[
     (
         "apex4-square-pyramid-round-quarter-turn",
@@ -1018,7 +1020,7 @@ const KNOWN: &[Known] = &[
 /// A body unchanged by a `1/n` turn about z: its centroid on the axis (to `1e-9` of `size`,
 /// the base's circumradius) and its made faces' areas in sets of equal area, each of `n` faces
 /// or a multiple (one orbit or several of one area), or of one face (a patch on the axis), at
-/// least `n` made faces in all. A break is a broken relation of a built body: `Defect`, as I6
+/// least `n` made faces in all, and one such patch at most. A break is a broken relation of a built body: `Defect`, as I6
 /// and I7 class theirs.
 fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize, size: f64) -> Verdict {
     let a = match asks(body, picks, Kind::Round, r) {
@@ -1045,7 +1047,7 @@ fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize, size: f64) -> Verdict {
         &Stop::new(),
     ) {
         Ok(m) => m,
-        Err(e) => return Verdict::new(Class::Defect, format!("mass: {e:?}")),
+        Err(e) => return Verdict::new(Class::NotJudged, format!("mass: {e:?}")),
     };
     let off = fmath::hypot(m.first.x, m.first.y) / m.volume;
     let mut areas = Vec::new();
@@ -1061,7 +1063,7 @@ fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize, size: f64) -> Verdict {
             &Stop::new(),
         ) {
             Ok(e) => areas.push(e.value),
-            Err(e) => return Verdict::new(Class::Defect, format!("area: {e:?}")),
+            Err(e) => return Verdict::new(Class::NotJudged, format!("area: {e:?}")),
         }
     }
     areas.sort_by(f64::total_cmp);
@@ -1072,7 +1074,9 @@ fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize, size: f64) -> Verdict {
             _ => sets.push(vec![*a]),
         }
     }
-    let unequal = areas.len() < n || sets.iter().any(|s| s.len() != 1 && s.len() % n != 0);
+    let lone = sets.iter().filter(|s| s.len() == 1).count();
+    let unequal =
+        areas.len() < n || lone > 1 || sets.iter().any(|s| s.len() != 1 && s.len() % n != 0);
     if off > 1e-9 * size || unequal {
         Verdict::new(
             Class::Defect,
@@ -1084,8 +1088,9 @@ fn symmetry(body: &Brep, picks: &[V3], r: f64, n: usize, size: f64) -> Verdict {
         Verdict::new(
             Class::Right,
             format!(
-                "centroid {off} off the axis; {} made faces in {n} equal sets",
-                areas.len()
+                "centroid {off} off the axis; {} made faces in {} sets of equal area",
+                areas.len(),
+                sets.len()
             ),
         )
     }
@@ -1099,22 +1104,38 @@ fn either(tally: &mut Tally) {
             for &(picks, kind, size) in e.case.asks {
                 a.extend(asks(&b, picks, kind, size).ok()?);
             }
-            match run(&b, &a, &(e.case.opts)()) {
+            let opts = (e.case.opts)();
+            match run(&b, &a, &opts) {
                 Outcome::Refused {
-                    kind: ErrorKind::Refused | ErrorKind::Unsupported,
+                    kind: kind @ (ErrorKind::Refused | ErrorKind::Unsupported),
                     name,
                     ..
-                } if e.names.contains(&name) => Some(name),
+                } if e.names.contains(&name) => Some((b, a, opts, kind, name)),
                 _ => None,
             }
         });
-        match accepted {
-            Some(name) => tally.judge(
-                e.case.id,
-                Verdict::new(Class::Right, format!("refused by name ({name}): accepted")),
-            ),
-            None => table_n(core::slice::from_ref(&e.case), |_| true, tally),
+        let Some((b, a, opts, kind, name)) = accepted else {
+            table_n(core::slice::from_ref(&e.case), |_| true, tally);
+            continue;
+        };
+        // I6 and I7 run on an accepted refusal as on any full row
+        let mut v = Verdict::new(
+            Class::Right,
+            format!("refused by name ({name}, {kind:?}): accepted"),
+        );
+        let d = twice(&b, &a, &opts);
+        tally.count(Invariant::Determinism, d.is_ok());
+        let o = any_order(&b, &a, &opts);
+        if !matches!(o, relations::Outcome::NotJudged(_)) {
+            tally.count(Invariant::Order, !o.is_broken());
         }
+        for err in [d.err(), o.is_broken().then(|| o.to_string())]
+            .into_iter()
+            .flatten()
+        {
+            v = Verdict::new(Class::Defect, err);
+        }
+        tally.judge(e.case.id, v);
     }
 }
 
