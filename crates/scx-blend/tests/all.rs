@@ -67,6 +67,7 @@ mod reported_corners;
 mod reported_earlier_round;
 mod reported_invalid_results;
 mod reported_rail_and_seam;
+mod reported_speed;
 mod rim_full_width;
 mod ring_end;
 mod roll_on;
