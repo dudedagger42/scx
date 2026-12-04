@@ -80,6 +80,8 @@ mod size;
 mod slant_rim;
 mod spindle_round;
 mod sub_reach;
+mod suite;
+mod suite_selftest;
 mod swept_turn;
 mod tangent_rollover;
 mod too_large;
