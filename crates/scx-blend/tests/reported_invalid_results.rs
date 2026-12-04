@@ -1059,8 +1059,8 @@ pub(crate) const PART_1: &[Standin] = &[
 ];
 
 /// A stand-in whose asks no `Kind` and smooth run write: a chord width (`Size::ChordWidth`),
-/// or one edge asked without the edges it runs on into (an End at a smooth run-on, plan
-/// 3.7's `chain-over-earlier-round-unchained`). Run beside the table by
+/// or one edge asked without the edges it runs on into (an End at a smooth run-on, scx's
+/// row `BL41`). Run beside the table by
 /// [`judge_hand`], with the invariants `judge::table_n` runs, into the same `KNOWN`.
 pub(crate) struct Hand {
     /// `#N`.
@@ -1109,10 +1109,21 @@ fn end13696_r1(body: &Brep) -> Result<Vec<BlendAsk>, String> {
     end13696(body, 1.0)
 }
 
-/// #13696's End: the round `r` on the straight 17 alone ends on a plane cap square to the edge
-/// at `y = 17`, where the top still stands, so it takes `17 A(r)`.
+/// #13696's End at a smooth run-on (scx's row `BL41`, `tests/run_on.rs`): past `y = 17` the
+/// earlier round's end arc turns down into the face `x = 0`, away from the round, so the
+/// rolling ball runs on past the vertex until it leaves the material, with no cap. The round
+/// takes `17 A(r)` up to the vertex; past it, the top is `z = 17 + √(9 − s²)` at
+/// `y = 17 + s`, `h = r − 3 + √(9 − s²)` above the ball's centre line `z = 20 − r`, and the
+/// round takes the part of the corner square above that line and under the top that lies
+/// outside the ball's circle, `r h − (h/2 √(r² − h²) + r²/2 asin(h/r))`, until `h = 0` at
+/// `s = √(6r − r²)`: a one-dimensional integral of an exact section area.
 fn end13696_truth(r: f64) -> f64 {
-    cube13696_v0() - straight_round(r, 17.0)
+    let outside = |s: f64| {
+        let h = r - 3.0 + (9.0 - s * s).sqrt();
+        r * h - (0.5 * h * (r * r - h * h).max(0.0).sqrt() + 0.5 * r * r * fmath::asin(h / r))
+    };
+    let past = integral(outside, 0.0, (6.0 * r - r * r).sqrt());
+    cube13696_v0() - straight_round(r, 17.0) - past
 }
 
 fn end13696_t05() -> f64 {
@@ -1131,11 +1142,11 @@ fn end13696_t1() -> f64 {
 pub(crate) const HAND_1: &[Hand] = &[
     Hand {
         issue: "#13696",
-        what: "the end face's top edge alone rounded 0.5: an End at the earlier round's smooth end arc, capped at the run-on",
+        what: "the end face's top edge alone rounded 0.5: an End at the earlier round's smooth end arc, the ball running on past the vertex",
         id: "13696-end-at-an-earlier-round-s-end-arc-r0.5",
         body: cube13696,
         asks: end13696_r05,
-        expect: volume(end13696_t05, 9),
+        expect: volume(end13696_t05, 8),
     },
     Hand {
         issue: "#13696",
@@ -1143,7 +1154,7 @@ pub(crate) const HAND_1: &[Hand] = &[
         id: "13696-end-at-an-earlier-round-s-end-arc-r0.6",
         body: cube13696,
         asks: end13696_r06,
-        expect: volume(end13696_t06, 9),
+        expect: volume(end13696_t06, 8),
     },
     Hand {
         issue: "#13696",
@@ -1151,7 +1162,7 @@ pub(crate) const HAND_1: &[Hand] = &[
         id: "13696-end-at-an-earlier-round-s-end-arc-r1",
         body: cube13696,
         asks: end13696_r1,
-        expect: volume(end13696_t1, 9),
+        expect: volume(end13696_t1, 8),
     },
     Hand {
         issue: "#17390",
@@ -1227,19 +1238,9 @@ const KNOWN: &[Known] = &[
         row: "I/13696-chain-into-an-earlier-round-s-end-arc-r2",
     },
     Known {
-        case: "13696-end-at-an-earlier-round-s-end-arc-r0.5",
-        cause: "wrong: volume off by -4.913e-6 relative (7960.4205 against 7960.4596): the round on the edge alone is not capped at y = 17, where the earlier round's end arc runs on (as R/chain-over-earlier-round-unchained); its cylinder runs on past the vertex. Valid, and the 1.15e-4 loop gap of the report is gone",
-        row: "I/13696-end-at-an-earlier-round-s-end-arc-r0.5",
-    },
-    Known {
         case: "13696-end-at-an-earlier-round-s-end-arc-r0.6",
-        cause: "unsupported: blend_corner (BL10): the corner at the vertex is a chain whose rail runs out of its reach; the radii 0.5 and 1 build",
+        cause: "unsupported: blend_corner (BL10): the corner at the vertex is a chain whose rail runs out of its reach; the radii 0.5 and 1 run on to the closed form",
         row: "I/13696-end-at-an-earlier-round-s-end-arc-r0.6",
-    },
-    Known {
-        case: "13696-end-at-an-earlier-round-s-end-arc-r1",
-        cause: "wrong: volume off by -2.742e-5 relative (7957.5052 against 7957.7234): not capped at y = 17, as at r 0.5; its cylinder runs on past the vertex",
-        row: "I/13696-end-at-an-earlier-round-s-end-arc-r1",
     },
     Known {
         case: "13748-teardrop-rim-*",
@@ -1503,6 +1504,20 @@ fn the_invalid_result_closed_forms_agree_with_a_second_derivation() {
         notch16657_on_the_rim(),
         "rim fill",
     );
+    // #13696's run-on piece: at the vertex the whole spandrel is outside the ball, and it
+    // closes at s = √(6r − r²), where the top comes down to the ball's centre line
+    for r in [0.5, 1.0] {
+        let h = |s: f64| r - 3.0 + (9.0 - s * s).sqrt();
+        close(h(0.0), r, "run-on starts with the whole square");
+        close(
+            h((6.0 * r - r * r).sqrt()),
+            0.0,
+            "run-on ends on the centre line",
+        );
+        let full = cube13696_v0() - straight_round(r, 17.0);
+        let past = full - end13696_truth(r);
+        assert!(past > 0.0 && past < spandrel(r) * (6.0 * r - r * r).sqrt());
+    }
     // the notch plan's area
     let n = NOTCH_PLAN.len();
     let twice_area: f64 = (0..n)
