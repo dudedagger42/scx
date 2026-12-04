@@ -510,7 +510,7 @@ fn just_under_three() -> f64 {
 /// #14073: the round 1 on the loop between the chamfer (45°) and the sides, an edge of
 /// interior angle 135° whose section is `truth::wedge_spandrel(1, 3π/4)` all along: 300 of
 /// straight edges and four quarter rims of radius 5, on which the section's centroid lies
-/// between 4 and 5 from the corner's axis (its tangent points are `cot 67.5° < 1` from the
+/// between 4 and 5 from the corner's axis (in fact past 4.7) (its tangent points are `cot 67.5° < 1` from the
 /// edge), so by Pappus each rim takes between `π/2 · 4` and `π/2 · 5` times the section.
 fn loop14073_lo() -> f64 {
     plate14073_v0() - wedge_spandrel(1.0, 0.75 * PI) * (300.0 + 2.0 * PI * 5.0)
@@ -548,8 +548,9 @@ fn groove16936_control() -> f64 {
 }
 
 /// #16936: the round 1, which needs more of the top face than the earlier round leaves near
-/// the far end. The two must meet; the ball stays within 1 of the groove's wall and within 2
-/// of the top, so the round takes at most a `1 × 2` prism along the edge.
+/// the far end. The two must meet; the round takes material only near the groove's wall
+/// (about 1.1 from it where the ball rolls onto the earlier round) and within 1 of the top, so
+/// at most a `2 × 1` prism along the edge.
 fn groove16936_lo() -> f64 {
     block16936_v0() - 2.0 * groove_edge()
 }
