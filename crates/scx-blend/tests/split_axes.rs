@@ -14,9 +14,9 @@
 //!   (crossings at x = 30 and x = 5.45). As in the experiment, the split line ends on the left
 //!   top edge at y = 2 (1.5 for a law), inside the band, so each plane split also puts a split
 //!   vertex at the open End and cuts the left top edge there (and, at a corner, the right top
-//!   edge at y = 6, the third picked edge). Open picks the front top edge (20, 0, 20); Join adds
-//!   the upright edge (40, 0, 10); corner adds the top edge (40, 15, 20) as well. Sizes 4 and
-//!   2.5.
+//!   edge at y = 6, 5.5 for a law, the third picked edge). Open picks the front top edge
+//!   (20, 0, 20); Join adds the upright edge (40, 0, 10); corner adds the top edge
+//!   (40, 15, 20) as well. Sizes 4 and 2.5.
 //! - **Cylinder:** [`Base::FlatCyl`], its curved face split by the plane through (0, 0, 20)
 //!   with normal (0.02, 0, 1). The wall is open, so the cut is an ellipse arc from upright edge
 //!   to upright edge, at z 19.84 on both: it crosses the picked edge's rail once and cuts the
@@ -26,8 +26,9 @@
 //! - **Kinds:** a two-distance chamfer takes 0.625 of the size as its second distance, its
 //!   first on the face each edge has in the direction (−0.1, 1, 0) (plane) or (−0.6, 0.4, −1)
 //!   (cylinder); `run::asks` asks the edges one ask per such face, so the pieces of a split
-//!   face are separate asks. A law runs linearly from 0.75 to 1.25 of the size along each picked run from
-//!   its least end; it takes one run per ask, so a Join or corner law is one ask per edge.
+//!   face are separate asks. A law runs linearly from 0.75 to 1.25 of the size along each
+//!   picked run from its least end; it takes one run per ask, so a Join or corner law is one
+//!   ask per edge.
 //!
 //! **Truths.** Unsplit: on the plane's open end the closed forms (`24000 − 40 A(s)`,
 //! `24000 − 20 s²`, `24000 − 40 · s · 0.625 s / 2`, and for the law
@@ -415,7 +416,7 @@ pub(crate) fn cases() -> &'static [CaseN] {
 
 /// Cases that do not meet their expectation at the scx commit in the module doc. An exact
 /// entry stands before the wildcard that would also cover it: the first match counts. A
-/// `row` is `A/` and the first unsplit cell the entry covers.
+/// `row` is `A/` and the unsplit cell of the first row the entry covers.
 pub(crate) const KNOWN: &[Known] = &[
     Known {
         case: "box-*-round-4-slant",
@@ -748,7 +749,7 @@ fn the_flat_and_wall_round_area_agrees_with_a_polar_integral() {
 /// The whole grid in one tally and the experiment's table over all 60 cells.
 #[test]
 #[ignore = "wide sweep: CI's slow tier"]
-fn the_axes_table_over_the_whole_grid() {
+fn wide_axes_table_over_the_whole_grid() {
     let mut tally = Tally::new(KNOWN);
     table_n(CELLS, |_| true, &mut tally);
     let ran: Vec<&str> = CELLS.iter().map(|c| c.id).collect();
