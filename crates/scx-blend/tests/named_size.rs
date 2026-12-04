@@ -590,7 +590,10 @@ fn feet(kind: Kind, tally: &mut Tally) {
     let built_max = FOOT_SIZES
         .iter()
         .zip(&ran)
-        .filter(|(_, r)| r.2.body().is_some())
+        // a body that fails I1 or does not measure is no proof the size is buildable
+        .filter(|(_, r)| {
+            matches!(r.2, Outcome::Built { sound: Ok(()), volume, .. } if volume.is_finite())
+        })
         .map(|(s, _)| s.0)
         .fold(0.0, f64::max);
     let first_fit = ran.iter().find_map(|r| match r.2 {
