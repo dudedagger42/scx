@@ -93,7 +93,9 @@ jobs:
       # The SSI corpus score is not run here: the corpus is not in the pin's public mirror (it sits
       # outside solidcore/), and a full score takes about 10 minutes. It runs locally (04, 11-27).
 
+  # On main only: it keeps the bench crate from rotting, which no branch has to wait for.
   bench-compile:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
