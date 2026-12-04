@@ -5,11 +5,13 @@
 //! must add material; a round of a rim whose wall is a ruled B-spline, as a loft writes it; a
 //! round whose tangent chain runs into an earlier round's end arc; the rims of a sphere less
 //! three crossing holes, and the crossing of two of the holes; a closed profile meeting
-//! itself at a tip, its rim rounded; a concave corner round whose band ends at, or just
-//! short of, its face's far vertex; a round whose ends lie past its wall's domain, on an
+//! itself at a tip, its rim rounded; a concave corner round whose band ends just short of,
+//! just past or well past its face's far vertex; a round whose ends lie past its wall's domain, on an
 //! exact rational B-spline wall and on the analytic one; and a chord on both rims of a wall
 //! too thin for it. Invariant I1 is the gate of every row (the reports are of bodies that
-//! build but are not valid); a closed form or closed-form bounds judges the volume.
+//! build but are not valid); a closed form or closed-form bounds judges the volume. Rows whose
+//! asks no `Kind` writes (a chord width; one edge asked without its smooth run) are hand rows,
+//! run with the same invariants beside the table.
 //!
 //! Recipes: synthetic stand-ins from the public text of the issues each row names (read with
 //! `gh issue view`); no reporter file, name, part or attachment coordinate is in any of them.
@@ -31,7 +33,7 @@
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, SQRT_2};
 use std::sync::Arc;
 
-use scx_blend::{BlendOptions, Size};
+use scx_blend::{BlendAsk, BlendOptions, Size};
 use scx_boolean::BooleanOp;
 use scx_brep::Brep;
 use scx_num::extent2d::Extent2d;
@@ -44,12 +46,18 @@ use scx_surface::Surface;
 use scx_testkit::bodies::made;
 use scx_testkit::relations::Known;
 
+use crate::suite::alter::split_by_plane;
 use crate::suite::bodies::{block_at, combine, prism_in};
 use crate::suite::judge::{
-    CaseN, Class, Expect, Invariant, Tally, Verdict, against_truth, named_size, table_n, twice,
+    CaseN, Class, Expect, Invariant, Tally, Verdict, against_truth, any_order, named_size, table_n,
+    twice,
 };
-use crate::suite::run::{Kind, Outcome, asks, doc, mm, run, try_face_at, vol, with_cx};
-use crate::suite::truth::{integral, ring_chamfer, ring_round, spandrel, straight_round};
+use crate::suite::run::{
+    Kind, Outcome, ask_of, asks, doc, mm, run, try_edge_at, try_face_at, vol, with_cx,
+};
+use crate::suite::truth::{
+    integral, ring_chamfer, ring_round, spandrel, spandrel_centroid, straight_round, wedge_spandrel,
+};
 
 /// One stand-in: the issue it stands in for, its group and what its body shows, and the case.
 pub(crate) struct Standin {
@@ -83,16 +91,19 @@ fn pt(x: f64, y: f64) -> Point2 {
     Point2::new(x, y)
 }
 
-/// `body` with the face through `at` on its surface's exact NURBS image: the same point set,
-/// its wall written as a loft writes it. A closed face's image covers one whole turn from the
-/// start of its box, so its seam stays where it was.
+/// `body` with the face through `at` on its surface's exact NURBS image over the face's own
+/// box: the same point set, its wall written as a loft writes it, its domain ending where the
+/// face ends. A closed face (its box one whole period wide) is imaged over one whole turn from
+/// the start of its box, so its seam stays where it was.
 fn as_nurbs(body: &Brep, at: [f64; 3]) -> Result<Brep, String> {
     let f = try_face_at(body, at)?;
     let face = body.face(f).ok_or("face gone")?;
     let b = face.uv_box().ok_or("the face has no uv box")?;
     let over = match face.surface().domain().u.period() {
-        Some(turn) => Extent2d::from_bounds(b.x_min(), b.y_min(), b.x_min() + turn, b.y_max()),
-        None => Some(b),
+        Some(turn) if b.x_length() >= turn - 1e-9 => {
+            Extent2d::from_bounds(b.x_min(), b.y_min(), b.x_min() + turn, b.y_max())
+        }
+        _ => Some(b),
     }
     .ok_or("an empty box")?;
     let image = face
@@ -148,10 +159,39 @@ fn frustum_analytic() -> Result<Brep, String> {
     checked(b, frustum_v0(), "#13682's frustum")
 }
 
-/// The frustum with its wall on its exact NURBS image: degree 1 along the rulings, a ruled
-/// B-spline as the loft's walls are.
+/// A point on each quarter of the frustum's wall at mid height (radius 12.5, at 45°, 135°,
+/// 225° and 315°).
+const FRUSTUM_QUARTERS: [[f64; 3]; 4] = [
+    [Q45, Q45, 15.0],
+    [-Q45, Q45, 15.0],
+    [-Q45, -Q45, 15.0],
+    [Q45, -Q45, 15.0],
+];
+
+/// `12.5 cos 45°`.
+const Q45: f64 = 8.838_834_764_831_844;
+
+/// The frustum with its wall cut through the axis into four quarters, as the loft from a
+/// square to a circle in four quarter arcs has four walls, and each quarter put on its exact
+/// NURBS image: degree 1 along the rulings, a ruled B-spline as the loft's walls are. The rim
+/// is then four quarter arcs, each between the top and its own B-spline patch, and no rail
+/// crosses a seam.
 fn frustum_nurbs() -> Result<Brep, String> {
-    let b = as_nurbs(&frustum_analytic()?, [0.0, -12.5, 15.0])?;
+    let b = frustum_analytic()?;
+    let [a, bq, c, d] = FRUSTUM_QUARTERS;
+    // the cut through x = 0 leaves the wall's seam (at y = 0, x > 0) an edge between the two
+    // quarters on that side, so only the half x < 0 is cut through y = 0
+    let b = split_by_plane(&b, d, [0.0; 3], [1.0, 0.0, 0.0])?;
+    let mut b = split_by_plane(&b, c, [0.0; 3], [0.0, 1.0, 0.0])?;
+    if b.faces().len() != 6 {
+        return Err(format!(
+            "the wall in {} faces, not 4 quarters",
+            b.faces().len() - 2
+        ));
+    }
+    for q in [a, bq, c, d] {
+        b = as_nurbs(&b, q)?;
+    }
     checked(b, frustum_v0(), "#13682's NURBS frustum")
 }
 
@@ -404,7 +444,7 @@ fn leaning_rim(r: f64, beta: f64) -> (f64, f64) {
     let t2u = t * fmath::cos(alpha);
     let phi = PI - alpha;
     let g = 4.0 * r * fmath::sin(phi / 2.0) / (3.0 * phi);
-    let s = t * r - phi * r * r / 2.0;
+    let s = wedge_spandrel(r, alpha);
     let m = t * r / 2.0 * (t + cu) / 3.0 + t * r / 2.0 * (cu + t2u) / 3.0
         - phi * r * r / 2.0 * (cu - g * fmath::cos(half));
     (s, m)
@@ -509,22 +549,47 @@ fn sphere_v0_hi() -> f64 {
     sphere_v0()
 }
 
-/// #13748: a round `r` of the teardrop's rim takes only points within `r` of the top and
-/// within `r` of the wall (the profile is convex), at most `r² L` with `L` the rim's length.
+/// The teardrop's interior angle at its tip: its two tangents there are `(2, −1)` and
+/// `(2, 1)`, so `2 atan(1/2)`, about 53°.
+fn teardrop_tip() -> f64 {
+    2.0 * fmath::atan(0.5)
+}
+
+/// #13748: the rim's round `r` counted along the whole smooth run to the tip from both sides.
+/// The profile is convex with its least radius of curvature 1.875 (at its far end), more than
+/// `r`, so by Pappus the section `A(r)` sweeps with its centroid `c(r)` inside the wall, along
+/// a path `L − c(r) Θ` long, `Θ = ∫ κ ds = π + tip` the tangent's turn along the smooth run
+/// (the whole turn less the tip's outer angle).
+fn teardrop_counted(r: f64) -> f64 {
+    spandrel(r) * (teardrop_rim() - spandrel_centroid(r) * (PI + teardrop_tip()))
+}
+
+/// The two ends meet at the tip in a mitre: each end's counted round past the mitre's plane
+/// is given back, at most `A(r)` along `r cot(tip/2) = 2r` per end, so the round takes between
+/// the counted volume less `4r A(r)` (doubled for the ends' slight curvature, `8r A(r)`) and
+/// the counted volume.
 fn teardrop_lo(r: f64) -> f64 {
-    teardrop_v0() - r * r * teardrop_rim()
+    teardrop_v0() - teardrop_counted(r)
+}
+
+fn teardrop_hi(r: f64) -> f64 {
+    teardrop_v0() - teardrop_counted(r) + 8.0 * r * spandrel(r)
 }
 
 fn teardrop_r05_lo() -> f64 {
     teardrop_lo(0.5)
 }
 
+fn teardrop_r05_hi() -> f64 {
+    teardrop_hi(0.5)
+}
+
 fn teardrop_r1_lo() -> f64 {
     teardrop_lo(1.0)
 }
 
-fn teardrop_hi() -> f64 {
-    teardrop_v0()
+fn teardrop_r1_hi() -> f64 {
+    teardrop_hi(1.0)
 }
 
 /// #16657: the concave upright corner rounded `r ≤ 10`: the notch is empty up to the top, so
@@ -546,13 +611,31 @@ fn notch16657_graze() -> f64 {
     notch16657_round(NOTCH_GRAZE)
 }
 
-/// A band wider than the face `x = 0` passes its sharp far edge: refused, naming at most 10.
-fn notch_face() -> f64 {
-    NOTCH_FACE
+/// The band 5e-6 past the far vertex, inside its zone (the issue's case). Whether the rail is
+/// ended at the vertex or the round left whole, the volume lies between the round of 10 and
+/// the round of `10 + 5e-6`, `1.4e-8` relative apart.
+const NOTCH_PAST_ZONE: f64 = NOTCH_FACE + 5e-6;
+
+fn notch16657_at_face() -> f64 {
+    notch16657_round(NOTCH_FACE)
 }
 
-fn just_under_notch_face() -> f64 {
-    NOTCH_FACE * (1.0 - 2e-3)
+fn notch16657_past_zone() -> f64 {
+    notch16657_round(NOTCH_PAST_ZONE)
+}
+
+/// A band wider than the face `x = 0` passes its sharp far edge. As plan 3.7's
+/// `roll-sharp-rim-step`: it builds, the round resting on the sharp rim (the body at least,
+/// at most the body and the square prism `r × r` over the plate's 5), or is refused naming a
+/// size of at most 10 (judged `refused, buildable` here).
+const NOTCH_PAST: f64 = 10.5;
+
+fn notch16657_v0_lo() -> f64 {
+    notch16657_v0()
+}
+
+fn notch16657_past_hi() -> f64 {
+    notch16657_v0() + 5.0 * NOTCH_PAST * NOTCH_PAST
 }
 
 /// #16822: the round `r` on the arc's rim takes at least the ring of its 240°
@@ -639,6 +722,11 @@ const fn bounds(lo: fn() -> f64, hi: fn() -> f64) -> Expect {
 const fn refused(at_least: fn() -> f64, at_most: fn() -> f64) -> Expect {
     Expect::Refused { at_least, at_most }
 }
+
+/// The NURBS frustum's faces after its rim's blend: the top, the bottom, the four quarter
+/// patches (four surfaces, which no heal merges) and the blend's four pieces, one along each
+/// quarter arc on its own patch.
+const NURBS_FRUSTUM_FACES: usize = 10;
 
 const FRUSTUM_RIM: &[[f64; 3]] = &[[7.071_067_811_865_475_5, 7.071_067_811_865_475_5, 30.0]];
 
@@ -732,7 +820,7 @@ pub(crate) const PART_1: &[Standin] = &[
             "13682-ruled-bspline-rim-r0.5",
             frustum_nurbs,
             &[(FRUSTUM_RIM, Kind::Round, 0.5)],
-            volume(frustum_r05, 4),
+            volume(frustum_r05, NURBS_FRUSTUM_FACES),
         ),
     },
     Standin {
@@ -743,7 +831,7 @@ pub(crate) const PART_1: &[Standin] = &[
             "13682-ruled-bspline-rim-r2",
             frustum_nurbs,
             &[(FRUSTUM_RIM, Kind::Round, 2.0)],
-            volume(frustum_r2, 4),
+            volume(frustum_r2, NURBS_FRUSTUM_FACES),
         ),
     },
     Standin {
@@ -754,7 +842,7 @@ pub(crate) const PART_1: &[Standin] = &[
             "13682-ruled-bspline-rim-chamfer1",
             frustum_nurbs,
             &[(FRUSTUM_RIM, Kind::Chamfer, 1.0)],
-            volume(frustum_chamfer1, 4),
+            volume(frustum_chamfer1, NURBS_FRUSTUM_FACES),
         ),
     },
     Standin {
@@ -842,7 +930,7 @@ pub(crate) const PART_1: &[Standin] = &[
             "13748-teardrop-rim-r0.5",
             teardrop,
             &[(TEARDROP_RIM, Kind::Round, 0.5)],
-            bounds(teardrop_r05_lo, teardrop_hi),
+            bounds(teardrop_r05_lo, teardrop_r05_hi),
         ),
     },
     Standin {
@@ -853,7 +941,7 @@ pub(crate) const PART_1: &[Standin] = &[
             "13748-teardrop-rim-r1",
             teardrop,
             &[(TEARDROP_RIM, Kind::Round, 1.0)],
-            bounds(teardrop_r1_lo, teardrop_hi),
+            bounds(teardrop_r1_lo, teardrop_r1_hi),
         ),
     },
     Standin {
@@ -892,12 +980,23 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "#16657",
         group: "F14",
-        what: "the band wider than the face, past its sharp far edge: refused, naming at most the face's 10",
+        what: "the band 10.5 wider than the face, past its sharp far edge: the round rests on the sharp rim, or is refused naming at most 10",
         case: row(
             "16657-concave-corner-band-past-the-far-vertex",
             notch16657,
-            &[(&[[0.0, 0.0, 2.5]], Kind::Round, 10.5)],
-            refused(just_under_notch_face, notch_face),
+            &[(&[[0.0, 0.0, 2.5]], Kind::Round, NOTCH_PAST)],
+            bounds(notch16657_v0_lo, notch16657_past_hi),
+        ),
+    },
+    Standin {
+        issue: "#16657",
+        group: "F14",
+        what: "the band 5e-6 past the far vertex, inside its zone, as the issue measured it: the volume between the rounds of 10 and 10 + 5e-6",
+        case: row(
+            "16657-concave-corner-band-ends-within-the-zone-past-the-far-vertex",
+            notch16657,
+            &[(&[[0.0, 0.0, 2.5]], Kind::Round, NOTCH_PAST_ZONE)],
+            bounds(notch16657_at_face, notch16657_past_zone),
         ),
     },
     Standin {
@@ -957,11 +1056,163 @@ pub(crate) const PART_1: &[Standin] = &[
     },
 ];
 
-/// #17390 asked as a chord width (`Size::ChordWidth`), which no `Kind` writes: run beside the
-/// table, judged into the same `KNOWN`.
-const CHORD_ID: &str = "17390-chord-width-on-a-thin-wall";
+/// A stand-in whose asks no `Kind` and smooth run write: a chord width (`Size::ChordWidth`),
+/// or one edge asked without the edges it runs on into (an End at a smooth run-on, plan
+/// 3.7's `chain-over-earlier-round-unchained`). Run beside the table by
+/// [`judge_hand`], with the invariants `judge::table_n` runs, into the same `KNOWN`.
+pub(crate) struct Hand {
+    /// `#N`.
+    pub issue: &'static str,
+    /// What the body and the ask show.
+    pub what: &'static str,
+    /// The case id.
+    pub id: &'static str,
+    /// The body.
+    pub body: fn() -> Result<Brep, String>,
+    /// The asks on it.
+    pub asks: fn(&Brep) -> Result<Vec<BlendAsk>, String>,
+    /// What it must give.
+    pub expect: Expect,
+}
 
-/// Every case of the file's tables (SX-05's sweep and SX-27's report read it).
+/// #17390's two rims asked as a chord width of 5.
+fn chord_asks(body: &Brep) -> Result<Vec<BlendAsk>, String> {
+    let mut a = asks(body, WALL_RIMS, Kind::Round, 1.0)?;
+    for x in &mut a {
+        x.size = Size::ChordWidth(mm(5.0));
+    }
+    Ok(a)
+}
+
+/// #13696's end face top edge alone (from the front to where it runs on into the earlier
+/// round's end arc), rounded `r`.
+fn end13696(body: &Brep, r: f64) -> Result<Vec<BlendAsk>, String> {
+    Ok(vec![ask_of(
+        body,
+        vec![try_edge_at(body, [0.0, 8.0, 20.0])?],
+        Kind::Round,
+        r,
+    )?])
+}
+
+fn end13696_r05(body: &Brep) -> Result<Vec<BlendAsk>, String> {
+    end13696(body, 0.5)
+}
+
+fn end13696_r06(body: &Brep) -> Result<Vec<BlendAsk>, String> {
+    end13696(body, 0.6)
+}
+
+fn end13696_r1(body: &Brep) -> Result<Vec<BlendAsk>, String> {
+    end13696(body, 1.0)
+}
+
+/// #13696's End: the round `r` on the straight 17 alone ends on a plane cap square to the edge
+/// at `y = 17`, where the top still stands, so it takes `17 A(r)`.
+fn end13696_truth(r: f64) -> f64 {
+    cube13696_v0() - straight_round(r, 17.0)
+}
+
+fn end13696_t05() -> f64 {
+    end13696_truth(0.5)
+}
+
+fn end13696_t06() -> f64 {
+    end13696_truth(0.6)
+}
+
+fn end13696_t1() -> f64 {
+    end13696_truth(1.0)
+}
+
+/// SX-19's hand-asked rows.
+pub(crate) const HAND_1: &[Hand] = &[
+    Hand {
+        issue: "#13696",
+        what: "the end face's top edge alone rounded 0.5: an End at the earlier round's smooth end arc, capped at the run-on",
+        id: "13696-end-at-an-earlier-round-s-end-arc-r0.5",
+        body: cube13696,
+        asks: end13696_r05,
+        expect: volume(end13696_t05, 9),
+    },
+    Hand {
+        issue: "#13696",
+        what: "the same at 0.6",
+        id: "13696-end-at-an-earlier-round-s-end-arc-r0.6",
+        body: cube13696,
+        asks: end13696_r06,
+        expect: volume(end13696_t06, 9),
+    },
+    Hand {
+        issue: "#13696",
+        what: "the same at 1",
+        id: "13696-end-at-an-earlier-round-s-end-arc-r1",
+        body: cube13696,
+        asks: end13696_r1,
+        expect: volume(end13696_t1, 9),
+    },
+    Hand {
+        issue: "#17390",
+        what: "a chord width 5 on both rims of the 4 mm wall, as the report asked it: the chords meet at 2√2",
+        id: "17390-chord-width-on-a-thin-wall",
+        body: wall17390,
+        asks: chord_asks,
+        expect: refused(just_under_wall_half_chord, wall_half_chord),
+    },
+];
+
+/// One hand row judged into `tally` as `judge::table_n` judges a table's row: I1 and the
+/// truth, I4 on a sized refusal, I6 and I7.
+fn judge_hand(h: &Hand, tally: &mut Tally) {
+    let (body, a) = match (h.body)().and_then(|b| (h.asks)(&b).map(|a| (b, a))) {
+        Ok(x) => x,
+        Err(e) => {
+            tally.judge(h.id, Verdict::new(Class::NotJudged, e));
+            return;
+        }
+    };
+    let out = run(&body, &a, &opts());
+    let mut v = against_truth(&out, &h.expect);
+    if let Outcome::Built { sound, .. } = &out {
+        tally.count(Invariant::Contract, sound.is_ok());
+        tally.count(Invariant::Truth, v.class.passes());
+    }
+    if let Outcome::Refused { fits: Some(_), .. } = out {
+        let n = named_size(&body, &a, &opts(), &out);
+        tally.count(Invariant::NamedSize, n.is_ok());
+        if let Err(e) = n {
+            v = if v.class == Class::RefusedRight {
+                Verdict::new(Class::RefusedWrongSize, e)
+            } else {
+                Verdict::new(v.class, format!("{}; named size: {e}", v.why))
+            };
+        }
+    }
+    let d = twice(&body, &a, &opts());
+    tally.count(Invariant::Determinism, d.is_ok());
+    let o = any_order(&body, &a, &opts());
+    if !matches!(o, scx_testkit::relations::Outcome::NotJudged(_)) {
+        tally.count(Invariant::Order, !o.is_broken());
+    }
+    for e in [d.err(), o.is_broken().then(|| o.to_string())]
+        .into_iter()
+        .flatten()
+    {
+        v = if v.class.passes() {
+            Verdict::new(Class::Defect, e)
+        } else {
+            Verdict::new(v.class, format!("{}; {e}", v.why))
+        };
+    }
+    tally.judge(h.id, v);
+}
+
+/// The ids of the hand rows (`HAND_1`), which are not `CaseN`s and so not in [`cases`].
+pub(crate) fn hand_ids() -> Vec<&'static str> {
+    HAND_1.iter().map(|h| h.id).collect()
+}
+
+/// Every table row of the file as a `CaseN` (SX-05's sweep and SX-27's report read it).
 pub(crate) fn cases() -> Vec<CaseN> {
     PART_1.iter().map(|s| s.case).collect()
 }
@@ -969,24 +1220,29 @@ pub(crate) fn cases() -> Vec<CaseN> {
 /// Cases scx does not meet at the commit in the module doc.
 const KNOWN: &[Known] = &[
     Known {
-        case: "13682-ruled-bspline-*",
-        cause: "unsupported: plan_trace: the closed rim's rail must cross the NURBS wall's own seam, which a rail on a NURBS support does not run across; the analytic twin builds to the closed form",
-        row: "I/13682-ruled-bspline-rim",
-    },
-    Known {
         case: "13696-chain-into-an-earlier-round-s-end-arc-r2",
         cause: "defect: the blend builds and passes I1, but scx_mass::volume refuses the body (the radii 0.5, 0.6 and 1 meet the closed form)",
         row: "I/13696-chain-into-an-earlier-round-s-end-arc-r2",
     },
     Known {
+        case: "13696-end-at-an-earlier-round-s-end-arc-r0.5",
+        cause: "wrong: volume off by -4.913e-6 relative (7960.4205 against 7960.4596): the round on the edge alone is not capped at y = 17, where the earlier round's end arc runs on (as R/chain-over-earlier-round-unchained); its cylinder runs on past the vertex. Valid, and the 1.15e-4 loop gap of the report is gone",
+        row: "I/13696-end-at-an-earlier-round-s-end-arc-r0.5",
+    },
+    Known {
+        case: "13696-end-at-an-earlier-round-s-end-arc-r0.6",
+        cause: "unsupported: blend_corner (BL10): the corner at the vertex is a chain whose rail runs out of its reach; the radii 0.5 and 1 build",
+        row: "I/13696-end-at-an-earlier-round-s-end-arc-r0.6",
+    },
+    Known {
+        case: "13696-end-at-an-earlier-round-s-end-arc-r1",
+        cause: "wrong: volume off by -2.742e-5 relative (7957.5052 against 7957.7234): not capped at y = 17, as at r 0.5; its cylinder runs on past the vertex",
+        row: "I/13696-end-at-an-earlier-round-s-end-arc-r1",
+    },
+    Known {
         case: "13748-teardrop-rim-*",
         cause: "refused, buildable: plan_trace: the chain turns at the vertex; the rim is one smooth run that meets itself at the 53° tip, whose truth is a round mitred there",
         row: "I/13748-teardrop-rim",
-    },
-    Known {
-        case: "16657-concave-corner-band-past-the-far-vertex",
-        cause: "wrong: built where no round 10.5 fits the face 10 wide (volume off by 1: no body). The body is valid: the round is clipped by the plane of the face beyond the far vertex, leaving a step 0.012 wide there; its volume, 7617.6938, is the plate plus the spandrel of 10.5 less its sliver past y = -10, not a refusal naming 10",
-        row: "I/16657-concave-corner-band-past-the-far-vertex",
     },
 ];
 
@@ -1026,45 +1282,12 @@ fn invalid_results_reports_part_1_from_13748() {
 }
 
 #[test]
-fn a_chord_width_on_both_rims_of_a_thin_wall_is_refused_naming_where_they_meet() {
+fn invalid_results_hand_asked_rows_part_1() {
     let mut tally = Tally::new(KNOWN);
-    let v = match wall17390() {
-        Err(e) => Verdict::new(Class::NotJudged, e),
-        Ok(body) => match asks(&body, WALL_RIMS, Kind::Round, 1.0) {
-            Err(e) => Verdict::new(Class::NotJudged, e),
-            Ok(mut a) => {
-                for x in &mut a {
-                    x.size = Size::ChordWidth(mm(5.0));
-                }
-                let out = run(&body, &a, &opts());
-                let expect = refused(just_under_wall_half_chord, wall_half_chord);
-                let mut v = against_truth(&out, &expect);
-                if let Outcome::Refused { fits: Some(_), .. } = out {
-                    let n = named_size(&body, &a, &opts(), &out);
-                    tally.count(Invariant::NamedSize, n.is_ok());
-                    if let Err(e) = n {
-                        v = if v.class == Class::RefusedRight {
-                            Verdict::new(Class::RefusedWrongSize, e)
-                        } else {
-                            Verdict::new(v.class, format!("{}; named size: {e}", v.why))
-                        };
-                    }
-                }
-                let d = twice(&body, &a, &opts());
-                tally.count(Invariant::Determinism, d.is_ok());
-                if let Err(e) = d {
-                    v = if v.class.passes() {
-                        Verdict::new(Class::Defect, e)
-                    } else {
-                        Verdict::new(v.class, format!("{}; {e}", v.why))
-                    };
-                }
-                v
-            }
-        },
-    };
-    tally.judge(CHORD_ID, v);
-    let report = tally.report("reported: invalid results, #17390 as a chord width");
+    for h in HAND_1 {
+        judge_hand(h, &mut tally);
+    }
+    let report = tally.report("reported: invalid results, part 1, hand-asked rows");
     println!("{report}");
     assert!(tally.clean(), "{report}");
 }
@@ -1142,6 +1365,29 @@ fn the_invalid_result_closed_forms_agree_with_a_second_derivation() {
         );
     }
     close(10.0 * area, teardrop_v0(), "teardrop");
+    // the whole cubic's least radius of curvature, |B′|³ / |B′ × B″|, is 1.875 at its middle,
+    // more than every radius asked of the rim
+    let radius = |s: f64| {
+        let m = 1.0 - s;
+        let d = [
+            3.0 * m * m * 20.0 - 3.0 * s * s * 20.0,
+            -3.0 * m * m * 10.0 + 6.0 * m * s * 20.0 - 3.0 * s * s * 10.0,
+        ];
+        // B″ = 6 (1 − s)(P₂ − 2P₁) + 6 s (P₁ − 2P₂)
+        let dd = [
+            6.0 * m * (20.0 - 40.0) + 6.0 * s * (20.0 - 40.0),
+            6.0 * m * (10.0 + 20.0) + 6.0 * s * (-10.0 - 20.0),
+        ];
+        let speed = fmath::hypot(d[0], d[1]);
+        speed * speed * speed / (d[0] * dd[1] - d[1] * dd[0]).abs()
+    };
+    close(radius(0.5), 1.875, "least radius");
+    for k in 0..=1000 {
+        assert!(
+            radius(f64::from(k) / 1000.0) >= 1.875 - 1e-12,
+            "radius at {k}"
+        );
+    }
     // the pick is on the first half's middle
     let h = teardrop_halves()[0];
     close(
@@ -1245,6 +1491,7 @@ fn the_invalid_result_closed_forms_agree_with_a_second_derivation() {
 fn every_part_1_row_names_its_issue_and_every_known_entry_covers_a_case() {
     let mut seen = std::collections::BTreeSet::new();
     assert_eq!(cases().len(), PART_1.len());
+    assert_eq!(hand_ids().len(), HAND_1.len());
     for s in PART_1 {
         assert!(
             seen.insert(s.case.id),
@@ -1261,7 +1508,12 @@ fn every_part_1_row_names_its_issue_and_every_known_entry_covers_a_case() {
         assert_eq!(s.group, "F14", "{}", s.case.id);
         assert!(!s.what.is_empty(), "{}", s.case.id);
     }
-    assert!(seen.insert(CHORD_ID), "{CHORD_ID} is in the table too");
+    for h in HAND_1 {
+        assert!(seen.insert(h.id), "{} is in the tables twice", h.id);
+        let n = h.issue.trim_start_matches('#');
+        assert!(h.id.starts_with(&format!("{n}-")), "{}", h.id);
+        assert!(!h.what.is_empty(), "{}", h.id);
+    }
     let unused: Vec<&str> = KNOWN
         .iter()
         .filter(|k| !seen.iter().any(|id| k.covers(id)))
