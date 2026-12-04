@@ -226,35 +226,39 @@ const BOX_CASES: &[Case] = &[
 
 /// Cases that do not meet their expectation at the scx commit in the module doc. None may be
 /// `wrong:`: a refusal or an unsupported case is an honest answer, a wrong body is not.
+/// The cause of every L-block row: scx does not build a round over a split line inside a
+/// concave band.
+const L_CAUSE: &str = "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the concave band); the unsplit run builds the closed form";
+
 const KNOWN: &[Known] = &[
     Known {
         case: "lblock-2strips-floor-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the concave band); the unsplit run builds the closed form",
+        cause: L_CAUSE,
         row: "W/lblock-2strips-floor",
     },
     Known {
         case: "lblock-1strip-y19-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the concave band); the unsplit run builds the closed form",
+        cause: L_CAUSE,
         row: "W/lblock-1strip-y19",
     },
     Known {
         case: "lblock-1strip-y17.5-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the concave band); the unsplit run builds the closed form",
+        cause: L_CAUSE,
         row: "W/lblock-1strip-y17.5",
     },
     Known {
         case: "lblock-3strips-floor-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the concave band); the unsplit run builds the closed form",
+        cause: L_CAUSE,
         row: "W/lblock-3strips-floor",
     },
     Known {
         case: "lblock-2strips-wall-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the concave band); the unsplit run builds the closed form",
+        cause: L_CAUSE,
         row: "W/lblock-2strips-wall",
     },
     Known {
         case: "lblock-joined-2strips-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the concave band); the unsplit run builds the closed form",
+        cause: L_CAUSE,
         row: "W/lblock-joined-2strips",
     },
     Known {
@@ -318,7 +322,8 @@ fn valid_volume(out: &Outcome) -> Option<f64> {
 /// The rows of `cases` (and `joined`) that build a body the checker takes whose volume is off
 /// the row's truth: a closed form or bounds, and for an `Expect::Same` row its reference's
 /// truth and, where the reference builds, the reference's own volume. Independent of `KNOWN`:
-/// such a row fails the family whatever its tally says.
+/// such a row fails the family whatever its tally says. It runs each row once more (and each
+/// reference once per `Expect::Same` row) beside the tally's runs: some 12 s for the family.
 fn valid_wrong_bodies(cases: &[Case], joined: &[CaseN]) -> Vec<String> {
     let mut bad = Vec::new();
     for c in cases {
@@ -393,8 +398,7 @@ fn a_slanted_cut_across_a_two_edge_box_corner_never_builds_a_valid_wrong_body() 
     rows(BOX_CASES, &[], "wrong body, slanted box corner");
 }
 
-/// No `KNOWN` entry is `wrong:`, each covers a row and no row is covered twice; the corner
-/// chamfer's closed form agrees with the convex clip of the box by its two chamfer planes.
+/// No `KNOWN` entry is `wrong:`, each covers a row and no row is covered twice.
 #[test]
 fn no_wrong_body_is_known_and_every_entry_covers_a_row() {
     for k in KNOWN {
@@ -422,6 +426,12 @@ fn no_wrong_body_is_known_and_every_entry_covers_a_row() {
         let n = KNOWN.iter().filter(|k| k.covers(id)).count();
         assert!(n <= 1, "{id} is covered by {n} KNOWN entries");
     }
+}
+
+/// The corner chamfer's closed form, by a second derivation: the box clipped by the planes
+/// through the two chamfers' rails.
+#[test]
+fn the_corner_chamfer_closed_form_is_the_box_clipped_by_its_two_chamfer_planes() {
     // z − y <= 16 and x + z <= 56: the planes through the chamfers' rails
     let clipped = convex_volume(
         &[([0.0, -1.0, 1.0], 16.0), ([1.0, 0.0, 1.0], 56.0)],
