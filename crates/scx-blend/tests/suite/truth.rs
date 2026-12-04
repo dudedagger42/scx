@@ -300,3 +300,11 @@ pub fn integral(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 pub fn spandrel_moment(r: f64) -> f64 {
     r * r * r * (5.0 / 6.0 - PI / 4.0)
 }
+
+/// The section a round of radius `r` leaves between two planes meeting at the interior angle
+/// `angle` (radians, in `(0, π)`): the kite from the edge to the two tangent points and the
+/// centre, `r² cot(angle/2)`, less the circular sector at the centre, `(π − angle) r²/2`. At
+/// a right angle it is [`spandrel`].
+pub fn wedge_spandrel(r: f64, angle: f64) -> f64 {
+    r * r * (1.0 / fmath::tan(angle / 2.0) - (PI - angle) / 2.0)
+}
