@@ -1715,15 +1715,27 @@ fn shaft20516_r05_hi() -> f64 {
 
 /// #24200: the floor loop's round 1 (straight `2 · 34 + 2 · 18` and four quarter rings inside
 /// the pocket's corners of radius 3) and the boss's foot ring. Both rounds add material, so
-/// where their bands overlap their union is a valid solid with a crease where they meet (the
-/// issue accepts it built as this closed form); the share they count twice is a sliver
-/// `δ` wide, about `2√(12 δ)` long and `δ²/2` high, under `1e-12` mm³ for `δ <= 1e-4`, far
-/// under the truth's tolerance.
+/// where their bands overlap a little their union is a valid solid with a crease where they
+/// meet; the issue accepts that built as this closed form while the overlap is under its
+/// kernel's tolerance (4e-5: the rows at 3e-6 and 3e-5). The share they count twice is a
+/// sliver `δ` wide, about `2√(12 δ)` long and `δ²/2` high, under `1e-12` mm³, far under
+/// the truth's tolerance.
 fn pocket24200_rounded() -> f64 {
     pocket24200_v0()
         + straight_round(1.0, 2.0 * 34.0 + 2.0 * 18.0)
         + 4.0 * ring_round(POCKET_R, 1.0, true, FRAC_PI_2)
         + ring_round(5.0, 1.0, false, 2.0 * PI)
+}
+
+/// #24200 at an overlap of 1e-4, which the issue says is refused "as they should be": the
+/// floor loop's ball would cut into the boss, so the size that fits is the one whose two
+/// bands just touch, `gap/2` (both rounds are one ask, so they scale together).
+fn fit_1e4() -> f64 {
+    (2.0 - 1e-4) / 2.0
+}
+
+fn fit_1e4_least() -> f64 {
+    fit_1e4() * (1.0 - 2e-3)
 }
 
 /// core#3321's chain's straight run: the front top edge from the law round's top (radius 2)
@@ -2123,12 +2135,12 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "#24200",
         group: "F2",
-        what: "the same, the bands overlapping by 1e-4",
+        what: "the same, the bands overlapping by 1e-4, where the issue says the refusal naming a size that fits is right",
         case: row(
             "24200-bands-overlap-by-1e-4",
             pocket24200_overlap_1e4,
             &[(POCKET_FLOOR_AND_BOSS, Kind::Round, 1.0)],
-            volume(pocket24200_rounded, 26),
+            refused(fit_1e4_least, fit_1e4),
         ),
     },
     Standin {
@@ -2192,7 +2204,7 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "core#3328",
         group: "F2",
-        what: "a chamfer 4 on a cube's upright edge under two earlier rounds 5 meeting at its top corner",
+        what: "a chamfer 4 on a cube's upright edge under two earlier rounds 5 meeting at its top corner: the stand-in a later comment on the issue names for its first ask (the mitre is the suite's choice)",
         case: row(
             "core3328-chamfer-under-two-earlier-rounds",
             cube3328,
@@ -2203,7 +2215,7 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "core#3328",
         group: "F2",
-        what: "a round 2 on the same edge, running into the earlier rounds",
+        what: "a round 2 on the same edge, running into the earlier rounds: the issue's second ask, a round meeting an earlier round (the body is the suite's choice)",
         case: row(
             "core3328-round-2-into-two-earlier-rounds",
             cube3328,
@@ -2351,6 +2363,11 @@ const KNOWN: &[Known] = &[
         case: "20176-kinked-stem-foot-r1.9",
         cause: "defect: the foot round 1.9 builds with the checker's pass, but scx_mass::volume refuses it: Defect(StepControl) at a blend face; 1.5 and 1.99 measure to the closed form",
         row: "I/20176-kinked-stem-foot-r1.9",
+    },
+    Known {
+        case: "24200-bands-overlap-by-1e-4",
+        cause: "wrong: built where the issue says the size is refused (volume off by 1: no body); scx builds the two rounds' union, the body the 3e-6 and 3e-5 rows accept, not a refusal naming 0.99995",
+        row: "I/24200-bands-overlap-by-1e-4",
     },
     Known {
         case: "core3321-law-round-beside-an-earlier-law-round",
