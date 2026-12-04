@@ -19,6 +19,7 @@ mod closing_on_a_seam;
 mod cone_chamfer;
 mod consumed;
 mod corner;
+mod corner_rounds;
 mod crowded_ball;
 mod ellipse_rim;
 mod end;
