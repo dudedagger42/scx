@@ -2,10 +2,9 @@
 # Routine checks, so a builder pushes a branch and reviews only the design (docs/02-testing.md, CI).
 # The toolchain comes from rust-toolchain.toml; cargo installs it on first use.
 #
-# Wall time is the slowest job, so the work is split to even the jobs out: `lint` (static checks),
-# `tests` (the tier-1 tests, one shard per heavy crate), `difftest` (the differential suite) and
-# the small cross-platform and bench-compile jobs. The same tests run as before;
-# `cargo xtask tests --except ...` takes every crate no named shard does.
+# Wall time is the slowest job. `tests` (the tier-1 tests) and `difftest` (the differential suite)
+# are most of the work, so each has a 32 vCPU Blacksmith runner; the small jobs stay on GitHub's.
+# A fork without Blacksmith sets the repository variable CI_RUNNER (say, to ubuntu-24.04).
 name: ci
 on:
   push:
@@ -33,27 +32,18 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings # every member, difftest too
 
   tests:
-    name: tests (${{ matrix.name }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: surface, crates: scx-surface }
-          - { name: mass, crates: scx-mass }
-          - { name: ssi-record, crates: scx-ssi scx-record }
-          # Every other library and test kit, and xtask's tests.
-          - { name: rest, crates: --except scx-surface scx-mass scx-ssi scx-record }
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: tests-${{ matrix.name }}
+          shared-key: tests
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.150
-      - run: cargo xtask tests ${{ matrix.crates }} # nextest, then the doctests
+      - run: cargo xtask tests # every library and test kit and xtask's tests: nextest, then the doctests
 
   xplat:
     name: xplat (${{ matrix.name }})
@@ -86,7 +76,8 @@ jobs:
         run: cargo nextest run --target ${{ matrix.target }} -p scx-num -p scx-algo --lib
 
   difftest:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
