@@ -1754,6 +1754,7 @@ pub fn pin_run(c: &Edit) -> Result<(f64, f64), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use scx_num::budget::Budget;
 
     /// The seamed bases of CO34 build, and their rim round is two torus faces (the seam of the
     /// turned part is off the other part's, so the rim is two edges), as the descriptions say.
