@@ -869,10 +869,14 @@ pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
 /// The family tables the sweep reads, by family letter. A family file lands with
 /// `pub(crate) fn cases()`, of `Case` or `CaseN` rows, as a slice or a `Vec`; wire it here
 /// through [`ones`] or [`many`] as it does, for example
-/// `("S", || ones(crate::split_rows::cases()))` (SX-27 checks the list is whole). Once the
-/// wide tables (S, A) are in, this test runs every one of their cases again and belongs in
-/// CI's slow tier.
-const SWEEP: &[(&str, Table)] = &[("Z", || many(cases()))];
+/// `("S", || ones(crate::split_rows::cases()))` (SX-27 checks the list is whole). It runs
+/// every case of the wide tables (S, A) again, so its test is in CI's slow tier. Family C's
+/// chamfer corners (`corner_chamfers_and_apexes.rs`) give no `cases()` yet and are not in it.
+const SWEEP: &[(&str, Table)] = &[
+    ("S", || ones(crate::split_rows::cases())),
+    ("A", || many(crate::split_axes::cases())),
+    ("Z", || many(cases())),
+];
 
 /// A family's table, as the sweep reads it.
 type Table = fn() -> Vec<Row>;
@@ -884,10 +888,6 @@ enum Row {
 }
 
 /// The rows of a table of [`Case`].
-#[allow(
-    dead_code,
-    reason = "family S's table is of `Case`: wired in SWEEP when split_rows.rs lands"
-)]
 fn ones<T: Borrow<Case>>(t: impl IntoIterator<Item = T>) -> Vec<Row> {
     t.into_iter().map(|c| Row::One(*c.borrow())).collect()
 }
@@ -930,6 +930,7 @@ impl Row {
 }
 
 #[test]
+#[ignore = "wide sweep: CI's slow tier"]
 fn every_sized_refusal_of_the_family_tables_names_a_size_that_builds() {
     let mut tally = Tally::new(KNOWN_SWEEP);
     let mut plain = 0;
