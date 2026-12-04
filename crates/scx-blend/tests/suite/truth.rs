@@ -289,3 +289,14 @@ pub fn integral(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
     }
     panic!("the integral over [{a}, {b}] did not settle: {last}");
 }
+
+/// The spandrel's first moment about either face it stands on, `∫ b dA` with `b` the depth
+/// into the other face: `r³ (5/6 − π/4)`. The square `r × r` gives `r · r²/2`; the quarter
+/// disc (centre at the square's far corner) gives its area `π r²/4` times its centroid's
+/// distance `r − 4r/(3π)`, `π r³/4 − r³/3`; their difference is `r³/2 − π r³/4 + r³/3`. It
+/// equals `c(r) A(r)` ([`spandrel_centroid`], [`spandrel`]). A round ended by a face at angle
+/// `β` to its edge (measured inside the face it runs along) is `b cot β` short at depth `b`,
+/// so it removes `cot β` times this less than a square end.
+pub fn spandrel_moment(r: f64) -> f64 {
+    r * r * r * (5.0 / 6.0 - PI / 4.0)
+}
