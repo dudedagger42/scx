@@ -4,22 +4,29 @@
 //! two-distance chamfer, linear radius law), three ends (open, a Join with one more edge, a
 //! corner of three edges), two supports (plane, cylinder) and two sizes: 60 cells, each run
 //! unsplit and split, 120 rows. Synthetic; from the blend-track experiment's item 2 grid, with
-//! its recipe fixes applied (picks off seam vertices; the cylinder's split closes round the
-//! wall outside the end faces' bands, so a cylinder cell has one crossing of the rail and no
-//! split vertex at an end).
+//! its recipe fixes applied: picks off seam vertices, and the cylinder's split kept 20 from
+//! either end face, so it puts no split vertex at the round's End.
 //!
 //! - **Plane:** [`Base::Box`], its top split by the plane through (0, 2, 0) with normal
-//!   (−0.1, 1, 0), which crosses the front top edge's rail (y = size) partway. Open picks the
-//!   front top edge (20, 0, 20); Join adds the upright edge (40, 0, 10); corner adds the top
-//!   edge (40, 15, 20) as well. Sizes 4 and 2.5.
+//!   (−0.1, 1, 0), which crosses the front top edge's rail (y = size) partway: at x = 20 for
+//!   size 4, x = 5 for 2.5. A law's rail runs from 0.75 to 1.25 of the size, which the line
+//!   through (0, 2, 0) misses at 2.5, so the law cells take the plane through (0, 1.5, 0)
+//!   (crossings at x = 30 and x = 5.45). As in the experiment, the split line ends on the left
+//!   top edge at y = 2 (1.5 for a law), inside the band, so each plane split also puts a split
+//!   vertex at the open End and cuts the left top edge there (and, at a corner, the right top
+//!   edge at y = 6, the third picked edge). Open picks the front top edge (20, 0, 20); Join adds
+//!   the upright edge (40, 0, 10); corner adds the top edge (40, 15, 20) as well. Sizes 4 and
+//!   2.5.
 //! - **Cylinder:** [`Base::FlatCyl`], its curved face split by the plane through (0, 0, 20)
-//!   with normal (0.02, 0, 1), an ellipse arc that crosses the picked upright edge's rail once,
-//!   20 from either end face. Open picks the upright edge between the flat and the wall
-//!   (8, √161, 20); Join adds the flat's top edge (8, 0, 40); corner adds the top rim
-//!   (0, 15, 40) as well. Sizes 3 and 2.
+//!   with normal (0.02, 0, 1). The wall is open, so the cut is an ellipse arc from upright edge
+//!   to upright edge, at z 19.84 on both: it crosses the picked edge's rail once and cuts the
+//!   picked edge itself in two there, so the split asks the blend on two edge pieces. Open
+//!   picks the upright edge between the flat and the wall (8, √161, 20); Join adds the flat's
+//!   top edge (8, 0, 40); corner adds the top rim (0, 15, 40) as well. Sizes 3 and 2.
 //! - **Kinds:** a two-distance chamfer takes 0.625 of the size as its second distance, its
-//!   first on the face each edge has in the direction (−0.1, 1, 0) (plane) or (−0.2, 0, −1)
-//!   (cylinder). A law runs linearly from 0.75 to 1.25 of the size along each picked run from
+//!   first on the face each edge has in the direction (−0.1, 1, 0) (plane) or (−0.6, 0.4, −1)
+//!   (cylinder); `run::asks` asks the edges one ask per such face, so the pieces of a split
+//!   face are separate asks. A law runs linearly from 0.75 to 1.25 of the size along each picked run from
 //!   its least end; it takes one run per ask, so a Join or corner law is one ask per edge.
 //!
 //! **Truths.** Unsplit: on the plane's open end the closed forms (`24000 − 40 A(s)`,
@@ -207,17 +214,26 @@ const BOX_CHAMFER2: Kind = Kind::Chamfer2 {
     second: 0.625,
     along: [-0.1, 1.0, 0.0],
 };
-/// The first distance on the wall for the upright edge and the rim, on the flat for its top
-/// edge.
+/// The first distance on the wall for the upright edge (the direction runs nearly along the
+/// wall there) and the rim, on the flat for its top edge.
 const CYL_CHAMFER2: Kind = Kind::Chamfer2 {
     second: 0.625,
-    along: [-0.2, 0.0, -1.0],
+    along: [-0.6, 0.4, -1.0],
 };
 
-/// The split of every plane cell: across the top, crossing the rail y = s at x = 10 (s − 2).
+/// The split of the plane cells: across the top, `y = 2 + 0.1 x`, crossing the rail y = s at
+/// x = 10 (s − 2).
 const PLANE_SLANT: &[Alter] = &[Alter::Plane {
     face_at: [20.0, 15.0, 20.0],
     origin: [0.0, 2.0, 0.0],
+    normal: [-0.1, 1.0, 0.0],
+}];
+
+/// The split of the plane law cells, `y = 1.5 + 0.1 x`: it crosses the law's rail
+/// `y = s (0.75 + 0.5 x / 40)` inside the edge at both sizes.
+const PLANE_LAW_SLANT: &[Alter] = &[Alter::Plane {
+    face_at: [20.0, 15.0, 20.0],
+    origin: [0.0, 1.5, 0.0],
     normal: [-0.1, 1.0, 0.0],
 }];
 
@@ -273,9 +289,9 @@ cells! {
         Expect::Volume { mm3: box_chamfer2::<4000>, faces: 7 };
     "box-open-chamfer2-2.5": box_body, PLANE_SLANT, &[(BOX_FRONT, BOX_CHAMFER2, 2.5)],
         Expect::Volume { mm3: box_chamfer2::<2500>, faces: 7 };
-    "box-open-law-4": box_body, PLANE_SLANT, &[(BOX_FRONT, LAW, 4.0)],
+    "box-open-law-4": box_body, PLANE_LAW_SLANT, &[(BOX_FRONT, LAW, 4.0)],
         Expect::Volume { mm3: box_law::<4000>, faces: 7 };
-    "box-open-law-2.5": box_body, PLANE_SLANT, &[(BOX_FRONT, LAW, 2.5)],
+    "box-open-law-2.5": box_body, PLANE_LAW_SLANT, &[(BOX_FRONT, LAW, 2.5)],
         Expect::Volume { mm3: box_law::<2500>, faces: 7 };
 
     "box-join-round-4": box_body, PLANE_SLANT, &[(BOX_JOIN, ROUND, 4.0)],
@@ -294,10 +310,10 @@ cells! {
         Expect::Bounds { lo: box_lo::<4000, 100, 1>, hi: box_volume };
     "box-join-chamfer2-2.5": box_body, PLANE_SLANT, &[(BOX_JOIN, BOX_CHAMFER2, 2.5)],
         Expect::Bounds { lo: box_lo::<2500, 100, 1>, hi: box_volume };
-    "box-join-law-4": box_body, PLANE_SLANT,
+    "box-join-law-4": box_body, PLANE_LAW_SLANT,
         &[(BOX_FRONT, LAW, 4.0), (BOX_UPRIGHT, LAW, 4.0)],
         Expect::Bounds { lo: box_lo::<4000, 125, 1>, hi: box_volume };
-    "box-join-law-2.5": box_body, PLANE_SLANT,
+    "box-join-law-2.5": box_body, PLANE_LAW_SLANT,
         &[(BOX_FRONT, LAW, 2.5), (BOX_UPRIGHT, LAW, 2.5)],
         Expect::Bounds { lo: box_lo::<2500, 125, 1>, hi: box_volume };
 
@@ -317,10 +333,10 @@ cells! {
         Expect::Bounds { lo: box_lo::<4000, 100, 2>, hi: box_volume };
     "box-corner-chamfer2-2.5": box_body, PLANE_SLANT, &[(BOX_CORNER, BOX_CHAMFER2, 2.5)],
         Expect::Bounds { lo: box_lo::<2500, 100, 2>, hi: box_volume };
-    "box-corner-law-4": box_body, PLANE_SLANT,
+    "box-corner-law-4": box_body, PLANE_LAW_SLANT,
         &[(BOX_FRONT, LAW, 4.0), (BOX_UPRIGHT, LAW, 4.0), (BOX_RIGHT, LAW, 4.0)],
         Expect::Bounds { lo: box_lo::<4000, 125, 2>, hi: box_volume };
-    "box-corner-law-2.5": box_body, PLANE_SLANT,
+    "box-corner-law-2.5": box_body, PLANE_LAW_SLANT,
         &[(BOX_FRONT, LAW, 2.5), (BOX_UPRIGHT, LAW, 2.5), (BOX_RIGHT, LAW, 2.5)],
         Expect::Bounds { lo: box_lo::<2500, 125, 2>, hi: box_volume };
 
@@ -398,27 +414,28 @@ pub(crate) fn cases() -> &'static [CaseN] {
 }
 
 /// Cases that do not meet their expectation at the scx commit in the module doc. An exact
-/// entry stands before the wildcard that would also cover it: the first match counts.
+/// entry stands before the wildcard that would also cover it: the first match counts. A
+/// `row` is `A/` and the first unsplit cell the entry covers.
 pub(crate) const KNOWN: &[Known] = &[
     Known {
         case: "box-*-round-4-slant",
         cause: "differs from unsplit: blend_unrolled (BL16) on the split: the overflow is not built, the face the round is off runs on smoothly across the edge (the top's split line); the reference builds",
-        row: "A/box-round-4",
+        row: "A/box-open-round-4",
     },
     Known {
         case: "box-*-round-2.5-slant",
         cause: "differs from unsplit: geom_crossing on the split: chain 0's faces, the end faces' shared edge does not cross the round along the edge at one point (the left top edge is cut at y 2, inside the band); the reference builds",
-        row: "A/box-round-2.5",
+        row: "A/box-open-round-2.5",
     },
     Known {
         case: "box-*-chamfer-4-slant",
         cause: "differs from unsplit: blend_unrolled (BL16) on the split: the overflow is not built (open, Join: the face runs on smoothly across the edge; corner: not a circular round); the reference builds",
-        row: "A/box-chamfer-4",
+        row: "A/box-open-chamfer-4",
     },
     Known {
         case: "box-*-chamfer-2.5-slant",
         cause: "differs from unsplit: geom_crossing on the split: the end faces' shared edge does not cross the round at one point; the reference builds",
-        row: "A/box-chamfer-2.5",
+        row: "A/box-open-chamfer-2.5",
     },
     Known {
         case: "box-corner-chamfer2-4-slant",
@@ -428,7 +445,7 @@ pub(crate) const KNOWN: &[Known] = &[
     Known {
         case: "box-*-chamfer2-4-slant",
         cause: "differs from unsplit: blend_unrolled (BL16) on the split: the face the round is off runs on smoothly across the edge; the reference builds",
-        row: "A/box-chamfer2-4",
+        row: "A/box-open-chamfer2-4",
     },
     Known {
         case: "box-corner-chamfer2-2.5-slant",
@@ -438,7 +455,7 @@ pub(crate) const KNOWN: &[Known] = &[
     Known {
         case: "box-*-chamfer2-2.5-slant",
         cause: "differs from unsplit: geom_crossing on the split: the end faces' shared edge does not cross the round at one point; the reference builds",
-        row: "A/box-chamfer2-2.5",
+        row: "A/box-open-chamfer2-2.5",
     },
     Known {
         case: "box-join-g2-4-slant",
@@ -448,12 +465,12 @@ pub(crate) const KNOWN: &[Known] = &[
     Known {
         case: "box-*-g2-4-slant",
         cause: "differs from unsplit: blend_unrolled (BL16) on the split: the overflow is not built, the ask is not a circular round; the reference builds",
-        row: "A/box-g2-4",
+        row: "A/box-open-g2-4",
     },
     Known {
         case: "box-*-g2-2.5-slant",
         cause: "differs from unsplit: geom_rib_trace (BL7n) on the split: the round has no traced cut by the end face; the reference builds",
-        row: "A/box-g2-2.5",
+        row: "A/box-open-g2-2.5",
     },
     Known {
         case: "box-open-law-4-slant",
@@ -461,19 +478,24 @@ pub(crate) const KNOWN: &[Known] = &[
         row: "A/box-open-law-4",
     },
     Known {
+        case: "box-open-law-2.5-slant",
+        cause: "differs from unsplit: geom_crossing on the split: the end faces' shared edge does not cross the round at one point (the left top edge is cut at y 1.5, inside the band); the reference builds",
+        row: "A/box-open-law-2.5",
+    },
+    Known {
         case: "box-join-law-*",
         cause: "unsupported: blend_via_setback (BL14g): a mitre turn of two laws, a round's size is not one radius (the split rows are then not judged)",
-        row: "A/box-join-law",
+        row: "A/box-join-law-4",
     },
     Known {
         case: "box-corner-law-*",
         cause: "unsupported: blend_via_setback (BL14g): a ball corner of three laws, a round's size is not one radius (the split rows are then not judged)",
-        row: "A/box-corner-law",
+        row: "A/box-corner-law-4",
     },
     Known {
         case: "flatcyl-open-chamfer2-*-slant",
         cause: "differs from unsplit: blend_via_setback (BL14g) on the split: a join of two rounds of unequal sizes at the split vertex (the split wall's pieces are two asks, one `along` face each); the reference builds",
-        row: "A/flatcyl-open-chamfer2",
+        row: "A/flatcyl-open-chamfer2-3",
     },
     Known {
         case: "flatcyl-open-law-3-slant",
@@ -482,8 +504,8 @@ pub(crate) const KNOWN: &[Known] = &[
     },
     Known {
         case: "flatcyl-open-*-slant",
-        cause: "differs from unsplit: the same volume, but the blend keeps the split: 6 faces once healed, unsplit 5",
-        row: "A/flatcyl-open",
+        cause: "differs from unsplit: the same volume, but the blend is built per piece of the cut edge and keeps the cut: 6 faces once healed, unsplit 5",
+        row: "A/flatcyl-open-round-3",
     },
     Known {
         case: "flatcyl-join-round-2",
@@ -491,29 +513,34 @@ pub(crate) const KNOWN: &[Known] = &[
         row: "A/flatcyl-join-round-2",
     },
     Known {
-        case: "flatcyl-join-round-*-slant",
+        case: "flatcyl-join-round-2-slant",
+        cause: "differs from unsplit: blend_overflow (BL16) on the split: a rail leaves its face early, no boundary edge certified where it leaves; the reference builds a body the checker cannot settle (judge::against_reference counts it as built)",
+        row: "A/flatcyl-join-round-2",
+    },
+    Known {
+        case: "flatcyl-join-round-3-slant",
         cause: "differs from unsplit: blend_overflow (BL16) on the split: a rail leaves its face early, no boundary edge certified where it leaves; the reference builds",
-        row: "A/flatcyl-join-round",
+        row: "A/flatcyl-join-round-3",
     },
     Known {
         case: "flatcyl-join-chamfer*",
         cause: "unsupported: blend_corner (BL9): a turn of two chamfers on the flat and the wall (the split rows are then not judged)",
-        row: "A/flatcyl-join-chamfer",
+        row: "A/flatcyl-join-chamfer-3",
     },
     Known {
         case: "flatcyl-join-g2-*",
         cause: "unsupported: blend_via_setback (BL14g): a mitre turn, a round's section is not a circle (the split rows are then not judged)",
-        row: "A/flatcyl-join-g2",
+        row: "A/flatcyl-join-g2-3",
     },
     Known {
         case: "flatcyl-join-law-*",
         cause: "unsupported: blend_via_setback (BL14g): a mitre turn, a round's size is not one radius (the split rows are then not judged)",
-        row: "A/flatcyl-join-law",
+        row: "A/flatcyl-join-law-3",
     },
     Known {
         case: "flatcyl-corner-*",
         cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
-        row: "A/flatcyl-corner",
+        row: "A/flatcyl-corner-round-3",
     },
 ];
 
@@ -630,7 +657,8 @@ fn a_slanted_split_changes_no_blend_at_a_corner_on_a_cylinder() {
 }
 
 /// Every row is in exactly one test's slice, the grid is the 60 cells of the plan, and every
-/// `KNOWN` entry covers a row (a stale one fails its slice's test).
+/// `KNOWN` entry is the first to cover some row, as the tally matches (a stale one fails its
+/// slice's test).
 #[test]
 fn every_axes_cell_is_in_one_test_and_every_known_entry_covers_a_cell() {
     let cells = cases();
@@ -641,10 +669,14 @@ fn every_axes_cell_is_in_one_test_and_every_known_entry_covers_a_cell() {
     }
     let unsplit = cells.iter().filter(|c| !c.id.ends_with("-slant")).count();
     assert_eq!(unsplit, 60);
-    for k in KNOWN {
+    let first: BTreeSet<usize> = cells
+        .iter()
+        .filter_map(|c| KNOWN.iter().position(|k| k.covers(c.id)))
+        .collect();
+    for (i, k) in KNOWN.iter().enumerate() {
         assert!(
-            cells.iter().any(|c| k.covers(c.id)),
-            "known entry {} covers no cell",
+            first.contains(&i),
+            "known entry {} is the first match of no cell",
             k.case
         );
     }
@@ -658,6 +690,33 @@ fn every_axes_cell_is_in_one_test_and_every_known_entry_covers_a_cell() {
         .collect::<Vec<_>>();
     // kinds 1 + 4, ends 1 + 2, supports 1 + 1, two sizes each
     assert_eq!(per_axes, [2, 2 * (4 + 2 + 1), 2 * (8 + 4 + 2), 2 * 8]);
+}
+
+/// Every plane split crosses its cell's rail on the top between the edge's ends, so no split
+/// row passes by missing the blend. The rail of the front top edge lies at y = s for a round
+/// and the chamfers (the two-distance chamfer's first distance is on the top) and at
+/// y = s (0.75 + 0.5 x / 40) for the law; a G2 round's rail has no closed form here.
+#[test]
+fn every_plane_split_crosses_its_rail_inside_the_edge() {
+    for c in cases()
+        .iter()
+        .filter(|c| c.id.starts_with("box-") && !c.alters.is_empty() && !c.id.contains("-g2-"))
+    {
+        let size: f64 = c.id.split('-').nth(3).unwrap().parse().unwrap();
+        let Alter::Plane { origin, normal, .. } = c.alters[0] else {
+            panic!("{}: not a plane split", c.id);
+        };
+        let split = |x: f64| origin[1] - normal[0] / normal[1] * (x - origin[0]);
+        let rail = |x: f64| {
+            if c.id.contains("-law-") {
+                law_at(size, x / 40.0)
+            } else {
+                size
+            }
+        };
+        let (a, b) = (split(0.0) - rail(0.0), split(40.0) - rail(40.0));
+        assert!(a * b < 0.0, "{}: the split misses the rail", c.id);
+    }
 }
 
 /// The cylinder's corner round against a second derivation: the area by integrating, about
