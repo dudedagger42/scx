@@ -948,13 +948,17 @@ fn block19788_plain() -> Result<Brep, String> {
     )
 }
 
+fn block19788_v0() -> f64 {
+    24000.0 - straight_round(2.0, 40.0)
+}
+
 fn block19788() -> Result<Brep, String> {
     earlier(
         &block19788_plain()?,
         BLOCK19788_UPRIGHTS,
         Kind::Round,
         2.0,
-        24000.0 - straight_round(2.0, 40.0),
+        block19788_v0(),
         "#19788's rounded block",
     )
 }
@@ -1040,6 +1044,10 @@ fn stem_straight(dent: f64) -> f64 {
 /// concave round (as on a pocket's floor), which the ball can roll only while `r < R`.
 fn stem_foot(dent: f64, r: f64) -> f64 {
     let p = stem_plan(dent);
+    assert!(
+        dent == 0.0 || r < STEM_R,
+        "the ball rolls inside the dent's round only under {STEM_R}"
+    );
     straight_round(r, stem_straight(dent))
         + plan_turns(&p)
             .into_iter()
@@ -1247,8 +1255,9 @@ fn pocket24200_overlap_1e4() -> Result<Brep, String> {
     pocket24200(2.0 - 1e-4, 0.0)
 }
 
-// core#3321: the block 40 × 30 × 20, its two front upright edges rounded before by a linear
-// law from 3 at the foot to 2 at the top (faces with no analytic surface).
+// core#3321: the block 40 × 30 × 20, its left front upright edge rounded before by a linear
+// law from 3 at the foot to 2 at the top (a face with no analytic surface); the other front
+// upright by the same law gives `block3321_v0`.
 
 /// A law round from 3 to 2 up a square edge 20 long: its section at each height is the
 /// spandrel of the radius there (a cross-section law), so
@@ -1293,11 +1302,18 @@ fn cube3328_v0() -> f64 {
     8000.0 - straight_round(5.0, 40.0) + mitre_turn(5.0)
 }
 
+fn cube3328_plain() -> Result<Brep, String> {
+    checked(block_at([0.0; 3], [20.0; 3])?, 8000.0, "core#3328's cube")
+}
+
+/// The cube's two top edges at the corner over (0, 0).
+const CUBE3328_TOP: &[[f64; 3]] = &[[10.0, 0.0, 20.0], [0.0, 10.0, 20.0]];
+
 fn cube3328() -> Result<Brep, String> {
-    let b = block_at([0.0; 3], [20.0; 3])?;
+    let b = cube3328_plain()?;
     let b = blended(
         &b,
-        &[[10.0, 0.0, 20.0], [0.0, 10.0, 20.0]],
+        CUBE3328_TOP,
         Kind::Round,
         5.0,
         &mitred(),
@@ -1481,8 +1497,19 @@ fn drafted_corner3435() -> f64 {
     corner3435((2.0 * d * d + 3600.0).sqrt())
 }
 
-/// The drafted box moved by `off`, its top loop rounded and, when `far`, its far corner.
-fn drafted3435(off: [f64; 3], far: bool) -> Result<Brep, String> {
+/// How far core#3435's body is built before the row's own ask.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage3435 {
+    /// The drafted box.
+    Box,
+    /// Its top loop rounded.
+    Top,
+    /// Then its far corner.
+    Far,
+}
+
+/// The drafted box moved by `off`, built to `stage`.
+fn drafted3435(off: [f64; 3], stage: Stage3435) -> Result<Brep, String> {
     let d = draft_out();
     let fa = Frame::new(
         Point3::new(off[0], 260.0 + off[1], off[2]),
@@ -1508,6 +1535,9 @@ fn drafted3435(off: [f64; 3], far: bool) -> Result<Brep, String> {
     )?;
     let b = combine(&a, &b, BooleanOp::Intersect)?;
     let b = checked(b, drafted3435_volume(), "core#3435's drafted box")?;
+    if stage == Stage3435::Box {
+        return Ok(b);
+    }
     let mv = |q: [f64; 3]| [q[0] + off[0], q[1] + off[1], q[2] + off[2]];
     let top: Vec<[f64; 3]> = TOP3435.iter().map(|&q| mv(q)).collect();
     let b = blended(
@@ -1519,7 +1549,7 @@ fn drafted3435(off: [f64; 3], far: bool) -> Result<Brep, String> {
         "core#3435's top loop",
     )?;
     let b = bounded(b, top3435_lo(), top3435_hi(), "core#3435's top loop")?;
-    if !far {
+    if stage == Stage3435::Top {
         return Ok(b);
     }
     let b = blended(
@@ -1538,17 +1568,21 @@ fn drafted3435(off: [f64; 3], far: bool) -> Result<Brep, String> {
     )
 }
 
+fn drafted3435_box() -> Result<Brep, String> {
+    drafted3435([0.0; 3], Stage3435::Box)
+}
+
 fn drafted3435_top() -> Result<Brep, String> {
-    drafted3435([0.0; 3], false)
+    drafted3435([0.0; 3], Stage3435::Top)
 }
 
 fn drafted3435_far() -> Result<Brep, String> {
-    drafted3435([0.0; 3], true)
+    drafted3435([0.0; 3], Stage3435::Far)
 }
 
 /// The top loop moved by (400, 400, 0), where the issue says the corner round builds.
 fn drafted3435_top_moved() -> Result<Brep, String> {
-    drafted3435([400.0, 400.0, 0.0], false)
+    drafted3435([400.0, 400.0, 0.0], Stage3435::Top)
 }
 
 // ---- part 2: truths -----------------------------------------------------------------------
@@ -1652,10 +1686,10 @@ const CHAIN3321: f64 = 38.0 + 28.0;
 /// core#3321: the round 1 on the front top edge's chain over the earlier law round's top arc
 /// (radius 2, where the law ends). Above: the straight run is exact spandrels; the arc takes
 /// some more. Below: the law round's face leans 1/20 off upright, so the angle along the arc
-/// is a few degrees under 90°; give every part twice the square `r × r`, the arc `π/2` long
-/// at the rim (a quarter circle of radius 2).
+/// is a few degrees under 90°; give every part twice the square `r × r`, the arc `π` long at
+/// the rim (a quarter circle of radius 2).
 fn chain3321_lo(r: f64) -> f64 {
-    block3321_one() - 2.0 * r * r * (CHAIN3321 + PI / 2.0)
+    block3321_one() - 2.0 * r * r * (CHAIN3321 + PI)
 }
 
 fn chain3321_r1_lo() -> f64 {
@@ -1789,7 +1823,7 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "#19788",
         group: "F2",
-        what: "an edge rounded 2 whose ends land on earlier rounds 2 of the uprights beside it: its chain closes each corner on a ball",
+        what: "an edge rounded 2 whose ends land on earlier rounds 2 of the uprights beside it: its chain closes each corner on a ball. A planar reduction: the report's floor face narrowing to a point at a sphere's earlier round needs geometry the public text does not give",
         case: row(
             "19788-round-ends-on-earlier-rounds-of-the-same-radius",
             block19788,
@@ -1817,6 +1851,17 @@ pub(crate) const PART_2: &[Standin] = &[
             block19788,
             &[(BLOCK19788_FRONT, Kind::Round, 0.5)],
             volume(chain19788_r05, 13),
+        ),
+    },
+    Standin {
+        issue: "#19788",
+        group: "F2",
+        what: "set-up check: the two uprights rounded 2 alone, the earlier rounds of the rows above",
+        case: row(
+            "19788-earlier-upright-rounds",
+            block19788_plain,
+            &[(BLOCK19788_UPRIGHTS, Kind::Round, 2.0)],
+            volume(block19788_v0, 8),
         ),
     },
     Standin {
@@ -2053,6 +2098,20 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "core#3328",
         group: "F2",
+        what: "set-up check: the two top edges rounded 5 and mitred, the earlier rounds of the rows below",
+        case: CaseN {
+            id: "core3328-earlier-mitred-rounds",
+            body: cube3328_plain,
+            alters: &[],
+            asks: &[(CUBE3328_TOP, Kind::Round, 5.0)],
+            opts: mitred,
+            expect: volume(cube3328_v0, 8),
+            full: true,
+        },
+    },
+    Standin {
+        issue: "core#3328",
+        group: "F2",
         what: "a chamfer 4 on a cube's upright edge under two earlier rounds 5 meeting at its top corner",
         case: row(
             "core3328-chamfer-under-two-earlier-rounds",
@@ -2119,6 +2178,20 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "core#3435",
         group: "F2",
+        what: "set-up check: the drafted box's top loop rounded 8.5 with mitred corners, the earlier rounds of the rows below",
+        case: CaseN {
+            id: "core3435-earlier-top-loop",
+            body: drafted3435_box,
+            alters: &[],
+            asks: &[(&TOP3435, Kind::Round, R3435)],
+            opts: mitred,
+            expect: bounds(top3435_lo, top3435_hi),
+            full: true,
+        },
+    },
+    Standin {
+        issue: "core#3435",
+        group: "F2",
         what: "a drafted corner's edge and the crease of the top rounds' mitre above it rounded 8.5",
         case: row(
             "core3435-drafted-corner-round",
@@ -2152,14 +2225,12 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "core#3435",
         group: "F2",
-        what: "the drafted corner's round on the part moved by (400, 400, 0): the same blend",
+        what: "the drafted corner's round on the part moved by (400, 400, 0), where the issue says it builds: the same bounds",
         case: row(
             "core3435-drafted-corner-round-moved",
             drafted3435_top_moved,
             &[(DRAFTED3435_EDGE_MOVED, Kind::Round, R3435)],
-            Expect::Same {
-                of: "core3435-drafted-corner-round",
-            },
+            bounds(drafted3435_lo, drafted3435_hi),
         ),
     },
 ];
@@ -2198,7 +2269,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "20176-kinked-stem-foot-r1.9",
-        cause: "defect: the foot round 1.9 builds and passes the checker, but its volume does not measure (scx_mass::volume refuses the body); 1.5 and 1.99 measure to the closed form",
+        cause: "defect: the foot round 1.9 builds with the checker's pass, but scx_mass::volume refuses it: Defect(StepControl) at a blend face; 1.5 and 1.99 measure to the closed form",
         row: "I/20176-kinked-stem-foot-r1.9",
     },
     Known {
@@ -2218,13 +2289,23 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "core3328-round-2-into-two-earlier-rounds",
-        cause: "defect: the round builds and passes the checker, but its volume does not measure (scx_mass::volume refuses the body)",
+        cause: "defect: the round builds with the checker's pass, but scx_mass::volume refuses it: Defect(StepControl) at a blend face",
         row: "I/core3328-round-2-into-two-earlier-rounds",
     },
     Known {
-        case: "core3435-*-corner-round",
-        cause: "unsupported: plan_trace: a chain of ask 0: along the edge: a station on the mitre's crease is not proved (no Newton root), at the drafted corner and at the square one",
-        row: "I/core3435-corner-round",
+        case: "core3435-drafted-corner-round",
+        cause: "unsupported: plan_trace: a chain of ask 0: along the edge: the station at t = 0.855 is not proved (no Newton root), on the top rounds' mitre crease",
+        row: "I/core3435-drafted-corner-round",
+    },
+    Known {
+        case: "core3435-drafted-corner-round-moved",
+        cause: "unsupported: plan_trace: a chain of ask 0: along the edge: the station at t = 0.855 is not proved (no Newton root), as unmoved",
+        row: "I/core3435-drafted-corner-round-moved",
+    },
+    Known {
+        case: "core3435-far-corner-round",
+        cause: "unsupported: plan_trace: a chain of ask 0: along the edge: the station at t = π/4 is not proved (no Newton root), on the top rounds' mitre crease. So core3435-drafted-corner-round-after-a-far-corner-round is not judged: its set-up is this blend",
+        row: "I/core3435-far-corner-round",
     },
 ];
 
@@ -2525,8 +2606,7 @@ fn the_part_2_closed_forms_agree_with_a_second_derivation() {
         FRAC_PI_2,
     );
     close(w2, mitre_turn(r), 1e-11, "the crease's overlap");
-    // the bridge's bounds are ordered, and the stem's foot rings need the ball inside the
-    // sliver's round, so only under R
+    // the bridge's bounds are ordered
     for r in [5.0, 8.0] {
         let (lo, hi) = stem_bridge(DENT, r);
         assert!(lo < hi, "bridge at {r}");
