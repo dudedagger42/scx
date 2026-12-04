@@ -884,16 +884,21 @@ fn against_reference(r: &Outcome, out: &Outcome, expect: &Expect, tally: &mut Ta
                 Err(e) => Verdict::new(Class::Differs, e),
             }
         }
-        (Outcome::Built { .. }, Outcome::Refused { kind, .. })
-            if !matches!(kind, ErrorKind::Defect | ErrorKind::Exhausted) =>
-        {
+        // a defect or a run out of budget is its own class, whatever the reference gave
+        (
+            _,
+            Outcome::Refused {
+                kind: ErrorKind::Defect | ErrorKind::Exhausted | ErrorKind::Cancelled,
+                ..
+            },
+        ) => refused_class(out),
+        (Outcome::Built { .. }, Outcome::Refused { .. }) => {
             tally.count(Invariant::SplitSame, false);
             Verdict::new(
                 Class::Differs,
                 format!("{}; the reference builds", out.line()),
             )
         }
-        (Outcome::Built { .. }, _) => refused_class(out),
         (Outcome::Refused { .. }, Outcome::Refused { .. }) => {
             let s = same(r, out);
             tally.count(Invariant::SplitSame, s.is_ok());
@@ -1010,8 +1015,9 @@ fn judge_prepared(
 
 /// Runs the rows of `table` that `pick` takes, in order, into `tally`. An `Expect::Same`
 /// row's reference is looked up in the whole table (picked or not) and each row runs once;
-/// a reference id the table does not hold is a fault of the tally.
+/// a reference id the table does not hold, or an id two rows share, is a fault of the tally.
 pub fn table(table: &[Case], pick: impl Fn(&Case) -> bool, tally: &mut Tally) {
+    tally.faults.extend(repeated(table.iter().map(|c| c.id)));
     let mut runs = Runs::default();
     for c in table.iter().filter(|c| pick(c)) {
         judge_prepared(
@@ -1031,6 +1037,7 @@ pub fn table(table: &[Case], pick: impl Fn(&Case) -> bool, tally: &mut Tally) {
 
 /// [`table`] for rows of [`CaseN`].
 pub fn table_n(table: &[CaseN], pick: impl Fn(&CaseN) -> bool, tally: &mut Tally) {
+    tally.faults.extend(repeated(table.iter().map(|c| c.id)));
     let mut runs = Runs::default();
     for c in table.iter().filter(|c| pick(c)) {
         judge_prepared(
@@ -1046,4 +1053,20 @@ pub fn table_n(table: &[CaseN], pick: impl Fn(&CaseN) -> bool, tally: &mut Tally
             tally,
         );
     }
+}
+
+/// Each id more than one row of a table has: a row's run is kept by its id, so two rows of
+/// one id would share the first one's outcome.
+fn repeated(ids: impl Iterator<Item = &'static str>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut twice = BTreeSet::new();
+    for id in ids {
+        if !seen.insert(id) {
+            twice.insert(id);
+        }
+    }
+    twice
+        .into_iter()
+        .map(|id| format!("{id}: two rows of the table have this id"))
+        .collect()
 }

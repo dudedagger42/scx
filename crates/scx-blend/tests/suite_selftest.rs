@@ -714,6 +714,53 @@ fn a_sized_refusal_is_put_through_the_named_size_check() {
     assert!(same(&built, &real).is_err() && same(&real, &built).is_err());
 }
 
+/// A reference id that no row has, and an id two rows share.
+const FAULTY: &[Case] = &[
+    Case::new(
+        "box-none-chamfer",
+        Base::Box,
+        &[],
+        &FRONT,
+        Kind::Chamfer,
+        4.0,
+        Expect::Same { of: "box-gone" },
+    )
+    .quick(),
+    Case::new(
+        "box-none-chamfer",
+        Base::Box,
+        &[],
+        &FRONT,
+        Kind::Round,
+        4.0,
+        Expect::Volume {
+            mm3: box_round,
+            faces: 7,
+        },
+    )
+    .quick(),
+];
+
+#[test]
+fn a_missing_reference_and_a_repeated_id_fail_the_tally() {
+    let mut tally = Tally::new(&[]);
+    table(FAULTY, |c| c.id == "box-none-chamfer", &mut tally);
+    let report = tally.report("faulty");
+    assert!(!tally.clean(), "{report}");
+    assert_eq!(tally.faults.len(), 2, "{report}");
+    assert!(
+        tally
+            .faults
+            .iter()
+            .any(|f| f.contains("no reference row box-gone")),
+        "{report}"
+    );
+    assert!(
+        tally.faults.iter().any(|f| f.contains("two rows")),
+        "{report}"
+    );
+}
+
 const STALE: &[Known] = &[Known {
     case: "a",
     cause: "unsupported: blend_unrolled",
