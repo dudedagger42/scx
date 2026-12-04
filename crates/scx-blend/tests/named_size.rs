@@ -43,6 +43,7 @@
     clippy::panic
 )]
 
+use core::borrow::Borrow;
 use core::f64::consts::PI;
 
 use scx_blend::{BlendAsk, BlendOptions, ChamferCorner};
@@ -55,7 +56,7 @@ use scx_testkit::relations::Known;
 use crate::suite::alter::apply;
 use crate::suite::bodies::{Base, Build, base, block_at, prism_in};
 use crate::suite::judge::{
-    CaseN, Class, Expect, Invariant, Tally, Verdict, any_order, named_size, table_n, twice,
+    Case, CaseN, Class, Expect, Invariant, Tally, Verdict, any_order, named_size, table_n, twice,
 };
 use crate::suite::run::{Kind, Outcome, asks, doc, run, scaled};
 use crate::suite::truth::{ring_chamfer, ring_round, straight_chamfer, straight_round};
@@ -479,9 +480,11 @@ fn wall_at_fit(kind: Kind, tally: &mut Tally) {
     };
     let b = wall().unwrap();
     let a = asks(&b, WALL_TOP, kind, 1.5).unwrap();
+    let mut built = false;
     let v = match run(&b, &a, &opts()) {
         Outcome::Refused { fits: Some(s), .. } => {
             let at = run(&b, &asks(&b, WALL_TOP, kind, s).unwrap(), &opts());
+            built = at.body().is_some();
             let want = 600.0
                 - match kind {
                     Kind::Chamfer => 2.0 * straight_chamfer(s, s, 30.0),
@@ -508,10 +511,14 @@ fn wall_at_fit(kind: Kind, tally: &mut Tally) {
                         (volume - want) / want
                     ),
                 ),
-                other => Verdict::new(
-                    Class::RefusedBuildable,
-                    format!("at the named {s}: {}", other.line()),
-                ),
+                other => {
+                    let mut v = other_class(&other);
+                    if v.class == Class::RefusedNoSize {
+                        v.class = Class::RefusedBuildable;
+                    }
+                    v.why = format!("at the named {s}: {}", v.why);
+                    v
+                }
             }
         }
         other => Verdict::new(
@@ -519,8 +526,11 @@ fn wall_at_fit(kind: Kind, tally: &mut Tally) {
             format!("no sized refusal to build at: {}", other.line()),
         ),
     };
-    if v.class != Class::NotJudged {
+    if built {
         tally.count(Invariant::Truth, v.class.passes());
+    }
+    if v.class != Class::NotJudged {
+        tally.count(Invariant::NamedSize, built);
     }
     tally.judge(id, v);
 }
@@ -646,7 +656,7 @@ fn feet(kind: Kind, tally: &mut Tally) {
             other if built_max > size => {
                 // larger built while smaller not: what this row gives is out of order
                 let mut v = other_class(other);
-                if v.class == Class::RefusedNoSize {
+                if v.class.fails() {
                     v.class = Class::RefusedBuildable;
                 }
                 v.why = format!("{}; {built_max} builds", v.why);
@@ -803,25 +813,66 @@ fn three_chamfers_at_a_corner_name_the_third_edge_and_the_size_that_closes_it() 
 // ---- every sized refusal -----------------------------------------------------------------
 
 /// The family tables the sweep reads, by family letter. A family file lands with
-/// `pub(crate) fn cases()`; add it here as it does (SX-27 checks the list is whole).
-const SWEEP: &[(&str, Table)] = &[("Z", cases)];
+/// `pub(crate) fn cases()`, of `Case` or `CaseN` rows, as a slice or a `Vec`; wire it here
+/// through [`ones`] or [`many`] as it does, for example
+/// `("S", || ones(crate::split_rows::cases()))` (SX-27 checks the list is whole). Once the
+/// wide tables (S, A) are in, this test runs every one of their cases again and belongs in
+/// CI's slow tier.
+const SWEEP: &[(&str, Table)] = &[("Z", || many(cases()))];
 
-/// A family's table, as its `cases()` gives it.
-type Table = fn() -> Vec<&'static CaseN>;
+/// A family's table, as the sweep reads it.
+type Table = fn() -> Vec<Row>;
+
+/// A row of either form.
+enum Row {
+    One(Case),
+    Many(CaseN),
+}
+
+/// The rows of a table of [`Case`].
+#[allow(
+    dead_code,
+    reason = "family S's table is of `Case`: wired in SWEEP when split_rows.rs lands"
+)]
+fn ones<T: Borrow<Case>>(t: impl IntoIterator<Item = T>) -> Vec<Row> {
+    t.into_iter().map(|c| Row::One(*c.borrow())).collect()
+}
+
+/// The rows of a table of [`CaseN`].
+fn many<T: Borrow<CaseN>>(t: impl IntoIterator<Item = T>) -> Vec<Row> {
+    t.into_iter().map(|c| Row::Many(*c.borrow())).collect()
+}
 
 /// A row ready to judge: its body after the alterations, its asks, options and outcome.
 type Ran = (Brep, Vec<BlendAsk>, BlendOptions, Outcome);
 
-/// A row's outcome, with its body and asks.
-fn run_row(c: &CaseN) -> Result<Ran, String> {
-    let body = apply(&(c.body)()?, c.alters)?;
-    let mut a = Vec::new();
-    for &(picks, kind, size) in c.asks {
-        a.extend(asks(&body, picks, kind, size)?);
+impl Row {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::One(c) => c.id,
+            Self::Many(c) => c.id,
+        }
     }
-    let opts = (c.opts)();
-    let out = run(&body, &a, &opts);
-    Ok((body, a, opts, out))
+
+    /// The row's outcome, with its body and asks.
+    fn run(&self) -> Result<Ran, String> {
+        let (body, alters, rows, opts): (Brep, _, Vec<_>, _) = match self {
+            Self::One(c) => (
+                base(c.base, Build::Direct)?,
+                c.alters,
+                vec![(c.picks, c.kind, c.size)],
+                BlendOptions::default(),
+            ),
+            Self::Many(c) => ((c.body)()?, c.alters, c.asks.to_vec(), (c.opts)()),
+        };
+        let body = apply(&body, alters)?;
+        let mut a = Vec::new();
+        for (picks, kind, size) in rows {
+            a.extend(asks(&body, picks, kind, size)?);
+        }
+        let out = run(&body, &a, &opts);
+        Ok((body, a, opts, out))
+    }
 }
 
 #[test]
@@ -830,8 +881,8 @@ fn every_sized_refusal_of_the_family_tables_names_a_size_that_builds() {
     let mut plain = 0;
     for &(family, table) in SWEEP {
         for c in table() {
-            let id = format!("{family}/{}", c.id);
-            let (body, a, opts, out) = match run_row(c) {
+            let id = format!("{family}/{}", c.id());
+            let (body, a, opts, out) = match c.run() {
                 Ok(r) => r,
                 Err(e) => {
                     tally.judge(&id, Verdict::new(Class::NotJudged, e));
