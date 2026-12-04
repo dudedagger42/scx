@@ -65,6 +65,7 @@ mod rails_cross;
 mod relations;
 mod reported_corners;
 mod reported_earlier_round;
+mod reported_rail_and_seam;
 mod rim_full_width;
 mod ring_end;
 mod roll_on;
