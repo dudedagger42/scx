@@ -80,6 +80,7 @@ mod side_edge_turn;
 mod size;
 mod slant_rim;
 mod spindle_round;
+mod split_rows;
 mod sub_reach;
 mod suite;
 mod suite_selftest;
