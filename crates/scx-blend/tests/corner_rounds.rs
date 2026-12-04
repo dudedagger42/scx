@@ -27,6 +27,7 @@
 )]
 
 use core::f64::consts::{FRAC_PI_2, PI};
+use std::fmt::Write as _;
 
 use scx_blend::{BlendOptions, ChamferCorner, TurnChoice};
 use scx_brep::Brep;
@@ -59,7 +60,7 @@ const H5: f64 = 8.660_254_037_844_386;
 
 // ---- bodies -------------------------------------------------------------------------------
 
-/// `body` if its volume is `want` to `1e-12` relative.
+/// `body` if its volume is `want` to `1e-10` relative.
 fn checked(body: Brep, want: f64, name: &str) -> Result<Brep, String> {
     let v = vol(&body)?;
     // the measure's own accuracy is 1e-12, so leave it room on the curved bodies
@@ -814,41 +815,119 @@ const BALL_OTHER: [CaseN; 2] = [
     ),
 ];
 
-/// The group labels the tests run, one test each.
-const TESTS: [&str; 5] = ["end", "end-wedge", "join", "turn", "ball"];
+/// The group labels, one test each.
+const END: &str = "end";
+const END_WEDGE_TEST: &str = "end-wedge";
+const JOIN: &str = "join";
+const TURN: &str = "turn";
+const BALL: &str = "ball";
+const TESTS: [&str; 5] = [END, END_WEDGE_TEST, JOIN, TURN, BALL];
 
-/// Every row of the family's table, by test.
-const GROUPS: [(&str, &[CaseN]); 11] = [
-    ("end", &END_ROUND),
-    ("end", &END_CHAMFER),
-    ("end-wedge", &END_WEDGE),
-    ("join", &JOIN_ROUND),
-    ("join", &JOIN_CHAMFER),
-    ("join", &JOIN_STADIUM),
-    ("turn", &TURN_ROUND),
-    ("turn", &TURN_CHAMFER),
-    ("turn", &TURN_OTHER),
-    ("ball", &BALL_ROUND),
-    ("ball", &BALL_CHAMFER),
+/// Every row of the family's table, by the test that runs it.
+const GROUPS: [(&str, &[CaseN]); 12] = [
+    (END, &END_ROUND),
+    (END, &END_CHAMFER),
+    (END_WEDGE_TEST, &END_WEDGE),
+    (JOIN, &JOIN_ROUND),
+    (JOIN, &JOIN_CHAMFER),
+    (JOIN, &JOIN_STADIUM),
+    (TURN, &TURN_ROUND),
+    (TURN, &TURN_CHAMFER),
+    (TURN, &TURN_OTHER),
+    (BALL, &BALL_ROUND),
+    (BALL, &BALL_CHAMFER),
+    (BALL, &BALL_OTHER),
 ];
 
 /// The rows of the family that are tables (not the capped Ends), for the report and the
 /// sized-refusal sweep.
 pub(crate) fn cases() -> Vec<CaseN> {
-    GROUPS
-        .iter()
-        .flat_map(|g| g.1.iter().copied())
-        .chain(BALL_OTHER)
-        .collect()
+    GROUPS.iter().flat_map(|g| g.1.iter().copied()).collect()
 }
 
-/// The capped Ends, judged one by one: their ids.
-const CAPPED: [&str; 5] = [
-    "end-part-of-edge-0.5",
-    "end-part-of-edge-2",
-    "end-part-of-edge-3",
-    "end-part-of-cut-edge",
-    "end-line-into-arc",
+/// A capped End: the one edge through `pick` asked alone (not its smooth run), round `r`.
+struct Capped {
+    id: &'static str,
+    body: fn() -> Result<Brep, String>,
+    alters: &'static [Alter],
+    pick: [f64; 3],
+    r: f64,
+    /// The volume.
+    mm3: fn() -> f64,
+    /// The healed face count, where it is a property of the blend (not of how the body was
+    /// built).
+    faces: Option<usize>,
+    /// Where the one plane cap square to x lies.
+    cap_x: f64,
+    /// An earlier row of the same point set, whose body this one's must equal in volume.
+    same_as: Option<&'static str>,
+}
+
+/// The front top edge's piece before x = 6.
+const PART: [f64; 3] = [3.0, 0.0, 10.0];
+
+/// The capped Ends. The split-front cube's front is two coplanar faces by construction, and
+/// whether a heal joins them is not a property of the blend, so those rows give no face
+/// count; the cube with only its edge cut has the cube's six faces, the round and the cap.
+const CAPPED: [Capped; 5] = [
+    Capped {
+        id: "end-part-of-edge-0.5",
+        body: split_front_cube,
+        alters: &[],
+        pick: PART,
+        r: 0.5,
+        mm3: capped_05,
+        faces: None,
+        cap_x: 6.0,
+        same_as: None,
+    },
+    Capped {
+        id: "end-part-of-edge-2",
+        body: split_front_cube,
+        alters: &[],
+        pick: PART,
+        r: 2.0,
+        mm3: capped_2,
+        faces: None,
+        cap_x: 6.0,
+        same_as: None,
+    },
+    Capped {
+        id: "end-part-of-edge-3",
+        body: split_front_cube,
+        alters: &[],
+        pick: PART,
+        r: 3.0,
+        mm3: capped_3,
+        faces: None,
+        cap_x: 6.0,
+        same_as: None,
+    },
+    Capped {
+        id: "end-part-of-cut-edge",
+        body: cube10,
+        alters: &[Alter::Edge {
+            edge_at: [5.0, 0.0, 10.0],
+            at: [6.0, 0.0, 10.0],
+        }],
+        pick: PART,
+        r: 2.0,
+        mm3: capped_2,
+        faces: Some(8),
+        cap_x: 6.0,
+        same_as: Some("end-part-of-edge-2"),
+    },
+    Capped {
+        id: "end-line-into-arc",
+        body: line_and_arc,
+        alters: &[],
+        pick: [5.0, 0.0, 4.0],
+        r: 1.0,
+        mm3: end_line_into_arc,
+        faces: Some(8),
+        cap_x: 10.0,
+        same_as: None,
+    },
 ];
 
 /// Cases scx does not meet at the commit in the module doc.
@@ -957,15 +1036,16 @@ const KNOWN: &[Known] = &[
 
 // ---- the tests ----------------------------------------------------------------------------
 
-/// The rows of the groups named `group` (and `extra`), run into one tally, reported.
-fn run_groups(group: &str, extra: &[CaseN], name: &str) -> Tally {
+/// The rows of the groups labelled `group`, run into one tally, reported.
+fn run_groups(group: &str, name: &str) -> Tally {
+    assert!(TESTS.contains(&group), "{group} is not a test's label");
     let mut tally = Tally::new(KNOWN);
     let rows: Vec<CaseN> = GROUPS
         .iter()
         .filter(|g| g.0 == group)
         .flat_map(|g| g.1.iter().copied())
-        .chain(extra.iter().copied())
         .collect();
+    assert!(!rows.is_empty(), "no row is labelled {group}");
     table_n(&rows, |_| true, &mut tally);
     let report = tally.report(name);
     println!("{report}");
@@ -975,27 +1055,27 @@ fn run_groups(group: &str, extra: &[CaseN], name: &str) -> Tally {
 
 #[test]
 fn a_round_ends_on_a_square_end_face_however_its_supports_are_split() {
-    run_groups("end", &[], "corner rounds, end on the box");
+    run_groups(END, "corner rounds, end on the box");
 }
 
 #[test]
 fn a_round_ends_on_a_slanted_face_short_by_its_section_s_moment() {
-    run_groups("end-wedge", &[], "corner rounds, end on a slanted face");
+    run_groups(END_WEDGE_TEST, "corner rounds, end on a slanted face");
 }
 
 #[test]
 fn a_round_runs_on_from_a_line_into_an_arc_however_the_faces_are_split() {
-    run_groups("join", &[], "corner rounds, join");
+    run_groups(JOIN, "corner rounds, join");
 }
 
 #[test]
 fn two_rounds_turn_on_a_mitre_however_the_faces_are_split() {
-    run_groups("turn", &[], "corner rounds, turn");
+    run_groups(TURN, "corner rounds, turn");
 }
 
 #[test]
 fn three_equal_rounds_meet_on_a_ball_however_the_faces_are_split() {
-    run_groups("ball", &BALL_OTHER, "corner rounds, ball");
+    run_groups(BALL, "corner rounds, ball");
 }
 
 /// The plane faces of `b` square to x at `x`: the caps there.
@@ -1012,141 +1092,112 @@ fn caps_at(b: &Brep, x: f64) -> usize {
         .count()
 }
 
-/// One capped End: `pick`'s edge alone (not its smooth run) on `body` after `alters`,
-/// judged against `expect` with the suite's judges, and with exactly one plane cap square
-/// to x at `cap_x` (plan 3.6); returns the outcome.
-fn capped_case(
-    tally: &mut Tally,
-    id: &'static str,
-    body: fn() -> Result<Brep, String>,
-    alters: &[Alter],
-    pick: [f64; 3],
-    r: f64,
-    expect: Expect,
-    cap_x: f64,
-) -> Outcome {
-    let prepared = body().and_then(|b| apply(&b, alters)).and_then(|b| {
-        let a = ask_of(&b, vec![edge_at(&b, pick)], Kind::Round, r)?;
-        Ok((b, vec![a]))
-    });
-    let (b, a) = match prepared {
-        Ok(x) => x,
-        Err(e) => {
-            tally.judge(id, Verdict::new(Class::NotJudged, e.clone()));
-            return Outcome::SetUp(e);
-        }
+/// The verdict of a capped End's built body: its volume (and face count, where the row
+/// gives one) against the truth, a body the heal refuses a defect, and exactly one plane cap
+/// square to x at `cap_x`.
+fn capped_verdict(c: &Capped, out: &Outcome) -> Verdict {
+    let expect = match c.faces {
+        Some(faces) => Expect::Volume { mm3: c.mm3, faces },
+        None => Expect::Bounds {
+            lo: c.mm3,
+            hi: c.mm3,
+        },
     };
-    let out = run(&b, &a, &default_opts());
-    if let Outcome::Built { sound, .. } = &out {
-        tally.count(Invariant::Contract, sound.is_ok());
+    let v = against_truth(out, &expect);
+    let Outcome::Built {
+        body, healed_faces, ..
+    } = out
+    else {
+        return v;
+    };
+    if !v.class.passes() {
+        return v;
     }
-    let mut v = against_truth(&out, &expect);
-    if let Some(body) = out.body()
-        && v.class.passes()
-    {
-        let n = caps_at(body, cap_x);
-        if n != 1 {
-            v = Verdict::new(
-                Class::Wrong,
-                format!("{n} plane caps square to x at x = {cap_x}, not one: volume off by 0"),
-            );
+    if healed_faces.is_none() {
+        return Verdict::new(Class::Defect, "built, but the heal refuses the body");
+    }
+    let n = caps_at(body, c.cap_x);
+    if n == 1 {
+        v
+    } else {
+        Verdict::new(
+            Class::Wrong,
+            format!(
+                "{n} plane caps square to x at x = {}, not one: volume off by 0",
+                c.cap_x
+            ),
+        )
+    }
+}
+
+/// Runs the capped Ends into one tally, each judged with the suite's judges (I1, I2 with the
+/// cap, I6, I7, and I3 in volume against `same_as`).
+fn run_capped() -> Tally {
+    let mut tally = Tally::new(KNOWN);
+    let mut done: Vec<(&str, Outcome)> = Vec::new();
+    for c in &CAPPED {
+        let prepared = (c.body)().and_then(|b| apply(&b, c.alters)).and_then(|b| {
+            let a = ask_of(&b, vec![edge_at(&b, c.pick)], Kind::Round, c.r)?;
+            Ok((b, vec![a]))
+        });
+        let (b, a) = match prepared {
+            Ok(x) => x,
+            Err(e) => {
+                tally.judge(c.id, Verdict::new(Class::NotJudged, e));
+                continue;
+            }
+        };
+        let opts = default_opts();
+        let out = run(&b, &a, &opts);
+        if let Outcome::Built { sound, .. } = &out {
+            tally.count(Invariant::Contract, sound.is_ok());
         }
-    }
-    if out.body().is_some() {
-        tally.count(Invariant::Truth, v.class.passes());
-    }
-    let d = twice(&b, &a, &default_opts());
-    tally.count(Invariant::Determinism, d.is_ok());
-    let o = any_order(&b, &a, &default_opts());
-    if !matches!(o, relations::Outcome::NotJudged(_)) {
-        tally.count(Invariant::Order, !o.is_broken());
-    }
-    for e in [d.err(), o.is_broken().then(|| o.to_string())]
-        .into_iter()
-        .flatten()
-    {
-        if v.class.passes() {
-            v = Verdict::new(Class::Defect, e);
+        let mut v = capped_verdict(c, &out);
+        if out.body().is_some() {
+            tally.count(Invariant::Truth, v.class.passes());
         }
+        let reference = c
+            .same_as
+            .and_then(|of| done.iter().find(|d| d.0 == of))
+            .map(|d| &d.1);
+        if let (Some(Outcome::Built { volume: r, .. }), Outcome::Built { volume: x, .. }) =
+            (reference, &out)
+        {
+            // each may lie 1e-9 off the same truth
+            let held = (r - x).abs() <= 2e-9 * r.abs();
+            tally.count(Invariant::SplitSame, held);
+            if !held && v.class.passes() {
+                v = Verdict::new(
+                    Class::Differs,
+                    format!("volume {x}, the same point set's {r}"),
+                );
+            }
+        }
+        let d = twice(&b, &a, &opts);
+        tally.count(Invariant::Determinism, d.is_ok());
+        let o = any_order(&b, &a, &opts);
+        if !matches!(o, relations::Outcome::NotJudged(_)) {
+            tally.count(Invariant::Order, !o.is_broken());
+        }
+        for e in [d.err(), o.is_broken().then(|| o.to_string())]
+            .into_iter()
+            .flatten()
+        {
+            if v.class.passes() {
+                v = Verdict::new(Class::Defect, e);
+            } else {
+                let _ = write!(v.why, "; {e}");
+            }
+        }
+        tally.judge(c.id, v);
+        done.push((c.id, out));
     }
-    tally.judge(id, v);
-    out
+    tally
 }
 
 #[test]
 fn a_round_on_part_of_an_edge_ends_on_a_cap_however_the_edge_was_cut() {
-    let mut tally = Tally::new(KNOWN);
-    // the cube's six faces, the round and the cap at the split
-    let vol_of = |mm3: fn() -> f64| Expect::Volume { mm3, faces: 8 };
-    // a front face split at x = 6: the round on the piece before the split (scx's own End
-    // case, as the control for the asks that leave a smooth run's other piece out). Its
-    // front is two coplanar faces by construction, and whether a heal joins them is not a
-    // property of the blend, so these rows assert the volume and the cap, not a face count.
-    let split_front = |mm3: fn() -> f64| Expect::Bounds { lo: mm3, hi: mm3 };
-    let part = [3.0, 0.0, 10.0];
-    capped_case(
-        &mut tally,
-        CAPPED[0],
-        split_front_cube,
-        &[],
-        part,
-        0.5,
-        split_front(capped_05),
-        6.0,
-    );
-    let faces_split = capped_case(
-        &mut tally,
-        CAPPED[1],
-        split_front_cube,
-        &[],
-        part,
-        2.0,
-        split_front(capped_2),
-        6.0,
-    );
-    capped_case(
-        &mut tally,
-        CAPPED[2],
-        split_front_cube,
-        &[],
-        part,
-        3.0,
-        split_front(capped_3),
-        6.0,
-    );
-    // the same point set with only the edge cut: the same cap, and the same volume as the
-    // split-face cube's (their face structures differ by construction)
-    let edge_cut = capped_case(
-        &mut tally,
-        CAPPED[3],
-        cube10,
-        &[Alter::Edge {
-            edge_at: [5.0, 0.0, 10.0],
-            at: [6.0, 0.0, 10.0],
-        }],
-        part,
-        2.0,
-        vol_of(capped_2),
-        6.0,
-    );
-    if let (Outcome::Built { volume: a, .. }, Outcome::Built { volume: b, .. }) =
-        (&faces_split, &edge_cut)
-    {
-        let held = (a - b).abs() <= 1e-9 * a.abs();
-        tally.count(Invariant::SplitSame, held);
-        assert!(held, "the two cut cubes differ: volumes {a} and {b}");
-    }
-    // a smooth run-on: the line's round alone, capped where the arc runs on
-    capped_case(
-        &mut tally,
-        CAPPED[4],
-        line_and_arc,
-        &[],
-        [5.0, 0.0, 4.0],
-        1.0,
-        vol_of(end_line_into_arc),
-        10.0,
-    );
+    let tally = run_capped();
     let report = tally.report("corner rounds, capped ends");
     println!("{report}");
     assert!(tally.clean(), "{report}");
@@ -1225,24 +1276,32 @@ fn the_corner_closed_forms_agree_with_a_second_derivation() {
 }
 
 #[test]
-fn every_row_is_in_a_test_and_every_known_entry_covers_one() {
+fn every_row_is_in_a_test_and_every_known_entry_covers_a_case() {
     let ids: Vec<&str> = cases()
         .iter()
         .map(|c| c.id)
-        .chain(CAPPED.iter().copied())
+        .chain(CAPPED.iter().map(|c| c.id))
         .collect();
-    for g in &GROUPS {
-        assert!(TESTS.contains(&g.0), "group {} is in no test", g.0);
-    }
     let mut seen = std::collections::BTreeSet::new();
     for id in &ids {
         assert!(seen.insert(*id), "{id} is in the table twice");
     }
-    for k in KNOWN {
-        assert!(
-            ids.iter().any(|id| k.covers(id)),
-            "known {} covers no row",
-            k.case
-        );
+    for g in &GROUPS {
+        assert!(TESTS.contains(&g.0), "group {} is in no test", g.0);
     }
+    // every known entry covers a case that ran: the union of what each test's tally used
+    let mut used = std::collections::BTreeSet::new();
+    for t in TESTS.iter().map(|g| run_groups(g, g)).chain([run_capped()]) {
+        used.extend(t.used);
+    }
+    let unused: Vec<&str> = KNOWN
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !used.contains(i))
+        .map(|(_, k)| k.case)
+        .collect();
+    assert!(
+        unused.is_empty(),
+        "known entries that cover no case: {unused:?}"
+    );
 }
