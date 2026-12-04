@@ -913,27 +913,27 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "box-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer face of each piece of the cut edge stays                 its own face (the pieces' planes are not one surface for `heal`); rounds merge",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "lblock-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer face of each piece of the cut edge stays                 its own face (the pieces' planes are not one surface for `heal`); rounds merge",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "twoedges-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer face of each piece of the cut edge stays                 its own face (the pieces' planes are not one surface for `heal`); rounds merge",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "corner3-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer face of each piece of the cut edge stays                 its own face (the pieces' planes are not one surface for `heal`); rounds merge",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "cyl-rim-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, 5 faces once healed                 against 4: the chamfer on the cut rim keeps a piece apart",
+        cause: "differs from unsplit: built, the volume as unsplit, 5 faces once healed                 against 4: the chamfer faces of the cut rim's pieces are not merged by `heal`",
         row: "E/cyl-rim-cut",
     },
     Known {
@@ -968,7 +968,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "rim-notch-180",
-        cause: "differs from unsplit: built, the volume as the notch at 0°, but 9 faces once                 healed against 8: with the notch opposite the seam the round keeps a piece                 apart",
+        cause: "differs from unsplit: built, the volume as the notch at 0°, but 9 faces once                 healed against 8 with the notch opposite the cylinder's seam (the notches at                 90° and 270° heal to 8)",
         row: "E/rim-notch",
     },
 ];
