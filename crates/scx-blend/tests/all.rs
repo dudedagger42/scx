@@ -20,6 +20,7 @@ mod cone_chamfer;
 mod consumed;
 mod corner;
 mod corner_chamfers_and_apexes;
+mod corner_rounds;
 mod crowded_ball;
 mod ellipse_rim;
 mod end;
