@@ -19,7 +19,7 @@
 //! concave sliver, under and over its radius), a shaft's top loop at a flat, two rounds' rails
 //! that miss, touch or overlap by less and more than scx's resolution, rounds over earlier
 //! law rounds, an edge running into a mitred pair of rounds, a box joined flush on a loft,
-//! and a drafted corner after a far corner's round (with the part moved: the same blend).
+//! and a drafted corner after a far corner's round (and with the part moved, within the same bounds).
 //! Where no closed form fits a row, its bounds are closed forms with their reasons.
 //!
 //! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
@@ -1071,6 +1071,10 @@ fn stem_foot(dent: f64, r: f64) -> f64 {
 /// overlap once more. Returns (least, most) added.
 fn stem_bridge(dent: f64, r: f64) -> (f64, f64) {
     let p = stem_plan(dent);
+    assert!(
+        dent > 0.0 && r >= STEM_R,
+        "the walls' rounds bridge the dent's round only at {STEM_R} or more"
+    );
     let turns = plan_turns(&p);
     let kink = turns.iter().copied().fold(0.0, f64::min);
     let s = straight_round(r, stem_straight(dent) + 2.0 * setback(kink))
@@ -1087,16 +1091,9 @@ fn stem_bridge(dent: f64, r: f64) -> (f64, f64) {
 /// The plate and the stem, the stem's upright edges rounded `R` by `blend`.
 fn stem(dent: f64) -> Result<Brep, String> {
     let plan = stem_plan(dent);
-    let f = turned_frame([0.0, 0.0, 10.0], 0.0)?;
-    let b = combine(
-        &block_at([0.0; 3], [60.0, 60.0, 10.0])?,
-        &prism_in(&f, &plan, 30.0)?,
-        BooleanOp::Union,
-    )?;
-    let b = checked(b, 36000.0 + 30.0 * shoelace(&plan), "the plate and stem")?;
     let picks: Vec<[f64; 3]> = plan.iter().map(|q| [q[0], q[1], 25.0]).collect();
     earlier(
-        &b,
+        &stem_sharp(dent)?,
         &picks,
         Kind::Round,
         STEM_R,
@@ -1104,6 +1101,49 @@ fn stem(dent: f64) -> Result<Brep, String> {
         "the stem with rounded corners",
     )
 }
+
+/// The plate and the stem, its upright edges sharp.
+fn stem_sharp(dent: f64) -> Result<Brep, String> {
+    let plan = stem_plan(dent);
+    let f = turned_frame([0.0, 0.0, 10.0], 0.0)?;
+    let b = combine(
+        &block_at([0.0; 3], [60.0, 60.0, 10.0])?,
+        &prism_in(&f, &plan, 30.0)?,
+        BooleanOp::Union,
+    )?;
+    checked(b, 36000.0 + 30.0 * shoelace(&plan), "the plate and stem")
+}
+
+fn stem_plain_sharp() -> Result<Brep, String> {
+    stem_sharp(0.0)
+}
+
+fn stem_kinked_sharp() -> Result<Brep, String> {
+    stem_sharp(DENT)
+}
+
+fn stem_plain_v0() -> f64 {
+    stem_v0(0.0)
+}
+
+fn stem_kinked_v0() -> f64 {
+    stem_v0(DENT)
+}
+
+/// The stems' upright edges at mid-height, as `stem` picks them.
+const STEM_PLAIN_UPRIGHTS: &[[f64; 3]] = &[
+    [20.0, 20.0, 25.0],
+    [40.0, 20.0, 25.0],
+    [40.0, 40.0, 25.0],
+    [20.0, 40.0, 25.0],
+];
+const STEM_KINKED_UPRIGHTS: &[[f64; 3]] = &[
+    [20.0, 20.0, 25.0],
+    [30.0, 20.8, 25.0],
+    [40.0, 20.0, 25.0],
+    [40.0, 40.0, 25.0],
+    [20.0, 40.0, 25.0],
+];
 
 fn stem_plain() -> Result<Brep, String> {
     stem(0.0)
@@ -1276,11 +1316,18 @@ const LAW3321: Kind = Kind::Law {
     to: 2.0 / 3.0,
 };
 
+fn block3321_plain() -> Result<Brep, String> {
+    checked(
+        block_at([0.0; 3], [40.0, 30.0, 20.0])?,
+        24000.0,
+        "core#3321's block",
+    )
+}
+
 /// The block with its left front upright edge rounded by the law.
 fn block3321() -> Result<Brep, String> {
-    let b = block_at([0.0; 3], [40.0, 30.0, 20.0])?;
     earlier(
-        &b,
+        &block3321_plain()?,
         &[[0.0, 0.0, 10.0]],
         LAW3321,
         3.0,
@@ -1867,6 +1914,28 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "#19949",
         group: "F2",
+        what: "set-up check: the stem's four upright edges rounded 2, the earlier rounds of the rows below",
+        case: row(
+            "19949-earlier-stem-corner-rounds",
+            stem_plain_sharp,
+            &[(STEM_PLAIN_UPRIGHTS, Kind::Round, STEM_R)],
+            volume(stem_plain_v0, 15),
+        ),
+    },
+    Standin {
+        issue: "#19949",
+        group: "F2",
+        what: "set-up check: the kinked stem's five upright edges rounded 2, one of them concave",
+        case: row(
+            "19949-earlier-kinked-stem-corner-rounds",
+            stem_kinked_sharp,
+            &[(STEM_KINKED_UPRIGHTS, Kind::Round, STEM_R)],
+            volume(stem_kinked_v0, 17),
+        ),
+    },
+    Standin {
+        issue: "#19949",
+        group: "F2",
         what: "a stem's foot rounded 8 all round, past its corners rounded 2 before",
         case: row(
             "19949-stem-foot-r8-past-rounded-corners",
@@ -2060,6 +2129,17 @@ pub(crate) const PART_2: &[Standin] = &[
             pocket24200_overlap_1e4,
             &[(POCKET_FLOOR_AND_BOSS, Kind::Round, 1.0)],
             volume(pocket24200_rounded, 26),
+        ),
+    },
+    Standin {
+        issue: "core#3321",
+        group: "F2",
+        what: "set-up check: the left front upright rounded by the law from 3 to 2, the earlier round of the rows below",
+        case: row(
+            "core3321-earlier-law-round",
+            block3321_plain,
+            &[(&[[0.0, 0.0, 10.0]], LAW3321, 3.0)],
+            volume(block3321_one, 7),
         ),
     },
     Standin {
@@ -2278,9 +2358,14 @@ const KNOWN: &[Known] = &[
         row: "I/core3321-law-round-beside-an-earlier-law-round",
     },
     Known {
-        case: "core3321-*round-over-an-earlier-law-round",
+        case: "core3321-round-over-an-earlier-law-round",
         cause: "unsupported: plan_trace: a chain of ask 0: along the edge: the station at t = 0.5 is not proved (no Newton root), on the earlier law round's top arc",
         row: "I/core3321-round-over-an-earlier-law-round",
+    },
+    Known {
+        case: "core3321-law-round-over-an-earlier-law-round",
+        cause: "unsupported: plan_trace: a chain of ask 0: along the edge: the station at t = 0.5 is not proved (no Newton root), on the earlier law round's top arc",
+        row: "I/core3321-law-round-over-an-earlier-law-round",
     },
     Known {
         case: "core3328-chamfer-under-two-earlier-rounds",
@@ -2606,6 +2691,15 @@ fn the_part_2_closed_forms_agree_with_a_second_derivation() {
         FRAC_PI_2,
     );
     close(w2, mitre_turn(r), 1e-11, "the crease's overlap");
+    // the uprights' picks are the plans' corners
+    for (dent, picks) in [(0.0, STEM_PLAIN_UPRIGHTS), (DENT, STEM_KINKED_UPRIGHTS)] {
+        let plan = stem_plan(dent);
+        assert_eq!(plan.len(), picks.len());
+        for (q, p) in plan.iter().zip(picks) {
+            close(p[0], q[0], 1e-15, "pick x");
+            close(p[1], q[1], 1e-15, "pick y");
+        }
+    }
     // the bridge's bounds are ordered
     for r in [5.0, 8.0] {
         let (lo, hi) = stem_bridge(DENT, r);
