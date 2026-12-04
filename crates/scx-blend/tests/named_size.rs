@@ -588,11 +588,30 @@ fn builds_right(kind: Kind, size: f64, out: &Outcome) -> bool {
     volume.is_finite() && *volume >= lo - 1e-9 * hi && *volume <= hi + 1e-9 * hi
 }
 
+/// The order of the foot's runs, smallest size first: no size builds a sound body while a
+/// smaller one gives none.
+fn order(ran: &[(String, Option<Vec<BlendAsk>>, Outcome)]) -> Verdict {
+    if let Some(r) = ran.iter().find(|r| matches!(r.2, Outcome::SetUp(_))) {
+        return Verdict::new(Class::NotJudged, format!("{}: {}", r.0, r.2.line()));
+    }
+    let sound = |o: &Outcome| matches!(o, Outcome::Built { sound: Ok(()), volume, .. } if volume.is_finite());
+    let smaller = ran.iter().position(|r| r.2.body().is_none());
+    let larger = smaller.and_then(|i| ran.iter().skip(i + 1).find(|r| sound(&r.2)));
+    match (smaller.and_then(|i| ran.get(i)), larger) {
+        (Some(a), Some(b)) => Verdict::new(
+            Class::RefusedBuildable,
+            format!("{} builds while {} gives no body: {}", b.0, a.0, a.2.line()),
+        ),
+        _ => Verdict::new(Class::Right, "no size builds past one that gives no body"),
+    }
+}
+
 /// The foot of `kind` at 3 (its [`FEET_FLAT`] row's closed form) and at 4.5, 6 and 9
 /// (module doc): each of those builds within its bounds, or is refused naming one fit for
-/// all, at least 3.99, that meets I4; and nothing builds at a size larger than one that
-/// gives no body (a smaller refusal is then `refused, buildable`; any other class keeps its
-/// own, scx's error kind, with the larger size named in its reason).
+/// all, at least 3.99 and not under a size that builds right, that meets I4. Each row keeps
+/// the class of what scx gave it. The order is a row of its own, `foot-<kind>-order`, so no
+/// row's `KNOWN` entry can hide it: no size builds a sound body (I4 (b)'s "builds") while a
+/// smaller listed size gives no body; a break is `refused, buildable` for the smaller size.
 fn feet(kind: Kind, tally: &mut Tally) {
     const FOOT_SIZES: [(f64, &str); 4] = [(3.0, "3"), (4.5, "4.5"), (6.0, "6"), (9.0, "9")];
     let body = plate_and_boss().unwrap();
@@ -609,10 +628,10 @@ fn feet(kind: Kind, tally: &mut Tally) {
             }
         })
         .collect();
+    // the largest size that builds right: a fit under it is too small
     let built_max = FOOT_SIZES
         .iter()
         .zip(&ran)
-        // only a body that meets its truth proves the size buildable
         .filter(|(s, r)| builds_right(kind, s.0, &r.2))
         .map(|(s, _)| s.0)
         .fold(0.0, f64::max);
@@ -628,14 +647,9 @@ fn feet(kind: Kind, tally: &mut Tally) {
                     .iter()
                     .find(|r| r.id == id)
                     .expect("a FEET_FLAT row for size 3");
-                let mut v = against_truth(out, &row.expect);
+                let v = against_truth(out, &row.expect);
                 if out.body().is_some() {
                     tally.count(Invariant::Truth, v.class.passes());
-                } else if built_max > size {
-                    if v.class == Class::RefusedNoSize {
-                        v.class = Class::RefusedBuildable;
-                    }
-                    v.why = format!("{}; {built_max} builds", v.why);
                 }
                 v
             }
@@ -675,12 +689,7 @@ fn feet(kind: Kind, tally: &mut Tally) {
             } => {
                 let n = named_size(&body, a.as_deref().unwrap_or_default(), &opts(), out);
                 tally.count(Invariant::NamedSize, n.is_ok());
-                if built_max > size {
-                    Verdict::new(
-                        Class::RefusedBuildable,
-                        format!("names {s}, but {built_max} builds"),
-                    )
-                } else if let Err(e) = n {
+                if let Err(e) = n {
                     Verdict::new(Class::RefusedWrongSize, e)
                 } else if *s < 3.99 {
                     Verdict::new(Class::RefusedWrongSize, format!("names {s}, under 3.99"))
@@ -699,15 +708,6 @@ fn feet(kind: Kind, tally: &mut Tally) {
                 } else {
                     Verdict::new(Class::RefusedRight, format!("names {s}"))
                 }
-            }
-            other if built_max > size => {
-                // larger built while smaller not: what this row gives is out of order
-                let mut v = other_class(other);
-                if v.class == Class::RefusedNoSize {
-                    v.class = Class::RefusedBuildable;
-                }
-                v.why = format!("{}; {built_max} builds", v.why);
-                v
             }
             other => other_class(other),
         };
@@ -734,6 +734,7 @@ fn feet(kind: Kind, tally: &mut Tally) {
         }
         tally.judge(id, v);
     }
+    tally.judge(&format!("foot-{}-order", kind.name()), order(&ran));
 }
 
 /// The foot rows, round and chamfer.
