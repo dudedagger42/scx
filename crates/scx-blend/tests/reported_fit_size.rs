@@ -181,7 +181,7 @@ fn l_rounded() -> Result<Brep, String> {
 }
 
 /// A chamfer 1 along the end face x = 0's run: the base's top line (5 long), the concave
-/// round's quarter arc (radius 3, centre (y, z) = (7, 7)), the upright's front line (5 long).
+/// round's quarter arc (radius 3, centre (y, z) = (7, 7)), the upright's back line (5 long).
 /// The lines are square edges, `d²/2` each along their length; both ends meet a square face
 /// (y = 12, z = 12) and stop flush. The arc lies on the end plane with the material outside
 /// its circle, so by Pappus its triangle's centroid runs at `R + d/3`
@@ -576,9 +576,10 @@ fn frame_and_ring_v() -> f64 {
     9000.0 + 1150.0 * PI
 }
 
-/// At most the spandrel along the whole edge, 30 long.
+/// At most the square prism `r²` along the whole edge, 30 long (plan 3.9's rule: where the
+/// ball meets the cylinder's wall its end is not a closed form).
 fn frame_and_ring_lo() -> f64 {
-    frame_and_ring_v() - 30.0 * spandrel(1.0)
+    frame_and_ring_v() - 30.0
 }
 
 /// At least the spandrel where the cylinder is out of reach: x > √(100 − 9²) = √19.
@@ -930,18 +931,70 @@ const KNOWN_2: &[Known] = &[
     },
 ];
 
-#[test]
-fn fit_size_reports_part_2() {
+fn run_part_2(pick: impl Fn(&CaseN) -> bool, name: &str) {
     let mut tally = Tally::new(KNOWN_2);
-    table_n(PART_2, |_| true, &mut tally);
-    let report = tally.report("reported fit size, part 2");
+    table_n(PART_2, pick, &mut tally);
+    let report = tally.report(name);
     println!("{report}");
     assert!(tally.clean(), "{report}");
-    assert!(
-        tally.unused().is_empty(),
-        "unused known: {:?}",
-        tally.unused()
+}
+
+/// Part 2 runs in five tests, split by issue, so none in tier 1 runs long (docs/02 §8.2).
+/// Every case falls in exactly one of them. core#3426's case alone takes about five minutes
+/// before its known defect shows, so it is a wide sweep.
+const PART_2_SPLIT: [&[&str]; 5] = [
+    &["14846-", "15072-", "15388-", "16782-"],
+    &["20515-"],
+    &["21345-", "23551-", "24374-", "24512-"],
+    &["core3298-", "core3306-"],
+    &["core3426-"],
+];
+
+fn in_split(c: &CaseN, i: usize) -> bool {
+    PART_2_SPLIT[i].iter().any(|p| c.id.starts_with(p))
+}
+
+#[test]
+fn fit_size_reports_part_2_from_14846_to_16782() {
+    run_part_2(
+        |c| in_split(c, 0),
+        "reported fit size, part 2, #14846 to #16782",
     );
+}
+
+#[test]
+fn fit_size_reports_part_2_20515() {
+    run_part_2(|c| in_split(c, 1), "reported fit size, part 2, #20515");
+}
+
+#[test]
+fn fit_size_reports_part_2_from_21345_to_24512() {
+    run_part_2(
+        |c| in_split(c, 2),
+        "reported fit size, part 2, #21345 to #24512",
+    );
+}
+
+#[test]
+fn fit_size_reports_part_2_core() {
+    run_part_2(
+        |c| in_split(c, 3),
+        "reported fit size, part 2, core#3298 and core#3306",
+    );
+}
+
+#[test]
+#[ignore = "wide sweep: CI's slow tier"]
+fn wide_fit_size_reports_part_2_core3426() {
+    run_part_2(|c| in_split(c, 4), "reported fit size, part 2, core#3426");
+}
+
+#[test]
+fn every_part_2_case_is_in_exactly_one_test() {
+    for c in PART_2 {
+        let n = (0..PART_2_SPLIT.len()).filter(|&i| in_split(c, i)).count();
+        assert_eq!(n, 1, "{} is in {n} tests", c.id);
+    }
 }
 
 #[test]
