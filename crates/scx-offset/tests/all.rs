@@ -36,6 +36,7 @@ mod pin_move_pm1_5c;
 mod pin_move_pm1_8c;
 mod pin_move_pm1_8c_d;
 mod relations;
+mod reported_shell_after_blend;
 mod shell_cut_ball;
 mod shell_open_smooth;
 mod shell_seam;
