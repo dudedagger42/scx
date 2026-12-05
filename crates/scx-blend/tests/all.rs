@@ -69,6 +69,7 @@ mod reported_corners;
 mod reported_curved_and_law;
 mod reported_earlier_round;
 mod reported_fit_size;
+mod reported_freeform;
 mod reported_g2;
 mod reported_invalid_results;
 mod reported_rail_and_seam;
