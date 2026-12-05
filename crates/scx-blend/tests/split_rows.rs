@@ -551,6 +551,14 @@ const KNOWN: &[Known] = &[
     },
 ];
 
+/// Every row of the family judged into one tally against its `KNOWN`, as its tests judge
+/// them slice by slice: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table(CASES, |_| true, &mut tally);
+    vec![("split rows", tally)]
+}
+
 /// The bases of the six tests, one each.
 const TESTED: [Base; 6] = [
     Base::Box,

@@ -1700,6 +1700,20 @@ const SLOW: &[&str] = &[
 
 // ---- the tests ----------------------------------------------------------------------------
 
+/// Every case of the file's table: what the suite's report (`suite_report`) and the
+/// sized-refusal sweep read.
+pub(crate) fn cases() -> Vec<CaseN> {
+    PART_1.iter().map(|s| s.case).collect()
+}
+
+/// Every row of the file judged into one tally against its `KNOWN`, as its tests judge them
+/// slice by slice: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(&cases(), |_| true, &mut tally);
+    vec![("reported: F7 free-form", tally)]
+}
+
 /// The rows `pick` takes, run into one tally, reported.
 fn run_rows(pick: impl Fn(&Standin) -> bool, name: &str) {
     let mut tally = Tally::new(KNOWN);
