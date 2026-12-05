@@ -477,9 +477,11 @@ fn handle_junction() -> f64 {
     2.0 * BAR_H + 2.0 * CUP_R * 2.0 * fmath::asin(BAR_W / CUP_R)
 }
 
-/// The fillet `r` round the handle's junction adds at most the square prisms `r × r` along it
-/// (the upright edges' corner is 81.8° open, the arcs' 90°; neither section reaches past
-/// `r²`), the arcs grown by `(R + r)/R`, and a cube `(2r)³` at each of its four corners.
+/// The fillet `r` round the handle's junction adds at most `r²` of section along it (the
+/// upright edges' corner is 81.8° open, the arcs' 90°: a section `r² (cot(α/2) − (π − α)/2)`
+/// is under `r²` for both, though at 81.8° it runs `r cot 40.9°` along each face, past the
+/// square `r × r`), the arcs grown by `(R + r)/R`, and a cube `(2r)³` at each of its four
+/// corners.
 fn handle14549_hi() -> f64 {
     let r: f64 = 2.8;
     handle_v0() + r * r * handle_junction() * (1.0 + r / CUP_R) + 4.0 * cube(2.0 * r)
@@ -711,11 +713,11 @@ fn tube20980() -> Result<Brep, String> {
 /// The tube's foot: on each face a line 60 long and two quarter circles of radius 3 (each
 /// cap's great circle in the face), `2 · 60 + 4 · 3π/2`. A fillet `r` there adds at most the
 /// square prisms along it, the arcs grown by `(3 + r)/3`, and a cube `(2r)³` at each of the
-/// four points where the foot crosses the crease.
+/// two points where the foot crosses the crease.
 fn tube20980_hi() -> f64 {
     let r: f64 = 1.0;
     let foot = 120.0 + 6.0 * PI;
-    tube_v0() + r * r * foot * (1.0 + r / TUBE) + 4.0 * cube(2.0 * r)
+    tube_v0() + r * r * foot * (1.0 + r / TUBE) + 2.0 * cube(2.0 * r)
 }
 
 fn tube20980_lo() -> f64 {
@@ -1139,6 +1141,23 @@ const KNOWN: &[Known] = &[
 
 // ---- the tests ----------------------------------------------------------------------------
 
+/// Every row of the file judged into one tally against its `KNOWN`, as its tests judge them
+/// slice by slice: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(&cases(), |_| true, &mut tally);
+    vec![("reported: F6 creases", tally)]
+}
+
+/// Rows too slow for tier 1 (each a minute or more, measured alone): the knife-edge loop at 2
+/// and the slot's tangent loop, whose `scx_check` runs minutes before it gives up undecided.
+/// They run in the `wide_*` tests.
+const SLOW: &[&str] = &[
+    "17354-round-on-a-knife-edge-loop-r2",
+    "core3293-round-on-a-slot-s-tangent-loop-r0.5",
+    "core3293-round-on-a-slot-s-tangent-loop-r2",
+];
+
 /// The rows of `table`, run into one tally, reported.
 fn run_part(table: &[&Standin], name: &str) -> Tally {
     let mut tally = Tally::new(KNOWN);
@@ -1158,16 +1177,17 @@ fn number(s: &Standin) -> u32 {
     }
 }
 
-fn rows_in(from: u32, to: u32) -> Vec<&'static Standin> {
+/// The rows from issue `from` up to `to`, the slow ones only or all but them.
+fn rows_in(from: u32, to: u32, slow: bool) -> Vec<&'static Standin> {
     PART.iter()
-        .filter(|s| (from..to).contains(&number(s)))
+        .filter(|s| (from..to).contains(&number(s)) && SLOW.contains(&s.case.id) == slow)
         .collect()
 }
 
 #[test]
 fn crease_reports_up_to_12047() {
     run_part(
-        &rows_in(0, 14549),
+        &rows_in(0, 14549, false),
         "reported: creases and near-tangent edges, #4047 to #12047",
     );
 }
@@ -1175,7 +1195,7 @@ fn crease_reports_up_to_12047() {
 #[test]
 fn crease_reports_from_14549_to_17354() {
     run_part(
-        &rows_in(14549, 20980),
+        &rows_in(14549, 20980, false),
         "reported: creases and near-tangent edges, #14549 to #17354",
     );
 }
@@ -1183,8 +1203,26 @@ fn crease_reports_from_14549_to_17354() {
 #[test]
 fn crease_reports_from_20980() {
     run_part(
-        &rows_in(20980, u32::MAX),
-        "reported: creases and near-tangent edges, #20980 to core#3293",
+        &rows_in(20980, u32::MAX, false),
+        "reported: creases and near-tangent edges, #20980 to #22694",
+    );
+}
+
+#[test]
+#[ignore = "wide sweep: CI's slow tier"]
+fn wide_crease_reports_from_14549_to_17354() {
+    run_part(
+        &rows_in(14549, 20980, true),
+        "reported: creases and near-tangent edges, #14549 to #17354, slow rows",
+    );
+}
+
+#[test]
+#[ignore = "wide sweep: CI's slow tier"]
+fn wide_crease_reports_from_20980() {
+    run_part(
+        &rows_in(20980, u32::MAX, true),
+        "reported: creases and near-tangent edges, #20980 to core#3293, slow rows",
     );
 }
 
@@ -1328,6 +1366,12 @@ fn every_crease_row_names_its_issue_and_every_known_entry_covers_a_case() {
         );
         assert_eq!(s.group, "F6", "{}", s.case.id);
         assert!(!s.what.is_empty(), "{}", s.case.id);
+    }
+    for id in SLOW {
+        assert!(
+            PART.iter().any(|s| s.case.id == *id),
+            "{id} is slow but no row"
+        );
     }
     let unused: Vec<&str> = KNOWN
         .iter()
