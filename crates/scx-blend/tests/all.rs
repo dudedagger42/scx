@@ -88,6 +88,7 @@ mod size;
 mod slant_rim;
 mod spindle_round;
 mod split_axes;
+mod split_edges_and_seams;
 mod split_rows;
 mod sub_reach;
 mod suite;
