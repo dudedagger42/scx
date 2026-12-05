@@ -331,3 +331,46 @@ pub fn suitcase(a: f64, r: f64, big: f64) -> f64 {
     );
     below + top
 }
+
+/// `½ ∮ (x dy − y dx)` along the segment from `a` to `b`: a line's share of the area of a
+/// loop by Green's theorem.
+fn green_line(a: [f64; 2], b: [f64; 2]) -> f64 {
+    0.5 * (a[0] * b[1] - b[0] * a[1])
+}
+
+/// `½ ∮ (x dy − y dx)` along the arc of the circle about `c` of radius `r` from the angle
+/// `t0` to `t1` (either way). With `x = cₓ + r cos t`, `y = c_y + r sin t` the integrand is
+/// `r² + cₓ r cos t + c_y r sin t`, so the share is
+/// `½ (r² (t₁ − t₀) + cₓ r (sin t₁ − sin t₀) − c_y r (cos t₁ − cos t₀))`.
+fn green_arc(c: [f64; 2], r: f64, t0: f64, t1: f64) -> f64 {
+    0.5 * (r * r * (t1 - t0) + c[0] * r * (fmath::sin(t1) - fmath::sin(t0))
+        - c[1] * r * (fmath::cos(t1) - fmath::cos(t0)))
+}
+
+/// The section a round `r` of a square corner changes when it rolls over a rounded rim
+/// (scx's whole-length tangent roll-over, row `BL25`). In the section plane, the corner is
+/// at the origin between the strip `y = 0`, `0 <= x <= a + r1`, and the face `x = 0`; the
+/// strip's far edge `(a + r1, 0)` is rounded `r1`, so the strip is flat for `0 <= x <= a`
+/// and the rim's arc about `(a, −r1)` runs on from `Q = (a, 0)`. With `a < r` the ball does
+/// not fit on the strip: it touches `x = 0` (its centre at `x = r`) and the rim's arc. On
+/// the side `outside` (a concave corner: the face `x = 0` stands on the strip) it touches the
+/// rim from outside, `r1 + r` from the rim's axis; else (a convex corner: the face `x = 0`
+/// falls from the strip) from inside, `r1 − r` from it. So the ball's centre is
+/// `(r, c_y)`, `c_y = −r1 + √(reach² − (r − a)²)`, the contact `T` lies on the rim at the
+/// angle `t = atan2(c_y + r1, r − a)` about its axis, and the ball's foot on `x = 0` is
+/// `W = (0, c_y)`. The section changed is the loop `P = (0, 0)`, the strip to `Q`, the rim's
+/// arc to `T`, the ball's arc to `W` (outside from the angle `t − π` to `−π`, inside from
+/// `t` to `π`) and back to `P`: its area, by Green's theorem on those lines and arcs. Added
+/// to the solid outside, taken from it inside; a prism `L` long changes by `L` times it.
+pub fn roll_section(a: f64, r1: f64, r: f64, outside: bool) -> f64 {
+    let rim = [a, -r1];
+    let reach = if outside { r1 + r } else { r1 - r };
+    let cy = rim[1] + (reach * reach - (r - a) * (r - a)).sqrt();
+    let t = fmath::atan2(cy - rim[1], r - a);
+    let (from, to) = if outside { (t - PI, -PI) } else { (t, PI) };
+    let loop_area = green_line([0.0, 0.0], [a, 0.0])
+        + green_arc(rim, r1, PI / 2.0, t)
+        + green_arc([r, cy], r, from, to)
+        + green_line([0.0, cy], [0.0, 0.0]);
+    loop_area.abs()
+}
