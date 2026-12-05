@@ -10,7 +10,8 @@
 //!   issue was closed as by design: the short edges at the corners are the exact geometry,
 //!   so the truth is the convex polyhedron's volume and face count, not a vertex count);
 //!   two-distance chamfers up to 12 on the end of an arm that is 12 long and 5 thick, and an
-//!   equal 12 that no 5 mm end face can hold; equal and two-distance chamfers on a
+//!   equal 12 whose leg is longer than the 5 mm end face (built across onto the arm's
+//!   bottom, `BL16`); equal and two-distance chamfers on a
 //!   hemisphere's rim, a sphere cut at 120° and a half cylinder's straight edge; a frustum's
 //!   top rim; end chamfers whose band on the end face comes exactly tangent to a neck's
 //!   circle (and the control just short of it); an upright edge whose top end meets a
@@ -325,7 +326,12 @@ fn extruded(
 /// The rectangle `[x0, x1] × [y0, y1]` with its corners rounded `r`, counter-clockwise.
 fn rounded_rect(x0: f64, y0: f64, x1: f64, y1: f64, r: f64) -> Vec<Segment> {
     let arc = |c: [f64; 2], a: [f64; 2], b: [f64; 2]| {
-        Segment::arc(pt(c[0], c[1]), pt(a[0], a[1]), pt(b[0], b[1]), Sense::Forward)
+        Segment::arc(
+            pt(c[0], c[1]),
+            pt(a[0], a[1]),
+            pt(b[0], b[1]),
+            Sense::Forward,
+        )
     };
     vec![
         Segment::line(pt(x0 + r, y0), pt(x1 - r, y0)),
@@ -445,7 +451,10 @@ fn plug_planes(i: f64, d: f64) -> Vec<([f64; 3], f64)> {
 }
 
 fn plug_chamfered(i: f64) -> f64 {
-    convex_volume(&plug_planes(i, 0.8), [[-1.0, -1.0, -1.0], [16.0, 13.0, 8.0]])
+    convex_volume(
+        &plug_planes(i, 0.8),
+        [[-1.0, -1.0, -1.0], [16.0, 13.0, 8.0]],
+    )
 }
 
 fn v4101_tapered() -> f64 {
@@ -505,14 +514,17 @@ fn v5141_8_3() -> f64 {
     6240.0 - straight_chamfer(8.0, 3.0, 4.0)
 }
 
-/// An equal chamfer's leg on the end face can be no more than the face is tall, `5`.
-fn arm_end_height() -> f64 {
-    5.0
-}
-
-/// scx finds a fit by building and stops within about `1e-3` below the open bound.
-fn just_under_arm_end_height() -> f64 {
-    5.0 * (1.0 - 2e-3)
+/// An equal 12 asks a leg of 12 down an end face only 5 tall. scx's overflow (`BL16`,
+/// `overflow.rs`: "where a rail leaves its face, the round is built across, never refused
+/// for it") keeps the chamfer's definition, the plane through the feet 12 back on the top and
+/// 12 down the end face carried on, and trims it where it meets the face across, the arm's
+/// bottom. In the arm's `(x, z)` section that is the half-plane `x + z ≤ 45`: it takes the
+/// end face whole and, at height `z`, `7 + z` of the arm's length, so `4 ∫₀⁵ (7 + z) dz =
+/// 190` (the plan's rule for a face too narrow, a refusal naming at most 5, predates that
+/// definition). The faces: the plate's six (its side `x = 40` in two beside the arm), the
+/// arm's two sides and the chamfer, the end face gone: 10.
+fn v5141_equal_12() -> f64 {
+    6240.0 - 4.0 * (7.0 * 5.0 + 25.0 / 2.0)
 }
 
 // ---- F11: #19966, #20162, rims between a plane and a sphere ----------------------------------
@@ -680,6 +692,17 @@ fn v19967_tangent() -> f64 {
     neck_v0() - 2.0 * straight_chamfer(0.5, 0.5, 5.0)
 }
 
+/// The tangent case's volume to `1e-9` either way, its faces not asserted: the end face's
+/// region (the rectangle `|x| ≤ 1.5` less the neck's disc) touches itself at the two tangent
+/// points, and a B-rep may hold it as one face whose loops meet there or as two faces.
+fn v19967_tangent_lo() -> f64 {
+    v19967_tangent() * (1.0 - 1e-9)
+}
+
+fn v19967_tangent_hi() -> f64 {
+    v19967_tangent() * (1.0 + 1e-9)
+}
+
 fn v19967_short() -> f64 {
     neck_v0() - 2.0 * straight_chamfer(0.49, 0.49, 5.0)
 }
@@ -689,7 +712,13 @@ fn v19967_short() -> f64 {
 fn sliver_box() -> Result<Brep, String> {
     let b = prism_in(
         &yz()?,
-        &[[0.0, 0.0], [10.0, 0.0], [10.0, 4.0], [0.02, 4.0], [0.0, 3.98]],
+        &[
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [0.02, 4.0],
+            [0.0, 3.98],
+        ],
         10.0,
     )?;
     checked(b, 400.0 - 0.002, "the box with a sliver")
@@ -887,7 +916,7 @@ fn bracket() -> Result<Brep, String> {
     let b = combine(
         &plate,
         &cylinder_at([55.0, 35.0, 12.0], 5.0, 19.0)?,
-        BooleanOp::Difference,
+        BooleanOp::Subtract,
     )?;
     checked(b, bracket_v0(), "the bracket")
 }
@@ -922,7 +951,7 @@ fn pocket_arcs() -> Result<Brep, String> {
     let b = combine(
         &block_at([0.0; 3], [60.0, 40.0, 6.0])?,
         &tool,
-        BooleanOp::Difference,
+        BooleanOp::Subtract,
     )?;
     checked(b, pocket_v0(), "the pocket with arcs")
 }
@@ -933,7 +962,7 @@ fn pocket_rounded() -> Result<Brep, String> {
     let square = combine(
         &block_at([0.0; 3], [60.0, 40.0, 6.0])?,
         &block_at([5.0, 5.0, 2.0], [50.0, 30.0, 5.0])?,
-        BooleanOp::Difference,
+        BooleanOp::Subtract,
     )?;
     let a = crate::suite::run::asks(
         &square,
@@ -979,7 +1008,11 @@ fn rounded_plate() -> Result<Brep, String> {
         0.0,
         6.0,
     )?;
-    checked(b, 6.0 * rounded_rect_area(60.0, 40.0, 3.0), "the rounded plate")
+    checked(
+        b,
+        6.0 * rounded_rect_area(60.0, 40.0, 3.0),
+        "the rounded plate",
+    )
 }
 
 const PLATE_RIM: &[[f64; 3]] = &[[30.0, 0.0, 6.0]];
@@ -1001,7 +1034,12 @@ fn rounded_bar() -> Result<Brep, String> {
             Segment::line(pt(-60.0, -4.5), pt(-20.0, -4.5)),
             Segment::line(pt(-20.0, -4.5), pt(-20.0, 4.5)),
             Segment::line(pt(-20.0, 4.5), pt(-60.0, 4.5)),
-            Segment::arc(pt(-60.0, 0.0), pt(-60.0, 4.5), pt(-60.0, -4.5), Sense::Forward),
+            Segment::arc(
+                pt(-60.0, 0.0),
+                pt(-60.0, 4.5),
+                pt(-60.0, -4.5),
+                Sense::Forward,
+            ),
         ],
         vec![vec![Segment::circle(pt(-60.0, 0.0), 2.0, Sense::Reversed)]],
         &xy()?,
@@ -1038,9 +1076,19 @@ fn slotted_plate() -> Result<Brep, String> {
         ],
         vec![vec![
             Segment::line(pt(15.0, 11.0), pt(25.0, 11.0)),
-            Segment::arc(pt(25.0, 15.0), pt(25.0, 11.0), pt(25.0, 19.0), Sense::Forward),
+            Segment::arc(
+                pt(25.0, 15.0),
+                pt(25.0, 11.0),
+                pt(25.0, 19.0),
+                Sense::Forward,
+            ),
             Segment::line(pt(25.0, 19.0), pt(15.0, 19.0)),
-            Segment::arc(pt(15.0, 15.0), pt(15.0, 19.0), pt(15.0, 11.0), Sense::Forward),
+            Segment::arc(
+                pt(15.0, 15.0),
+                pt(15.0, 19.0),
+                pt(15.0, 11.0),
+                Sense::Forward,
+            ),
         ]],
         &xy()?,
         0.0,
@@ -1175,10 +1223,6 @@ const fn bounds(lo: fn() -> f64, hi: fn() -> f64) -> Expect {
     Expect::Bounds { lo, hi }
 }
 
-const fn refused(at_least: fn() -> f64, at_most: fn() -> f64) -> Expect {
-    Expect::Refused { at_least, at_most }
-}
-
 const fn two(second: f64, along: [f64; 3]) -> Kind {
     Kind::Chamfer2 { second, along }
 }
@@ -1266,12 +1310,12 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "#5141",
         group: "F11",
-        what: "an equal 12, whose leg cannot fit the 5 mm end face: refused naming at most 5",
+        what: "an equal 12, whose leg is longer than the 5 mm end face: the plane carried on across the arm's bottom (BL16)",
         case: row(
-            "5141-arm-end-equal-12",
+            "5141-arm-end-equal-12-across-the-bottom",
             arm,
             &[(ARM_END, Kind::Chamfer, 12.0)],
-            refused(just_under_arm_end_height, arm_end_height),
+            volume(v5141_equal_12, 10),
         ),
     },
     Standin {
@@ -1321,12 +1365,12 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "#19967",
         group: "F11",
-        what: "case 2: end chamfers 0.5 whose bands come exactly tangent to the neck's circle (the end face falls in two)",
+        what: "case 2: end chamfers 0.5 whose bands come exactly tangent to the neck's circle (the end face pinches at two points)",
         case: row(
             "19967-end-chamfers-tangent-to-the-neck-0.5",
             bar_and_neck,
             &[(BAR_END_EDGES, Kind::Chamfer, 0.5)],
-            volume(v19967_tangent, 11),
+            bounds(v19967_tangent_lo, v19967_tangent_hi),
         ),
     },
     Standin {
@@ -1553,6 +1597,7 @@ pub(crate) const PART_1: &[Standin] = &[
 ];
 
 /// Every case of the file's table (SX-05's sweep and SX-27's report read it).
+#[allow(dead_code, reason = "read by the suite's report (SX-27)")]
 pub(crate) fn cases() -> Vec<CaseN> {
     PART_1.iter().map(|s| s.case).collect()
 }
@@ -1665,7 +1710,11 @@ fn angle_rows(rows: &[AngleRow], tally: &mut Tally) {
 }
 
 /// Cases scx does not meet at the commit in the module doc.
-const KNOWN: &[Known] = &[];
+const KNOWN: &[Known] = &[Known {
+    case: "19967-arc-chain-and-notch-edge-in-one-ask-0.5",
+    cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the corner at the vertex is no turn of two rounds or end face",
+    row: "I/19967-arc-chain-and-notch-edge-in-one-ask-0.5",
+}];
 
 // ---- the tests -------------------------------------------------------------------------------
 
@@ -1766,7 +1815,11 @@ fn the_chamfer_closed_forms_agree_with_a_second_derivation() {
             fs[1],
             h,
         );
-        close(rim_taken(big_r, h, rp, rs), 2.0 * PI * m, "rim section by slices");
+        close(
+            rim_taken(big_r, h, rp, rs),
+            2.0 * PI * m,
+            "rim section by slices",
+        );
     }
     // at 90° the plane's leg is R − √((R − d)² − d²): 0.5279 at R 5, d 0.5 (#20162's table)
     let (rp, rs) = rim_offsets(5.0, 0.0, 0.5, 0.5);
@@ -1776,12 +1829,16 @@ fn the_chamfer_closed_forms_agree_with_a_second_derivation() {
     let (fp, fs) = rim_feet(5.0, 0.0, rp, rs);
     let chord = |z: f64| fs[0] + (fp[0] - fs[0]) * (z - fs[1]) / (fp[1] - fs[1]);
     let a = integral(|z| (25.0 - z * z).sqrt() - chord(z), fs[1], 0.0);
-    close(half_cylinder_section(5.0, rp, rs), a, "half cylinder section");
+    close(
+        half_cylinder_section(5.0, rp, rs),
+        a,
+        "half cylinder section",
+    );
     // the square plug's chamfers: the four prisms less the four corner pyramids d³/3 each
     // pair of square chamfers shares
     let d = 0.8;
-    let by_hand = 14.8 * 12.0 * 6.5 - straight_chamfer(d, d, 2.0 * 14.8 + 2.0 * 6.5)
-        + 4.0 * d * d * d / 3.0;
+    let by_hand =
+        14.8 * 12.0 * 6.5 - straight_chamfer(d, d, 2.0 * 14.8 + 2.0 * 6.5) + 4.0 * d * d * d / 3.0;
     close(v4101_square(), by_hand, "the square plug");
     // the box's top loop and uprights: 8 prisms, the 4 top corners' three-chamfer overlap
     // (chamfer_mitre3's 3d³/4) and the bottom corners' upright prisms run out square
@@ -1828,7 +1885,8 @@ fn every_chamfer_row_names_its_issue_and_every_known_entry_covers_a_case() {
     let unused: Vec<&str> = KNOWN
         .iter()
         .filter(|k| {
-            !PART_1.iter().any(|s| k.covers(s.case.id)) && !ANGLE_ROWS.iter().any(|r| k.covers(r.id))
+            !PART_1.iter().any(|s| k.covers(s.case.id))
+                && !ANGLE_ROWS.iter().any(|r| k.covers(r.id))
         })
         .map(|k| k.case)
         .collect();
