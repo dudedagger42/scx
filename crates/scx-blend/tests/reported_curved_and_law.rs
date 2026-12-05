@@ -1642,7 +1642,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "12843-rod-ends-rounded-just-under-full",
-        cause: "wrong: volume 7945.837377056703, truth 7945.837709076361: volume off by -4.179e-8 relative",
+        cause: "wrong: volume 7945.837377056703, truth 7945.837709076361: volume off by -4.179e-8 relative; a tolerance artefact, not a wrong body: a mean offset of about 6e-7 mm over the two rounds' 570 mm², inside scx's 1e-5 mm zone (the truth's 1e-9 relative is tighter)",
         row: "I/12843-rod-ends-rounded-just-under-full",
     },
     Known {

@@ -401,22 +401,22 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "corner3-corner-strip-top-chamfer",
-        cause: "refused, buildable: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); unaltered built, volume 23328, 9 faces (Some(9) healed)",
+        cause: "refused, buildable: blend_too_large (BL42, BL43), fits 1.99; differs from unsplit (the unsplit corner builds, 9 faces)",
         row: "S/corner3-corner-strip-top",
     },
     Known {
         case: "corner3-corner-strip-top-round",
-        cause: "refused, buildable: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); unaltered built, volume 23701.687229558305, 10 faces (Some(10) healed)",
+        cause: "refused, buildable: blend_too_large (BL42, BL43), fits 1.99; differs from unsplit (the unsplit corner builds, 10 faces)",
         row: "S/corner3-corner-strip-top",
     },
     Known {
         case: "corner3-corner-strip-front-chamfer",
-        cause: "refused, buildable: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); unaltered built, volume 23328, 9 faces (Some(9) healed)",
+        cause: "refused, buildable: blend_too_large (BL42, BL43), fits 1.99; differs from unsplit (the unsplit corner builds, 9 faces)",
         row: "S/corner3-corner-strip-front",
     },
     Known {
         case: "corner3-corner-strip-front-round",
-        cause: "refused, buildable: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); unaltered built, volume 23701.687229558305, 10 faces (Some(10) healed)",
+        cause: "refused, buildable: blend_too_large (BL42, BL43), fits 1.99; differs from unsplit (the unsplit corner builds, 10 faces)",
         row: "S/corner3-corner-strip-front",
     },
     Known {

@@ -1025,12 +1025,12 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "ball-box-corner-arm-cut-near-chamfer",
-        cause: "differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); the reference builds",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99; the unsplit reference builds",
         row: "C/ball-box-corner",
     },
     Known {
         case: "ball-box-corner-arm-cut-near-round",
-        cause: "differs from unsplit: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); the reference builds",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99; the unsplit reference builds",
         row: "C/ball-box-corner",
     },
     Known {

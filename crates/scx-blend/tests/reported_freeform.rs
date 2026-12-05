@@ -1646,22 +1646,22 @@ pub(crate) const PART_1: &[Standin] = &[
 const KNOWN: &[Known] = &[
     Known {
         case: "13515-control-round-on-a-straight-loft",
-        cause: "wrong: volume off by -8.9e-8 relative (491.535834, truth 491.535878): round 1.5 on the foot of a loft of two equal circles on one axis; sound, 4 faces",
+        cause: "wrong: volume off by -8.9e-8 relative (491.535834, truth 491.535878): round 1.5 on the foot of a loft of two equal circles on one axis; sound, 4 faces; a tolerance artefact, not a wrong body: a mean offset of about 9e-7 mm over the round's 51 mm², inside scx's 1e-5 mm zone (the truth's 1e-9 relative is tighter)",
         row: "I/13515-control-round-on-a-straight-loft",
     },
     Known {
         case: "17015-control-round-on-a-frustum-rim",
-        cause: "wrong: volume off by -1.9e-9 relative (57992.336181, truth 57992.336291): round 2 on the large rim of a loft of two circles; sound, 4 faces",
+        cause: "wrong: volume off by -1.9e-9 relative (57992.336181, truth 57992.336291): round 2 on the large rim of a loft of two circles; sound, 4 faces; a tolerance artefact, not a wrong body: a mean offset of about 3e-7 mm over the round's 400 mm², inside scx's 1e-5 mm zone (the truth's 1e-9 relative is tighter)",
         row: "I/17015-control-round-on-a-frustum-rim",
     },
     Known {
         case: "21547-control-round-on-a-drafted-circle",
-        cause: "wrong: volume off by -3.5e-9 relative (1104.961937, truth 1104.961941): round 0.2 on the top rim of a lofted cone leaning 40 degrees; sound, 4 faces",
+        cause: "wrong: volume off by -3.5e-9 relative (1104.961937, truth 1104.961941): round 0.2 on the top rim of a lofted cone leaning 40 degrees; sound, 4 faces; a tolerance artefact, not a wrong body: a mean offset of about 3e-7 mm over the round's 14 mm², inside scx's 1e-5 mm zone (the truth's 1e-9 relative is tighter)",
         row: "I/21547-control-round-on-a-drafted-circle",
     },
     Known {
         case: "18859-control-round-on-a-circular-lid",
-        cause: "wrong: volume off by -2.1e-9 relative (12559.666321, truth 12559.666347): round 0.5 on the rim of a loft of two equal circles; sound, 4 faces",
+        cause: "wrong: volume off by -2.1e-9 relative (12559.666321, truth 12559.666347): round 0.5 on the rim of a loft of two equal circles; sound, 4 faces; a tolerance artefact, not a wrong body: a mean offset of about 3e-7 mm over the round's 98 mm², inside scx's 1e-5 mm zone (the truth's 1e-9 relative is tighter)",
         row: "I/18859-control-round-on-a-circular-lid",
     },
     Known {

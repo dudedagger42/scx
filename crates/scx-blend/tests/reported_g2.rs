@@ -872,7 +872,7 @@ pub(crate) fn cases() -> Vec<CaseN> {
 /// Cases scx does not meet at the commit in the module doc.
 const KNOWN: &[Known] = &[Known {
     case: "13730-round-rim-just-short-of-full-width-control",
-    cause: "wrong: volume 5237.779980447482, truth 5237.780520402318: volume off by -1.031e-7 relative",
+    cause: "wrong: volume 5237.779980447482, truth 5237.780520402318: volume off by -1.031e-7 relative; a tolerance artefact, not a wrong body: a mean offset of about 9e-7 mm over the round's 630 mm², inside scx's 1e-5 mm zone (the truth's 1e-9 relative is tighter)",
     row: "I/13730-round-rim-just-short-of-full-width-control",
 }];
 

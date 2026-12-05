@@ -907,12 +907,12 @@ pub(crate) fn cases() -> Vec<CaseN> {
 const KNOWN: &[Known] = &[
     Known {
         case: "corner3-picked-edge-cut-near-end-chamfer",
-        cause: "differs from unsplit: Refused blend_too_large (-), fits 0.3900000000000001: the size asked along the edge is too large; it builds up to 0.3900000000000001 mm (rows BL42, BL43); the reference builds",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 0.39; the unsplit reference builds",
         row: "E/corner3-picked-edge-cut-near-end",
     },
     Known {
         case: "corner3-picked-edge-cut-near-end-round",
-        cause: "differs from unsplit: Refused blend_too_large (-), fits 0.39: the size asked along the edge is too large; it builds up to 0.39 mm (rows BL42, BL43); the reference builds",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 0.39; the unsplit reference builds",
         row: "E/corner3-picked-edge-cut-near-end",
     },
     Known {

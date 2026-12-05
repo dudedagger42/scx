@@ -1012,12 +1012,12 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "chamfer3-facet-arm-cut-near",
-        cause: "differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); the reference builds",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99; the unsplit reference builds",
         row: "C/chamfer3-arm-cut-near",
     },
     Known {
         case: "chamfer3-mitre-arm-cut-near",
-        cause: "differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); the reference builds",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99; the unsplit reference builds",
         row: "C/chamfer3-arm-cut-near",
     },
     Known {
