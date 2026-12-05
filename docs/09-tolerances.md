@@ -233,7 +233,11 @@ pub enum Claim {
   - `Claim` names what is bounded, not whose. Its variants are `PcurveOnSurface`,
     `CurveToIntersection`, `CurveOnSurfaces`, `NetToDefinition`, `EndsAtVertex(EdgeEnd)` and
     `Outward`. `CurveOnSurfaces` (row `PF816`) is a tangent section's: within the bound of each
-    surface, and nothing about where they cross. The owner is
+    surface, and nothing about where they cross. Changed 12-05 (row `PF1001`, for review): it is
+    also the claim of a rib that is tangent at one end and crosses transversally elsewhere (a
+    round's rib that closes on a face it touches there). Toward that end the crossing is
+    ill-conditioned, so the rib claims the same over its whole length: within the bound of each
+    surface, and nothing about how far the true crossing is from it. The owner is
     wherever the `Recorded` is stored.
   - `Reads` holds at most four opaque `u64` keys, which the body layer assigns.
   - `Method` is `Interval`, `Bernstein`, `Taylor` or `Krawczyk`. There is no `Exact`, per the

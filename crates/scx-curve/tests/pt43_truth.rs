@@ -148,6 +148,36 @@ fn a_nurbs_quarter_circle_is_near_the_circle() {
     assert!(!near(&n, ext(0.0, 1.0), &c, ext(PI, PI + FRAC_PI_2), 1.0));
 }
 
+/// A NURBS quarter circle whose start lies a little before the circle's interval: that
+/// end's foot falls just outside it, and is the interval's near end, not the far one a turn
+/// on. Within a radius past the gap at that end, the two are proved together.
+#[test]
+fn a_foot_just_before_a_circles_interval_is_its_near_end() {
+    let w = FRAC_1_SQRT_2;
+    let n = NurbsCurve::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+        Some(vec![1.0, w, 1.0]),
+    )
+    .unwrap();
+    let n = Curve::Nurbs(Arc::new(n));
+    let c = circle([0.0; 3], 1.0);
+    let (ni, ci) = (ext(0.0, 1.0), ext(1e-9, FRAC_PI_2));
+    assert!(near(&n, ni, &c, ci, 1e-6));
+    assert!(
+        n.proved_together(
+            &ni,
+            &c,
+            &ci,
+            1e-6,
+            &[],
+            &mut Budget::unlimited(),
+            &Stop::new()
+        )
+        .unwrap()
+    );
+}
+
 /// Two collinear segments `[0, 10]` and `[5, 15]` overlap on `[5, 10]`.
 #[test]
 fn collinear_segments_overlap_on_their_common_part() {
@@ -358,4 +388,124 @@ fn arcs_join_end_to_end() {
         join_arcs(&[], Join::Open, 1e-9).unwrap_err(),
         ArcError::Join(JoinRefusal::Empty)
     );
+}
+
+/// A polynomial cubic through `n + 1` points of the quarter circle of radius `r` about the
+/// origin: each span the Hermite cubic of its ends and tangents, parameterised apart from the
+/// circle's angle.
+fn cubic_along(r: f64, n: u32) -> Curve {
+    let h = FRAC_PI_2 / f64::from(n);
+    let k = 4.0 / 3.0 * (h / 4.0).tan();
+    let mut pts = Vec::new();
+    let mut knots = vec![0.0; 4];
+    for i in 0..n {
+        let (a, b) = (h * f64::from(i), h * f64::from(i + 1));
+        let p = |t: f64| [r * t.cos(), r * t.sin()];
+        let d = |t: f64| [-r * t.sin(), r * t.cos()];
+        let (pa, pb, da, db) = (p(a), p(b), d(a), d(b));
+        if i == 0 {
+            pts.push([pa[0], pa[1], 0.0]);
+        }
+        pts.push([pa[0] + k * da[0], pa[1] + k * da[1], 0.0]);
+        pts.push([pb[0] - k * db[0], pb[1] - k * db[1], 0.0]);
+        pts.push([pb[0], pb[1], 0.0]);
+        if i + 1 < n {
+            knots.extend([b / h; 3]);
+        }
+    }
+    knots.extend([f64::from(n); 4]);
+    let knots = KnotVector::new(3, knots).unwrap();
+    Curve::Nurbs(Arc::new(NurbsCurve::new(knots, pts, None).unwrap()))
+}
+
+/// An arc and a cubic fitted along it, parameterised apart, within a radius just past twice
+/// the cubic's sampled distance from the circle: the circle certificate proves them near both
+/// ways (the pin's `hausdorff_about_circle` in `proved_near`), and no radius below the sampled
+/// distance is proved.
+#[test]
+fn an_arc_and_a_cubic_along_it_are_near_by_the_circle_certificate() {
+    let r = 1.15;
+    let arc = circle([0.0; 3], r);
+    for n in [2, 8] {
+        let cubic = cubic_along(r, n);
+        let (ia, ib) = (ext(0.0, FRAC_PI_2), ext(0.0, f64::from(n)));
+        let mut sampled = 0.0_f64;
+        for i in 0..=4000 {
+            let p = cubic.point(f64::from(n) * f64::from(i) / 4000.0);
+            sampled = sampled.max((p.x.hypot(p.y) - r).abs());
+        }
+        let radius = 2.0 * sampled + 1e-12;
+        assert!(near(&arc, ia, &cubic, ib, radius), "n = {n}");
+        assert!(near(&cubic, ib, &arc, ia, radius), "n = {n}");
+        assert!(!near(&cubic, ib, &arc, ia, 0.99 * sampled), "n = {n}");
+    }
+}
+
+fn along(a: &Curve, b: &Curve, from: [f64; 2], to: [f64; 2], radius: f64) -> bool {
+    a.proved_along(b, from, to, radius, &mut Budget::unlimited(), &Stop::new())
+        .unwrap()
+}
+
+/// The arch `z = x^2 / 8` over `x` in `[-4, 4]`, a quadratic Bezier piece: its middle
+/// control point is where the end tangents meet, at `z = -2`.
+fn arch() -> Curve {
+    let n = NurbsCurve::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        vec![[-4.0, 0.0, 2.0], [0.0, 0.0, -2.0], [4.0, 0.0, 2.0]],
+        None,
+    )
+    .unwrap();
+    Curve::Nurbs(Arc::new(n))
+}
+
+/// A curve stays within any radius of itself along the path that pairs each point with
+/// itself, both ways along it. The tubes give the same arch at `1e-6` up: thousands of
+/// pieces a side, past their limit; the paired path's second-order bound is exact here.
+#[test]
+fn a_curve_stays_with_itself_along_a_paired_path() {
+    let a = arch();
+    assert!(along(&a, &a, [0.0, 0.0], [1.0, 1.0], 1e-6));
+    assert!(along(&a, &a, [1.0, 1.0], [0.0, 0.0], 1e-6));
+    assert!(!near(&a, ext(0.0, 1.0), &a, ext(0.0, 1.0), 1e-6));
+    // the arch against itself run the other way: their ends are 8 apart
+    assert!(!along(&a, &a, [0.0, 1.0], [1.0, 0.0], 1.0));
+}
+
+/// Two parallel segments `d` apart, and one of them run backwards: within any radius past
+/// `d` along the path that pairs their ends, never within one short of it.
+#[test]
+fn parallel_segments_stay_a_gap_apart_along_their_path() {
+    let d = 0.25;
+    let a = line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]);
+    let b = line([10.0, d, 0.0], [-10.0, 0.0, 0.0]);
+    assert!(along(&a, &b, [0.0, 1.0], [1.0, 0.0], d * 1.01));
+    assert!(!along(&a, &b, [0.0, 1.0], [1.0, 0.0], d * 0.99));
+}
+
+/// A circle's quarter and the NURBS quarter circle on it (their parameters differ, a turn
+/// against a rational one), paired at their ends.
+#[test]
+fn a_circle_and_its_nurbs_quarter_stay_together_along_their_path() {
+    let w = FRAC_1_SQRT_2;
+    let n = NurbsCurve::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]],
+        Some(vec![1.0, w, 1.0]),
+    )
+    .unwrap();
+    let n = Curve::Nurbs(Arc::new(n));
+    let c = circle([0.0; 3], 1.0);
+    assert!(along(&c, &n, [0.0, 0.0], [FRAC_PI_2, 1.0], 1e-6));
+    assert!(along(&n, &c, [1.0, FRAC_PI_2], [0.0, 0.0], 1e-6));
+    // the quarter against the next one along the circle: they part to 2 sin(pi / 4) apart
+    assert!(!along(&c, &n, [FRAC_PI_2, 0.0], [PI, 1.0], 1.0));
+}
+
+/// What proves nothing: a parameter or radius not finite, or a radius below zero.
+#[test]
+fn a_path_not_finite_proves_nothing() {
+    let a = arch();
+    assert!(!along(&a, &a, [f64::NAN, 0.0], [1.0, 1.0], 1.0));
+    assert!(!along(&a, &a, [0.0, 0.0], [1.0, 1.0], f64::INFINITY));
+    assert!(!along(&a, &a, [0.0, 0.0], [1.0, 1.0], -1.0));
 }

@@ -5,11 +5,10 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use crate::along_common;
+use crate::common::nurbs_twin;
 
 use along_common::{deg, doc, extrude_polygon, stadium};
-use scx_bodyq::{
-    BodyqError, BodyqRefusal, BodyqUnsupported, Doubt, FaceChain, tangent_face_chain_ordered,
-};
+use scx_bodyq::{BodyqError, BodyqRefusal, Doubt, FaceChain, tangent_face_chain_ordered};
 use scx_brep::{Brep, Entity, FaceId};
 use scx_num::budget::{Budget, Stop};
 use scx_num::fmath;
@@ -110,7 +109,8 @@ fn the_angle_decides_a_kink() {
 }
 
 #[test]
-fn a_nurbs_face_is_named_and_the_chain_goes_on() {
+fn a_nurbs_face_is_read_through_its_pcurve() {
+    // the patch meets the floor at 45 degrees: decided, not named, and not joined
     let (body, e, nurbs) = along_common::nurbs_meets_plane();
     let seed = body
         .edge(e)
@@ -121,14 +121,18 @@ fn a_nurbs_face_is_named_and_the_chain_goes_on() {
         .unwrap();
     let got = chain(&body, &[seed], SMOOTH);
     assert_eq!(got.faces, vec![seed]);
-    assert_eq!(got.undecided.len(), 1);
-    assert_eq!(got.undecided[0].edge, e);
-    assert_eq!(
-        got.undecided[0].why,
-        Doubt::Unsupported(BodyqUnsupported::Nurbs {
-            at: Entity::Face(nurbs)
-        })
-    );
+    assert!(got.undecided.is_empty());
+    // a stadium's NURBS twin chains its walls as the analytic stadium does
+    let (stadium_body, f) = stadium();
+    let twin = nurbs_twin(&stadium_body);
+    let walls = &f.walls[0];
+    let got = chain(&twin, &[walls[0]], SMOOTH);
+    assert!(got.undecided.is_empty());
+    let mut all = got.faces.clone();
+    all.sort();
+    let mut want = walls.clone();
+    want.sort();
+    assert_eq!(all, want);
 }
 
 #[test]

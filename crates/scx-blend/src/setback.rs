@@ -55,8 +55,14 @@ use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_surface::Surface;
 use scx_surface::blend::Section;
 
+use crate::corner::curved::{CurvedCorner, FaceShape, curved_setbacks};
 use crate::corner::{BlendOptions, EdgeSetback, SetBack, SetbackError, ask_of, setbacks};
+
+pub(crate) mod spring_on;
+
 use crate::{BlendAsk, Corner, CornerKind, JoinKind, Plan, Size};
+use spring_on::spring_on;
+pub use spring_on::{CurvedFace, SpringWhy};
 
 /// One round's end section at a setback corner: the arc of its ball, or a chamfer's chord,
 /// between its rail ends (row `BL14g` the chord).
@@ -184,6 +190,14 @@ pub enum SpringForm {
         /// the fill's cross direction at `at` lies in it.
         normal: Vec3,
     },
+    /// On a cylinder, a cone or a sphere (#2343, [`spring_on`](mod@spring_on)): the parabola
+    /// between the rails' tangents in the face's rational parameter plane, mapped up onto
+    /// the face, a rational Bezier of degree 4 (6 on a cone) exactly on it and tangent to
+    /// both rails at their ends.
+    Curved {
+        /// The face's surface.
+        face: CurvedFace,
+    },
 }
 
 impl Spring {
@@ -198,6 +212,10 @@ impl Spring {
             SpringForm::Crease {
                 inner: [a, b], at, ..
             } => vec![p, a, at, b, q],
+            SpringForm::Curved { .. } => match &self.curve {
+                Curve::Nurbs(c) => c.points().iter().map(|&x| Point3::from_array(x)).collect(),
+                _ => vec![p, q],
+            },
         }
     }
 }
@@ -250,6 +268,14 @@ pub enum HoleError {
     Pinched {
         /// The face.
         face: FaceId,
+    },
+    /// No spring is made on a curved face between its rails' ends (the pin's refusals of
+    /// `spring_curve`, #2343).
+    Spring {
+        /// The face.
+        face: FaceId,
+        /// Why.
+        why: SpringWhy,
     },
     /// At a join of unequal rounds, an edge not asked is no seam the spring crosses at its
     /// middle: a line from the vertex between two coplanar faces, square to the rounds, with
@@ -304,6 +330,9 @@ impl fmt::Display for HoleError {
                 f,
                 "the rails on the face cross at a rail end: no room for its spring"
             ),
+            Self::Spring { why, .. } => {
+                write!(f, "no spring curve on the curved face: {why}")
+            }
             Self::Seam { .. } => write!(
                 f,
                 "the edge at the join is no seam its spring crosses at its middle"
@@ -469,6 +498,10 @@ pub(crate) fn hole(
             .zip(&chords)
             .any(|(&x, &c)| x == e && c)
     };
+    // beside a curved face (#2343): the balls and rails the curved setbacks found
+    if let Some(curved) = curved_setbacks(body, plan, asks, corner, opts)? {
+        return curved_hole(v, &curved);
+    }
     let sets = setbacks(body, plan, asks, corner, opts)?;
     let order = loop_order(v, &sets)?;
     let at = body
@@ -511,6 +544,92 @@ pub(crate) fn hole(
             scale,
         )?);
         out.setbacks.push(*si);
+    }
+    Ok(out)
+}
+
+/// The hole at a corner beside curved faces ([`curved_setbacks`]): each round's section the
+/// arc of its ball at the setback in the plane square to its edge there; each spring on a
+/// plane the parabola between its rails' tangents at their ends ([`spring`]), on a curved
+/// face the one [`spring_on`] makes, tangent to the rails at their ends.
+fn curved_hole(v: VertexId, curved: &CurvedCorner) -> Result<SetbackHole, HoleError> {
+    let sets: Vec<EdgeSetback> = curved.ends.iter().map(|e| e.set).collect();
+    let order = loop_order(v, &sets)?;
+    let scale = sets.iter().fold(0.0_f64, |m, s| m.max(s.chosen.mm()));
+    let n = order.len();
+    let mut out = SetbackHole {
+        vertex: v,
+        setbacks: Vec::with_capacity(n),
+        sections: Vec::with_capacity(n),
+        springs: Vec::with_capacity(n),
+    };
+    let bad_loop = HoleError::NoLoop { vertex: v };
+    // the rail end of `e` on `face`, and the rail's unit tangent there away from the vertex
+    let rail_on = |e: &crate::corner::curved::CurvedEnd, face: FaceId| {
+        e.set
+            .faces
+            .iter()
+            .zip(e.set.section)
+            .zip(e.rails)
+            .find_map(|((f, p), t)| (*f == face).then_some((p, t)))
+            .ok_or(bad_loop)
+    };
+    for k in 0..n {
+        let (i, next_face) = *order.get(k).ok_or(bad_loop)?;
+        let (_, prev_face) = *order.get((k + n - 1) % n).ok_or(bad_loop)?;
+        let (j, _) = *order.get((k + 1) % n).ok_or(bad_loop)?;
+        let ei = curved.ends.get(i).ok_or(bad_loop)?;
+        let ej = curved.ends.get(j).ok_or(bad_loop)?;
+        let (p_prev, _) = rail_on(ei, prev_face)?;
+        let (p, tp) = rail_on(ei, next_face)?;
+        let (q, tq) = rail_on(ej, next_face)?;
+        out.sections.push(arc(
+            ei.set.edge,
+            ei.along,
+            ei.centre,
+            ei.radius,
+            [p_prev, p],
+            [prev_face, next_face],
+        )?);
+        let edges = [ei.set.edge, ej.set.edge];
+        let face = match curved.shape(next_face).ok_or(bad_loop)? {
+            FaceShape::Plane => {
+                out.springs
+                    .push(spring(next_face, edges, [p, q], [tp, tq], scale)?);
+                out.setbacks.push(ei.set);
+                continue;
+            }
+            FaceShape::Round {
+                origin,
+                axis,
+                radius,
+                slope,
+            } => CurvedFace::Round {
+                origin,
+                axis,
+                radius,
+                slope,
+            },
+            FaceShape::Sphere { centre, radius } => CurvedFace::Sphere { centre, radius },
+        };
+        // the spring leaves P towards the vertex, against its rail, and reaches Q along Q's
+        let made = spring_on(face, p, -tp, q, tq).map_err(|why| HoleError::Spring {
+            face: next_face,
+            why,
+        })?;
+        let unit = Extent1d::new(0.0, 1.0).ok_or(bad_loop)?;
+        out.springs.push(Spring {
+            faces: [next_face; 2],
+            from: ei.set.edge,
+            to: ej.set.edge,
+            curve: made.curve,
+            over: unit,
+            ends: [p, q],
+            form: SpringForm::Curved { face },
+            base: made.base,
+            base_at: 0.5,
+        });
+        out.setbacks.push(ei.set);
     }
     Ok(out)
 }
@@ -1027,6 +1146,21 @@ fn section(
     if !(r > 0.0) || !((r - m.abs()).abs() <= 1e-9 * r) || !(far <= 1e-9 * r) {
         return Err(bad);
     }
+    arc(edge, a, centre, r, ends, faces)
+}
+
+/// The arc of the ball of radius `r` about `centre` in the plane normal to `a` through it,
+/// from `ends[0]` to `ends[1]` (each `r` from `centre` in that plane), the short way.
+fn arc(
+    edge: EdgeId,
+    a: Vec3,
+    centre: Point3,
+    r: f64,
+    ends: [Point3; 2],
+    faces: [FaceId; 2],
+) -> Result<HoleSection, HoleError> {
+    let bad = HoleError::NoCentre { edge };
+    let [p, q] = ends;
     let frame = Frame::new(centre, a, p - centre).ok_or(bad)?;
     let (x, y) = (
         frame.x().as_vec(),

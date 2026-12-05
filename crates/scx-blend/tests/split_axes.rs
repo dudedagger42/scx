@@ -43,7 +43,7 @@
 //! cell, by the number of axes away from (round, open, plane). On solidcore at ops level the
 //! rates were 0 %, 43 %, 73 % and 100 %.
 //!
-//! `KNOWN` was measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (main, 2026-12-04).
+//! `KNOWN` was measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (main, 2026-12-05).
 
 #![allow(
     clippy::unwrap_used,
@@ -419,12 +419,32 @@ pub(crate) fn cases() -> &'static [CaseN] {
 /// `row` is `A/` and the unsplit cell of the first row the entry covers.
 pub(crate) const KNOWN: &[Known] = &[
     Known {
-        case: "box-*-round-4-slant",
+        case: "box-corner-round-4-slant",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "A/box-open-round-4",
+    },
+    Known {
+        case: "box-join-round-4-slant",
         cause: "differs from unsplit: blend_unrolled (BL16) on the split: the overflow is not built, the face the round is off runs on smoothly across the edge (the top's split line); the reference builds",
         row: "A/box-open-round-4",
     },
     Known {
-        case: "box-*-round-2.5-slant",
+        case: "box-open-round-4-slant",
+        cause: "differs from unsplit: blend_unrolled (BL16) on the split: the overflow is not built, the face the round is off runs on smoothly across the edge (the top's split line); the reference builds",
+        row: "A/box-open-round-4",
+    },
+    Known {
+        case: "box-corner-round-2.5-slant",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "A/box-open-round-2.5",
+    },
+    Known {
+        case: "box-join-round-2.5-slant",
+        cause: "differs from unsplit: geom_crossing on the split: chain 0's faces, the end faces' shared edge does not cross the round along the edge at one point (the left top edge is cut at y 2, inside the band); the reference builds",
+        row: "A/box-open-round-2.5",
+    },
+    Known {
+        case: "box-open-round-2.5-slant",
         cause: "differs from unsplit: geom_crossing on the split: chain 0's faces, the end faces' shared edge does not cross the round along the edge at one point (the left top edge is cut at y 2, inside the band); the reference builds",
         row: "A/box-open-round-2.5",
     },
@@ -464,12 +484,27 @@ pub(crate) const KNOWN: &[Known] = &[
         row: "A/box-join-g2-4",
     },
     Known {
-        case: "box-*-g2-4-slant",
+        case: "box-corner-g2-4-slant",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "A/box-open-g2-4",
+    },
+    Known {
+        case: "box-open-g2-4-slant",
         cause: "differs from unsplit: blend_unrolled (BL16) on the split: the overflow is not built, the ask is not a circular round; the reference builds",
         row: "A/box-open-g2-4",
     },
     Known {
-        case: "box-*-g2-2.5-slant",
+        case: "box-corner-g2-2.5-slant",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "A/box-open-g2-2.5",
+    },
+    Known {
+        case: "box-join-g2-2.5-slant",
+        cause: "differs from unsplit: geom_rib_trace (BL7n) on the split: the round has no traced cut by the end face; the reference builds",
+        row: "A/box-open-g2-2.5",
+    },
+    Known {
+        case: "box-open-g2-2.5-slant",
         cause: "differs from unsplit: geom_rib_trace (BL7n) on the split: the round has no traced cut by the end face; the reference builds",
         row: "A/box-open-g2-2.5",
     },
@@ -494,7 +529,7 @@ pub(crate) const KNOWN: &[Known] = &[
         row: "A/box-corner-law-4",
     },
     Known {
-        case: "flatcyl-open-chamfer2-*-slant",
+        case: "flatcyl-open-chamfer2-3-slant",
         cause: "differs from unsplit: blend_via_setback (BL14g) on the split: a join of two rounds of unequal sizes at the split vertex (the split wall's pieces are two asks, one `along` face each); the reference builds",
         row: "A/flatcyl-open-chamfer2-3",
     },
@@ -504,24 +539,19 @@ pub(crate) const KNOWN: &[Known] = &[
         row: "A/flatcyl-open-law-3",
     },
     Known {
-        case: "flatcyl-open-*-slant",
+        case: "flatcyl-open-chamfer-2-slant",
         cause: "differs from unsplit: the same volume, but the blend is built per piece of the cut edge and keeps the cut: 6 faces once healed, unsplit 5",
         row: "A/flatcyl-open-round-3",
     },
     Known {
-        case: "flatcyl-join-round-2",
-        cause: "defect: built, but the checker leaves a radial order undecided (RadialOrder, Exhausted) on the blended body",
-        row: "A/flatcyl-join-round-2",
+        case: "flatcyl-open-chamfer-3-slant",
+        cause: "differs from unsplit: the same volume, but the blend is built per piece of the cut edge and keeps the cut: 6 faces once healed, unsplit 5",
+        row: "A/flatcyl-open-round-3",
     },
     Known {
-        case: "flatcyl-join-round-2-slant",
-        cause: "differs from unsplit: blend_overflow (BL16) on the split: a rail leaves its face early, no boundary edge certified where it leaves; the reference builds a body the checker cannot settle (judge::against_reference counts it as built)",
-        row: "A/flatcyl-join-round-2",
-    },
-    Known {
-        case: "flatcyl-join-round-3-slant",
-        cause: "differs from unsplit: blend_overflow (BL16) on the split: a rail leaves its face early, no boundary edge certified where it leaves; the reference builds",
-        row: "A/flatcyl-join-round-3",
+        case: "flatcyl-open-law-2-slant",
+        cause: "differs from unsplit: the same volume, but the blend is built per piece of the cut edge and keeps the cut: 6 faces once healed, unsplit 5",
+        row: "A/flatcyl-open-round-3",
     },
     Known {
         case: "flatcyl-join-chamfer*",
@@ -539,7 +569,42 @@ pub(crate) const KNOWN: &[Known] = &[
         row: "A/flatcyl-join-law-3",
     },
     Known {
-        case: "flatcyl-corner-*",
+        case: "flatcyl-corner-chamfer-2",
+        cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
+        row: "A/flatcyl-corner-round-3",
+    },
+    Known {
+        case: "flatcyl-corner-chamfer-3",
+        cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
+        row: "A/flatcyl-corner-round-3",
+    },
+    Known {
+        case: "flatcyl-corner-chamfer2-2",
+        cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
+        row: "A/flatcyl-corner-round-3",
+    },
+    Known {
+        case: "flatcyl-corner-chamfer2-3",
+        cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
+        row: "A/flatcyl-corner-round-3",
+    },
+    Known {
+        case: "flatcyl-corner-g2-2",
+        cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
+        row: "A/flatcyl-corner-round-3",
+    },
+    Known {
+        case: "flatcyl-corner-g2-3",
+        cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
+        row: "A/flatcyl-corner-round-3",
+    },
+    Known {
+        case: "flatcyl-corner-law-2",
+        cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
+        row: "A/flatcyl-corner-round-3",
+    },
+    Known {
+        case: "flatcyl-corner-law-3",
         cause: "unsupported: blend_corner (BL9) for the chamfers, a meeting of three; blend_via_setback (BL14g) for the rounds, G2 and laws, the vertex blend's fill (the split rows are then not judged)",
         row: "A/flatcyl-corner-round-3",
     },

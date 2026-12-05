@@ -33,7 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use scx_bodyq::{ShellSide, shell_box, shell_side};
-use scx_brep::{Brep, EdgeId, EdgeShape, ShellId, UvSide, VertexId};
+use scx_brep::{Brep, EdgeId, EdgeShape, ShellId, VertexId};
 use scx_mass::{Sign, SignedVolume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent3d::Extent3d;
@@ -115,8 +115,8 @@ fn side_of(
 }
 
 /// Points on shell `x`, at most [`SAMPLES`] of each kind in turn: its vertices by id, the
-/// middles of its edges by id, then a point of each face by id (its uv box's middle where
-/// that is inside the face; any uv of a face with no loop). A shell touching another at a
+/// middles of its edges by id, then a point of each face by id ([`scx_brep::Face::inner_point`];
+/// any uv of a face with no loop). A shell touching another at a
 /// vertex (a sphere cavity at a box's face, `seam-box-minus-sphere`) has its other points.
 fn samples(body: &Brep, x: ShellId) -> Vec<Point3> {
     let Some(shell) = body.shell(x) else {
@@ -149,9 +149,11 @@ fn samples(body: &Brep, x: ShellId) -> Vec<Point3> {
         shell
             .faces()
             .filter_map(|(f, _)| {
-                let uv = f.uv_box()?.mid();
-                (f.loops().len() == 0 || f.contains_uv(uv) == Some(UvSide::Inside))
-                    .then(|| f.surface().point(uv))
+                if f.loops().len() == 0 {
+                    Some(f.surface().point(f.uv_box()?.mid()))
+                } else {
+                    f.inner_point()
+                }
             })
             .take(SAMPLES),
     );

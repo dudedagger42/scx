@@ -13,6 +13,9 @@ autotests = false
 # Newton and Krawczyk's test on the crossing with a NURBS face across (BL7n).
 scx-algo = { path = "../scx-algo" }
 scx-brep = { path = "../scx-brep" }
+# The carry-on route: points on faces, the piece holding a point, a wall's straying (the pin's
+# `blend_running_out`).
+scx-bodyq = { path = "../scx-bodyq" }
 scx-curve = { path = "../scx-curve" }
 # The Setback's fill: the n-sided patch made tangent to its neighbours (BL14b).
 scx-make = { path = "../scx-make" }

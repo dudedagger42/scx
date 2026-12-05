@@ -37,7 +37,7 @@ use scx_p21::{P21Error, Writer};
 
 pub use error::{BodyCause, Unwritable, WriteError};
 pub use topology::{Layout, layout, sheet};
-pub use validation::{FileValidation, Validation, validation_properties};
+pub use validation::Validation;
 
 use topology::Fault;
 
@@ -69,6 +69,22 @@ pub struct WriteOptions {
     pub uncertainty: ContextUncertainty,
     /// The accuracy the validation properties are measured at; `None` writes none.
     pub validation: Option<RelAccuracy>,
+    /// The names the `ADVANCED_FACE`s are written with; a face given none, or an empty one,
+    /// is unnamed. Where a face is named twice the last name stands.
+    pub face_names: Vec<FaceName>,
+}
+
+/// The name of one face of one body of one part, for its `ADVANCED_FACE`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FaceName {
+    /// The index of the part in the list of parts.
+    pub part: usize,
+    /// The index of the body in the part's bodies.
+    pub body: usize,
+    /// The face.
+    pub face: FaceId,
+    /// Its name.
+    pub name: String,
 }
 
 impl Default for WriteOptions {
@@ -78,6 +94,7 @@ impl Default for WriteOptions {
             description: Vec::new(),
             uncertainty: ContextUncertainty::default(),
             validation: RelAccuracy::new(1e-6).ok(),
+            face_names: Vec::new(),
         }
     }
 }
@@ -94,6 +111,13 @@ impl WriteOptions {
     #[must_use]
     pub fn stating(mut self, uncertainty: ContextUncertainty) -> Self {
         self.uncertainty = uncertainty;
+        self
+    }
+
+    /// These options with `names` for the faces they name.
+    #[must_use]
+    pub fn naming_faces(mut self, names: impl IntoIterator<Item = FaceName>) -> Self {
+        self.face_names.extend(names);
         self
     }
 
@@ -265,13 +289,20 @@ fn context(w: &mut Writer, units: [u64; 3], uncertainty: f64) -> Result<u64, P21
     ]))
 }
 
-fn units(w: &mut Writer) -> Result<[u64; 3], P21Error> {
-    let milli = Param::Enum("MILLI".into());
-    let mm = w.add(Instance::complex(vec![
+/// The millimetre, shared: the one every context and derived unit names.
+pub(crate) fn millimetre(w: &mut Writer) -> Result<u64, P21Error> {
+    w.add(Instance::complex(vec![
         Record::new("LENGTH_UNIT", vec![]),
         Record::new("NAMED_UNIT", vec![Param::Derived]),
-        Record::new("SI_UNIT", vec![milli, Param::Enum("METRE".into())]),
-    ]))?;
+        Record::new(
+            "SI_UNIT",
+            vec![Param::Enum("MILLI".into()), Param::Enum("METRE".into())],
+        ),
+    ]))
+}
+
+fn units(w: &mut Writer) -> Result<[u64; 3], P21Error> {
+    let mm = millimetre(w)?;
     let rad = w.add(Instance::complex(vec![
         Record::new("NAMED_UNIT", vec![Param::Derived]),
         Record::new("PLANE_ANGLE_UNIT", vec![]),
@@ -350,6 +381,11 @@ pub fn write(
             .map(|b| loosest(b.body))
             .fold(zone, f64::max),
     };
+    let face_names: BTreeMap<(usize, usize, FaceId), &str> = opts
+        .face_names
+        .iter()
+        .map(|n| ((n.part, n.body, n.face), n.name.as_str()))
+        .collect();
     let mut w = Writer::new();
     let app = w.add_distinct(Instance::simple(
         "APPLICATION_CONTEXT",
@@ -442,16 +478,20 @@ pub fn write(
         let (mut solids, mut sheets) = (Vec::new(), Vec::new());
         for (bi, b) in p.bodies.iter().enumerate() {
             let mut budget = cx.budget();
-            let written = topology::body(&mut w, b.body, b.name, &mut budget, cx.stop).map_err(
-                |f| match f {
+            let face_name = |f: FaceId| {
+                face_names
+                    .get(&(pi, bi, f))
+                    .map_or_else(String::new, |n| (*n).to_owned())
+            };
+            let written = topology::body(&mut w, b.body, b.name, &face_name, &mut budget, cx.stop)
+                .map_err(|f| match f {
                     Fault::Body(cause) => WriteError::Body {
                         part: pi,
                         body: bi,
                         cause,
                     },
                     Fault::Exchange(e) => e.into(),
-                },
-            )?;
+                })?;
             solids.extend(written.solids.iter().copied());
             sheets.extend(written.sheets);
             let bad = |a: Option<f64>| a.filter(|a| *a > zone);

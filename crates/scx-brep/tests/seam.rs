@@ -6,7 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
-use scx_brep::seam::{Region, SeamError, SeamRoom, seam_frame, seam_room, turn_back, turn_seam};
+use scx_brep::seam::{
+    Kept, Region, SeamError, SeamRoom, seam_frame, seam_room, turn_back, turn_seam,
+};
 use std::sync::Arc;
 
 use scx_brep::{Brep, Document, FaceId};
@@ -110,7 +112,7 @@ fn turn_then_turn_back_is_the_identity_per_kind() {
                     // Turned and turned back in one draft: no change, every record equal.
                     let mut d = b.edit();
                     let t = turn_seam(&mut d, f, &room, &doc()).unwrap();
-                    let back = turn_back(&mut d, &[t], &doc()).unwrap();
+                    let back = turn_back(&mut d, &[t], &doc()).unwrap().back;
                     assert_eq!(back, vec![f], "{what}");
                     let (round, changes) = d.finish_checking_all(&doc()).unwrap();
                     assert!(changes.is_empty(), "{what}: {changes:?}");
@@ -203,9 +205,12 @@ fn turn_back_skips_clear_rooms_and_replaced_faces() {
     assert_eq!(first.by(), by);
     let second = turn_seam(&mut d, f, &room, &doc()).unwrap();
     let back = turn_back(&mut d, &[none, first], &doc()).unwrap();
-    assert!(back.is_empty());
+    assert!(back.back.is_empty());
+    // the clear room is in neither list; the first turn's face holds the second's surface
+    assert_eq!(back.kept, vec![(f, Kept::Replaced)]);
     let back = turn_back(&mut d, &[second], &doc()).unwrap();
-    assert_eq!(back, vec![f]);
+    assert_eq!(back.back, vec![f]);
+    assert!(back.kept.is_empty());
     d.finish_checking_all(&doc()).unwrap();
 }
 
@@ -278,7 +283,11 @@ fn a_footprint_beside_the_axis_turns_a_wrapping_face_and_back() {
         }
         let mut d = b.edit();
         let t = turn_seam(&mut d, f, &room, &doc()).unwrap();
-        assert_eq!(turn_back(&mut d, &[t], &doc()).unwrap(), vec![f], "{what}");
+        assert_eq!(
+            turn_back(&mut d, &[t], &doc()).unwrap().back,
+            vec![f],
+            "{what}"
+        );
         let (round, changes) = d.finish_checking_all(&doc()).unwrap();
         assert!(changes.is_empty(), "{what}: {changes:?}");
         same_records(&b, &round, what);

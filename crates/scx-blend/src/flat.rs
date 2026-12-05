@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_brep::op::Cx;
 use scx_brep::{Brep, Changes, EdgeId, EdgeShape, FaceId, VertexId};
 use scx_curve::{Curve, Line};
-use scx_num::budget::Budget;
+use scx_num::budget::{Budget, Exhausted, Stop};
 use scx_num::domain::ParamDomain;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
@@ -48,33 +48,68 @@ use scx_surface::{Plane, Recognized, Surface, SurfaceError, recognize};
 
 use crate::{CornerRoute, InsertError, Plan, SetbackWhy};
 
-/// The start and unit direction of the line `curve` lies on over `interval`, within `tol`:
-/// a line as it is, or a NURBS curve with positive weights whose control points all lie
-/// within `tol` of the line through its ends and run along it one way.
+/// The start and unit direction of the line `curve` lies on over `interval`, within `tol`
+/// ([`Curve::line_within`]).
 pub(crate) fn line_of(curve: &Curve, interval: Extent1d, tol: f64) -> Option<(Point3, Vec3)> {
-    match curve {
-        Curve::Line(l) => Some((l.point(interval.min()), unit(l.direction())?)),
-        Curve::Nurbs(n) => {
-            if n.weights()
-                .is_some_and(|w| w.iter().any(|w| w.is_nan() || *w <= 0.0))
-            {
-                return None;
-            }
-            let (a, b) = (curve.point(interval.min()), curve.point(interval.max()));
-            let dir = unit(b - a)?;
-            let mut last = f64::NEG_INFINITY;
-            for p in n.points() {
-                let w = Point3::new(p[0], p[1], p[2]) - a;
-                let along = w.dot(dir);
-                let off = (w - dir * along).length();
-                if off.is_nan() || off > tol || along < last - tol {
-                    return None;
-                }
-                last = last.max(along);
-            }
-            Some((a, dir))
-        }
-        _ => None,
+    curve.line_within(interval, tol)
+}
+
+/// Why [`proved_plane`] stopped short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Halt {
+    /// The budget ran out.
+    Exhausted(Exhausted),
+    /// The call was stopped.
+    Stopped,
+}
+
+/// The plane `face`'s surface is: a plane as it is, or a NURBS surface proved within `acc`
+/// of one over the face's uv box (clipped to the surface's own domain) by
+/// [`scx_surface::recognize`]'s certificate. `None` where none is proved, or for another
+/// surface.
+///
+/// # Errors
+///
+/// [`Halt`] where the budget runs out or the call is stopped.
+pub(crate) fn proved_plane(
+    body: &Brep,
+    face: FaceId,
+    acc: Accuracy,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Plane>, Halt> {
+    let Some(f) = body.face(face) else {
+        return Ok(None);
+    };
+    let s = f.surface();
+    if let Surface::Plane(p) = s {
+        return Ok(Some(*p));
+    }
+    if !matches!(s, Surface::Nurbs(_)) {
+        return Ok(None);
+    }
+    let dom = s.domain();
+    let clip = |lo: f64, hi: f64, d: ParamDomain| match d {
+        ParamDomain::Bounded(e) => (lo.max(e.min()), hi.min(e.max())),
+        _ => (lo, hi),
+    };
+    let over = f.uv_box().and_then(|b| {
+        let (u0, u1) = clip(b.x_min(), b.x_max(), dom.u);
+        let (v0, v1) = clip(b.y_min(), b.y_max(), dom.v);
+        Extent2d::from_bounds(u0, v0, u1, v1)
+    });
+    let Some(over) = over else {
+        return Ok(None);
+    };
+    match recognize(s, &over, acc, budget, stop) {
+        Ok(Some(Recognized {
+            surface: Surface::Plane(p),
+            deviation,
+            ..
+        })) if deviation <= acc.length() => Ok(Some(p)),
+        Err(SurfaceError::Exhausted(e)) => Err(Halt::Exhausted(e)),
+        Err(SurfaceError::Stopped) => Err(Halt::Stopped),
+        Ok(_) | Err(_) => Ok(None),
     }
 }
 
@@ -119,31 +154,16 @@ impl Flats {
         if let Some((_, p)) = self.read.get(&face) {
             return Ok(*p);
         }
-        let dom = s.domain();
-        let clip = |lo: f64, hi: f64, d: ParamDomain| match d {
-            ParamDomain::Bounded(e) => (lo.max(e.min()), hi.min(e.max())),
-            _ => (lo, hi),
-        };
-        let over = f.uv_box().and_then(|b| {
-            let (u0, u1) = clip(b.x_min(), b.x_max(), dom.u);
-            let (v0, v1) = clip(b.y_min(), b.y_max(), dom.v);
-            Extent2d::from_bounds(u0, v0, u1, v1)
-        });
-        let (Some(over), Some(acc)) = (over, Accuracy::new(cx.doc.resolution().approx())) else {
+        let Some(acc) = Accuracy::new(cx.doc.resolution().approx()) else {
             return Ok(None);
         };
-        let p = match recognize(s, &over, acc, budget, cx.stop) {
-            Ok(Some(Recognized {
-                surface: Surface::Plane(p),
-                deviation,
-                ..
-            })) if deviation <= acc.length() => Some(p),
-            Err(SurfaceError::Exhausted(e)) => return Err(e.into()),
-            Err(SurfaceError::Stopped) => {
+        let p = match proved_plane(body, face, acc, budget, cx.stop) {
+            Ok(p) => p,
+            Err(Halt::Exhausted(e)) => return Err(e.into()),
+            Err(Halt::Stopped) => {
                 cx.stop.check()?;
                 None
             }
-            Ok(_) | Err(_) => None,
         };
         self.read.insert(face, (chain, p));
         Ok(p)
@@ -166,7 +186,38 @@ impl Flats {
             .flat_map(|v| v.edges().collect::<Vec<_>>())
             .flat_map(|e| e.fins().map(|f| f.face).collect::<Vec<_>>())
             .collect();
-        for face in beside {
+        self.planes_of(body, beside, with, budget, cx)
+    }
+
+    /// Adds to `with` the NURBS planes at `vertex`, each with its plane, as [`Self::at_ends`].
+    fn at_vertex(
+        &mut self,
+        body: &Brep,
+        vertex: VertexId,
+        with: &mut BTreeMap<FaceId, Plane>,
+        budget: &mut Budget,
+        cx: &Cx<'_>,
+    ) -> Result<(), InsertError> {
+        let Some(v) = body.vertex(vertex) else {
+            return Ok(());
+        };
+        let at: BTreeSet<FaceId> = v
+            .edges()
+            .flat_map(|e| e.fins().map(|f| f.face).collect::<Vec<_>>())
+            .collect();
+        self.planes_of(body, at, with, budget, cx)
+    }
+
+    /// Adds to `with` each face of `faces` read and proved a NURBS plane, with its plane.
+    fn planes_of(
+        &mut self,
+        body: &Brep,
+        faces: BTreeSet<FaceId>,
+        with: &mut BTreeMap<FaceId, Plane>,
+        budget: &mut Budget,
+        cx: &Cx<'_>,
+    ) -> Result<(), InsertError> {
+        for face in faces {
             budget.charge(1)?;
             if let Some(p) = self.plane(body, face, 0, budget, cx)?
                 && self.tried(face)
@@ -205,7 +256,8 @@ impl Flats {
 /// Whether a corner so routed is one the flattened body may build: sent to the setback as
 /// `NotPlanar` (row `BL60`), or a turn no builder takes on its nets (row `PT8`: chamfers on
 /// NURBS planes whose side rails reach the sharp edge apart, which the plane side-face turn
-/// takes once the faces are on their planes).
+/// takes once the faces are on their planes), or a cliff join no shape takes (row `PT17`: a
+/// cliff written as a NURBS plane, which the pin's `plane_of` reads as its plane).
 pub(crate) fn flattens(route: &CornerRoute) -> bool {
     matches!(
         route,
@@ -213,7 +265,18 @@ pub(crate) fn flattens(route: &CornerRoute) -> bool {
             why: SetbackWhy::NotPlanar,
             ..
         } | CornerRoute::Unsupported {
-            event: crate::CornerEvent::Turn(_),
+            event: crate::CornerEvent::Turn(_) | crate::CornerEvent::Join(crate::JoinKind::Cliff),
+            ..
+        }
+    )
+}
+
+/// Whether a corner so routed is a cliff join no shape takes ([`flattens`]).
+fn cliff_refused(route: &CornerRoute) -> bool {
+    matches!(
+        route,
+        CornerRoute::Unsupported {
+            event: crate::CornerEvent::Join(crate::JoinKind::Cliff),
             ..
         }
     )
@@ -224,7 +287,10 @@ pub(crate) fn flattens(route: &CornerRoute) -> bool {
 /// its NURBS curve is read as a line ([`line_of`]) and its NURBS faces as planes
 /// ([`Flats::plane`]). A corner with a face or edge that is not so proved adds nothing, so
 /// its refusal stands; a corner with no NURBS face adds nothing (it is refused for another
-/// reason). With them come the NURBS planes at those rounds' ends ([`Flats::at_ends`]).
+/// reason). With them come the NURBS planes at those rounds' ends ([`Flats::at_ends`]). At a
+/// cliff join refused (row `PT17`) the NURBS planes at its vertex are put on their planes,
+/// whatever its edges ([`Flats::at_vertex`]): the pin reads a planar B-spline face there as
+/// its plane (`plane_of`, WR-635), and the cliff shapes take planes.
 /// Sorted by face, each once.
 ///
 /// # Errors
@@ -243,6 +309,10 @@ pub(crate) fn corner_flats<R>(
     let mut edges = BTreeSet::new();
     for (corner, (_, route)) in plan.corners().iter().zip(routes) {
         if !flattens(route) {
+            continue;
+        }
+        if cliff_refused(route) {
+            flats.at_vertex(body, corner.vertex(), &mut with, budget, cx)?;
             continue;
         }
         let mut found: Vec<(FaceId, Plane)> = Vec::new();
@@ -362,8 +432,10 @@ pub(crate) fn flatten(
 }
 
 /// The lines of the edges between a face of `with` and a face left a net, where the line is
-/// still on both: taken as they are instead of traced again ([`flatten`]). A trace of such a
-/// line has thousands of control points, and every later step reads them all.
+/// still on both: taken as they are instead of traced again ([`flatten`], and the crease trim's
+/// own replacement). A trace of such a line has thousands of control points, and every later
+/// step reads them all. Where the line is the net's own side, the plane is off it by rounding:
+/// the two may cross partway along it, and a trace ends there, short of the edge's end.
 ///
 /// Every distance is proved over the whole edge, none is read at samples. The curve is in the
 /// hull of its control points, which are all within `tol / 2` of the line through its ends
@@ -371,7 +443,11 @@ pub(crate) fn flatten(
 /// plane, so all of it between them is. The edge records no accuracy, so its old curve was
 /// within the body's resolution of the net, and the pcurve writer bounds the line's own
 /// distance to the net when it fits it there, as for any edge.
-fn kept_lines(body: &Brep, with: &[(FaceId, Surface)], tol: f64) -> BTreeMap<EdgeId, Curve> {
+pub(crate) fn kept_lines(
+    body: &Brep,
+    with: &[(FaceId, Surface)],
+    tol: f64,
+) -> BTreeMap<EdgeId, Curve> {
     let on: BTreeMap<FaceId, &Surface> = with.iter().map(|(f, s)| (*f, s)).collect();
     let mut given = BTreeMap::new();
     for (&face, s) in &on {
@@ -428,11 +504,6 @@ fn edge_stays(before: &Brep, after: &Brep, edge: EdgeId, tol: f64) -> bool {
         (Some(a), Some(b)) => a == b || (line(&a) && line(&b)),
         _ => false,
     }
-}
-
-fn unit(v: Vec3) -> Option<Vec3> {
-    let l = v.length();
-    (l > 0.0 && l.is_finite()).then(|| v / l)
 }
 
 #[cfg(test)]

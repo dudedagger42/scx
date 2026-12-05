@@ -8,7 +8,10 @@
 //! line is removed separately, and an isolated contact (a vertex or a tangent circle) splits
 //! a span without changing parity.
 
+use core::cmp::Ordering;
+
 use scx_num::fmath;
+use scx_num::predicates::orient2d;
 use scx_num::vector2d::Point2;
 
 use super::bound::{Bound, UNCERTAIN, difference, product};
@@ -169,6 +172,7 @@ impl Prepared {
 
 #[derive(Clone, Copy)]
 struct Projected {
+    point: Point2,
     t: Bound,
     h: Bound,
     sign: i8,
@@ -192,9 +196,14 @@ fn polygon_events(
             let sign = h.sign()?;
             let key = base.checked_add(i).ok_or(UNCERTAIN)?;
             if sign == 0 {
-                event(events, Event::contact(along, Key::Vertex(key), 0), t)?;
+                event(
+                    events,
+                    Event::contact(along, Key::Vertex(key), 0, Site::Point(p)),
+                    t,
+                )?;
             }
             projected.push(Projected {
+                point: p,
                 t: along,
                 h,
                 sign,
@@ -216,18 +225,31 @@ fn polygon_events(
                 };
                 event(
                     events,
-                    Event::contact(first.t, Key::Vertex(first.key), 1),
+                    Event::contact(first.t, Key::Vertex(first.key), 1, Site::Point(first.point)),
                     t,
                 )?;
-                event(events, Event::contact(last.t, Key::Vertex(last.key), -1), t)?;
+                event(
+                    events,
+                    Event::contact(last.t, Key::Vertex(last.key), -1, Site::Point(last.point)),
+                    t,
+                )?;
             } else if (a.sign > 0) != (b.sign > 0) {
-                let (at, key) = if a.sign == 0 {
-                    (a.t, Key::Vertex(a.key))
+                let (at, key, site) = if a.sign == 0 {
+                    (a.t, Key::Vertex(a.key), Site::Point(a.point))
                 } else if b.sign == 0 {
-                    (b.t, Key::Vertex(b.key))
+                    (b.t, Key::Vertex(b.key), Site::Point(b.point))
                 } else {
                     let fraction = a.h.neg().div(b.h.sub(a.h)?)?;
-                    (a.t.add(b.t.sub(a.t)?.mul(fraction)?)?, Key::Edge(a.key))
+                    let (below, above) = if a.sign < 0 {
+                        (a.point, b.point)
+                    } else {
+                        (b.point, a.point)
+                    };
+                    (
+                        a.t.add(b.t.sub(a.t)?.mul(fraction)?)?,
+                        Key::Edge(a.key),
+                        Site::Crossing { below, above },
+                    )
                 };
                 event(
                     events,
@@ -236,6 +258,7 @@ fn polygon_events(
                         key,
                         toggle: true,
                         boundary: 0,
+                        site,
                     },
                     t,
                 )?;
@@ -290,7 +313,7 @@ impl Circle {
             -1 => Ok(()),
             0 => event(
                 events,
-                Event::contact(centre, Key::Circle(boundary, 0), 0),
+                Event::contact(centre, Key::Circle(boundary, 0), 0, Site::Enclosed),
                 t,
             ),
             _ => {
@@ -305,6 +328,7 @@ impl Circle {
                         key: Key::Circle(boundary, 0),
                         toggle: true,
                         boundary: 0,
+                        site: Site::Enclosed,
                     },
                     t,
                 )?;
@@ -315,6 +339,7 @@ impl Circle {
                         key: Key::Circle(boundary, 1),
                         toggle: true,
                         boundary: 0,
+                        site: Site::Enclosed,
                     },
                     t,
                 )
@@ -590,22 +615,95 @@ enum Key {
     Circle(usize, u8),
 }
 
+/// Where a contact of the boundary with the line lies, in the region's own represented
+/// coordinates (the pin's `Site`). The line itself is not needed: each site is certified to
+/// touch or cross it.
+#[derive(Clone, Copy)]
+enum Site {
+    /// A boundary vertex on the line.
+    Point(Point2),
+    /// An edge crossing the line strictly, `below` on the negative normal side and `above`
+    /// on the positive one.
+    Crossing { below: Point2, above: Point2 },
+    /// A contact that only its enclosure orders (a circle's).
+    Enclosed,
+}
+
 #[derive(Clone, Copy)]
 struct Event {
     at: Bound,
     key: Key,
     toggle: bool,
     boundary: i32,
+    site: Site,
 }
 
 impl Event {
-    const fn contact(at: Bound, key: Key, boundary: i32) -> Self {
+    const fn contact(at: Bound, key: Key, boundary: i32, site: Site) -> Self {
         Self {
             at,
             key,
             toggle: false,
             boundary,
+            site,
         }
+    }
+}
+
+/// The side of the directed line `below -> above` that a site's contact lies on: `1` left,
+/// `-1` right, `0` on it. A crossing lies strictly inside its edge, so it shares the side of
+/// an endpoint off that line; endpoints on opposite strict sides would mean two boundary
+/// edges cross, which a [`Region`] excludes, so that is undecided.
+fn side_of(site: Site, below: Point2, above: Point2) -> Result<i8> {
+    let orient = |p: Point2| match orient2d(below, above, p) {
+        Ordering::Greater => 1_i8,
+        Ordering::Less => -1,
+        Ordering::Equal => 0,
+    };
+    match site {
+        Site::Point(p) => Ok(orient(p)),
+        Site::Crossing { below: c, above: d } => {
+            let (sc, sd) = (orient(c), orient(d));
+            if sc == 0 || sc == sd {
+                Ok(sd)
+            } else if sd == 0 {
+                Ok(sc)
+            } else {
+                Err(UNCERTAIN)
+            }
+        }
+        Site::Enclosed => Err(UNCERTAIN),
+    }
+}
+
+/// Whether `a`'s contact strictly precedes `b`'s along the frame tangent, decided from the
+/// input coordinates alone: in the frame's right-handed (t, h) coordinates a contact on the
+/// line left of an upward crossing edge comes before that crossing.
+fn exactly_before(a: Event, b: Event) -> Result<bool> {
+    let side = match (a.site, b.site) {
+        (_, Site::Crossing { below, above }) => side_of(a.site, below, above)?,
+        (Site::Crossing { below, above }, _) => -side_of(b.site, below, above)?,
+        _ => return Err(UNCERTAIN),
+    };
+    match side {
+        1 => Ok(true),
+        -1 => Ok(false),
+        // Another contact exactly at a crossing makes the boundary non-simple.
+        _ => Err(UNCERTAIN),
+    }
+}
+
+/// One key's repeated events coincide; disjoint enclosures order themselves; overlapping
+/// ones are ordered by the exact predicate or refused (the pin's `precedes`, #23528).
+fn precedes(a: Event, b: Event) -> Result<bool> {
+    if a.key == b.key {
+        Ok(false)
+    } else if a.at.hi < b.at.lo {
+        Ok(true)
+    } else if b.at.hi < a.at.lo {
+        Ok(false)
+    } else {
+        exactly_before(a, b)
     }
 }
 
@@ -616,7 +714,7 @@ fn event(events: &mut Vec<Event>, e: Event, t: &mut Tally<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Insertion sort by the enclosure's low end, then the key, charging every comparison.
+/// Insertion sort by [`precedes`], charging every comparison.
 fn sort(events: &mut [Event], t: &mut Tally<'_>) -> Result<()> {
     for i in 1..events.len() {
         let current = *events.get(i).ok_or(UNCERTAIN)?;
@@ -624,13 +722,7 @@ fn sort(events: &mut [Event], t: &mut Tally<'_>) -> Result<()> {
         while j > 0 {
             t.work(1)?;
             let previous = *events.get(j - 1).ok_or(UNCERTAIN)?;
-            if previous
-                .at
-                .lo
-                .total_cmp(&current.at.lo)
-                .then(previous.key.cmp(&current.key))
-                .is_le()
-            {
+            if !precedes(current, previous)? {
                 break;
             }
             *events.get_mut(j).ok_or(UNCERTAIN)? = previous;
@@ -652,10 +744,12 @@ fn sweep(mut events: Vec<Event>, t: &mut Tally<'_>) -> Result<Clipped> {
     while let Some(first) = events.next() {
         t.work(1)?;
         if let Some(start) = previous {
-            if start.hi >= first.at.lo {
-                return Err(UNCERTAIN);
-            }
+            // `sort` ordered every adjacent pair; ink between two contacts also needs
+            // enclosures that certify a positive length.
             if parity && boundary == 0 {
+                if start.hi >= first.at.lo {
+                    return Err(UNCERTAIN);
+                }
                 spans.push(Span {
                     start: start.middle()?,
                     end: first.at.middle()?,

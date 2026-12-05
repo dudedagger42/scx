@@ -788,30 +788,88 @@ fn open_reports_bytes_or_path() {
 }
 
 /// Schema 5 adds only the offset definitions (pin record `VERSION` 5): a schema-5 body without
-/// them reads as the same body at schema 4, and one with them is unsupported by name, at its
-/// field, not refused as a variant the schema does not name.
+/// them reads as the same body at schema 4. Both offsets are read (the samples' round trip); one
+/// that is not an object, is missing a field or has one the schema does not name is refused
+/// there.
 #[test]
-fn schema_5_reads_as_4_and_names_its_offset_definitions_unsupported() {
+fn schema_5_reads_as_4_and_names_its_offset_definitions() {
     let tree = w::saved(&saved());
-    let four = map(&set(&tree, &["solid", "version"], Value::Unsigned(4))).unwrap();
-    let five = map(&set(&tree, &["solid", "version"], Value::Unsigned(5))).unwrap();
+    // Without its offsets the sample reads alike at either schema.
+    let mut plain = saved();
+    for f in &mut plain.solid.faces {
+        if matches!(&f.surface, Surface::Blend { definition }
+            if matches!(definition.as_ref(), BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_)))
+        {
+            f.surface = Surface::Plane {
+                origin: [0.0; 3],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            };
+        }
+    }
+    assert!(!w::has_offset(&plain.solid));
+    let plain = w::saved(&plain);
+    let four = map(&set(&plain, &["solid", "version"], Value::Unsigned(4))).unwrap();
+    let five = map(&set(&plain, &["solid", "version"], Value::Unsigned(5))).unwrap();
     assert_eq!(four, five);
+    // With them, schema 4 is refused by name at the first offset's face (the pin's gate).
+    let first = |offset: fn(&BlendDefinition) -> bool| {
+        saved()
+            .solid
+            .faces
+            .iter()
+            .position(|f| matches!(&f.surface, Surface::Blend { definition } if offset(definition)))
+            .unwrap()
+    };
+    let offset = first(|d| matches!(d, BlendDefinition::Offset(_)));
+    let blend_offset = first(|d| matches!(d, BlendDefinition::BlendOffset(_)));
+    assert!(offset < blend_offset);
+    let e = map(&set(&tree, &["solid", "version"], Value::Unsigned(4))).unwrap_err();
+    assert_eq!(e.path_text(), format!("solid.faces[{offset}].surface"));
+    assert_eq!(e.cause.to_string(), "an offset needs record version 5");
+    assert_eq!(e.kind(), ErrorKind::Refused);
+    let mut only_blend = saved();
+    only_blend.solid.faces[offset].surface = Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    };
+    let e = map(&set(
+        &w::saved(&only_blend),
+        &["solid", "version"],
+        Value::Unsigned(4),
+    ))
+    .unwrap_err();
+    assert_eq!(
+        e.path_text(),
+        format!("solid.faces[{blend_offset}].surface")
+    );
+    assert_eq!(
+        e.cause.to_string(),
+        "an offset of a blend by its definition needs record version 5"
+    );
+    map(&tree).unwrap();
     let five = set(&tree, &["solid", "version"], Value::Unsigned(5));
-    for what in ["offset", "blend_offset"] {
-        let def = Value::Object(
-            scx_import_sc::Object::new(vec![(what.to_owned(), Value::Null)]).unwrap(),
-        );
-        let e = map(&set(
+    let refused = |what: &str, v: Value| {
+        let def = Value::Object(scx_import_sc::Object::new(vec![(what.to_owned(), v)]).unwrap());
+        map(&set(
             &five,
             &["solid", "faces", "11", "surface", "definition"],
             def,
         ))
-        .unwrap_err();
-        assert_eq!(
-            e.path_text(),
-            format!("solid.faces[11].surface.definition.{what}")
-        );
-        assert_eq!(e.cause, RecordCause::Unread { what });
-        assert_eq!(e.kind(), ErrorKind::Unsupported);
-    }
+        .unwrap_err()
+    };
+    let e = refused("blend_offset", Value::Null);
+    assert_eq!(
+        e.path_text(),
+        "solid.faces[11].surface.definition.blend_offset"
+    );
+    assert_eq!(e.kind(), ErrorKind::Refused);
+
+    let e = refused("offset", Value::Null);
+    assert_eq!(e.path_text(), "solid.faces[11].surface.definition.offset");
+    assert_eq!(e.kind(), ErrorKind::Refused);
+    let unknown = scx_import_sc::Object::new(vec![("way".to_owned(), Value::Null)]).unwrap();
+    let e = refused("offset", Value::Object(unknown));
+    assert_eq!(e.kind(), ErrorKind::Refused);
 }

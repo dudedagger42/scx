@@ -2,10 +2,13 @@
 # Routine checks, so a builder pushes a branch and reviews only the design (docs/02-testing.md, CI).
 # The toolchain comes from rust-toolchain.toml; cargo installs it on first use.
 #
-# Wall time is the slowest job, so the work is split to even the jobs out: `lint` (static checks),
-# `tests` (the tier-1 tests, one shard per heavy crate), `difftest` (the differential suite) and
-# the small cross-platform and bench-compile jobs. The same tests run as before;
-# `cargo xtask tests --except ...` takes every crate no named shard does.
+# Wall time is the slowest job. `tests` (the tier-1 tests) and `difftest` (the differential suite)
+# are most of the work, so each has a 32 vCPU Blacksmith runner, and so has `bench-compile` (main only);
+# the small jobs stay on GitHub's. `tests` and `difftest` keep their target/ on a sticky disk that only main
+# writes (docs/02-testing.md 8.10), and so does `bench-compile` (the bench crate and the recorder, with the pin).
+# A fork without Blacksmith sets the repository variable CI_RUNNER (say, to ubuntu-24.04).
+# A push to main skips lint, xplat and the test runs when an earlier successful push run of this
+# workflow in this repository (the gate branch's) has the same tree and really ran them: see `gate`.
 name: ci
 on:
   push:
@@ -18,44 +21,109 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # Line tables keep panic backtraces; full debug info only slows the compile and link.
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 jobs:
+  # On a push to main: has a successful push run of this repository, of this workflow, with the same
+  # tree as this commit, run its lint, xplat, tests and difftest (every job passed and the two steps that
+  # run the tests ran)? Then those are not run again here (tests and difftest still build, to keep main's
+  # disks current). Any doubt (no answer, an API error, a run still going, nothing found) is "no":
+  # everything runs. Only the repository's own push runs count, never a pull request's or a fork's.
+  gate:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.look.outputs.passed }}
+      run: ${{ steps.look.outputs.run }}
+    steps:
+      - id: look
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          [ "$EVENT" = push ] && [ "$REF" = refs/heads/main ] || { echo "not a push to main: everything runs"; exit 0; }
+          tree=$(gh api "repos/$REPO/git/commits/$GITHUB_SHA" --jq .tree.sha) || exit 0
+          # newest first; the run's own id is excluded
+          ids=$(gh api "repos/$REPO/actions/runs?event=push&status=success&per_page=100" --jq \
+            ".workflow_runs[] | select(.path == \".github/workflows/ci.yml\" and .name == \"ci\" and .head_repository.full_name == \"$REPO\" and .head_commit.tree_id == \"$tree\" and .id != $GITHUB_RUN_ID) | .id") || exit 0
+          for id in $ids; do
+            ok=$(gh api "repos/$REPO/actions/runs/$id/jobs?per_page=100" --jq '
+              def passed(n): any(.jobs[]; .name == n and .conclusion == "success");
+              def ran(n; step): any(.jobs[]; .name == n and .conclusion == "success" and any(.steps[]; .name == step and .conclusion == "success"));
+              passed("lint") and passed("xplat (wasm32-wasip1)") and passed("xplat (aarch64)")
+                and ran("tests"; "Run the tests") and ran("difftest"; "Run the differential tests")') || continue
+            if [ "$ok" = true ]; then
+              url="https://github.com/$REPO/actions/runs/$id"
+              echo "passed=true" >> "$GITHUB_OUTPUT"
+              echo "run=$url" >> "$GITHUB_OUTPUT"
+              echo "The same tree (${tree:0:12}) passed lint, xplat, tests and difftest in $url: they are not run again on this push." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "no earlier run of this tree ran everything and passed: everything runs"
+
   lint:
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.passed != 'true' }}
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: lint
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo xtask lint # conflicts, fmt --check, clippy -D warnings, layers, headers (no pin: the derivation records are compared in bench-compile)
+      - run: cargo xtask lint # conflicts, fmt --check, clippy -D warnings, layers, headers (no pin: the derivation records are compared where ../sc-wt/scx-pin is checked out)
       - run: cargo clippy --workspace --all-targets -- -D warnings # every member, difftest too
 
   tests:
-    name: tests (${{ matrix.name }})
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: surface, crates: scx-surface }
-          - { name: mass, crates: scx-mass }
-          - { name: ssi-record, crates: scx-ssi scx-record }
-          # Every other library and test kit, and xtask's tests.
-          - { name: rest, crates: --except scx-surface scx-mass scx-ssi scx-record }
+    needs: gate
+    if: ${{ !cancelled() }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: tests-${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/checkout@v7
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.150
-      - run: cargo xtask tests ${{ matrix.crates }} # nextest, then the doctests
+      # target/ from main's last build (docs/02-testing.md 8.10): a Blacksmith sticky disk that only a push
+      # to main commits; branches mount a clone and never write back. The key holds the job, the
+      # toolchain and the profile, so a change of any of them starts a clean disk.
+      - name: Key of the build disk
+        id: disk
+        if: vars.CI_RUNNER == ''
+        run: echo "key=${{ github.repository }}-target-tests-$(sha256sum rust-toolchain.toml | cut -c1-12)-$(sed -n '/^\[profile/,$p' Cargo.toml | sha256sum | cut -c1-12)-${{ vars.WARM_SALT }}" >> "$GITHUB_OUTPUT"
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ steps.disk.outputs.key }}
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      # Marks only the files that differ from the tree the disk was built from; anything wrong with the
+      # disk is a clean build, not a failure.
+      - name: Mark what changed since the disk's tree
+        if: vars.CI_RUNNER == ''
+        run: cargo xtask warm-target prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+      - name: Run the tests
+        if: needs.gate.outputs.passed != 'true'
+        run: cargo xtask tests # every library and test kit and xtask's tests: nextest, then the doctests
+      - name: Build the tests without running them (the same tree passed)
+        if: needs.gate.outputs.passed == 'true'
+        env:
+          RUN: ${{ needs.gate.outputs.run }}
+        run: |
+          cargo xtask tests --no-run
+          echo "tests: built, not run again: the same tree passed in $RUN" >> "$GITHUB_STEP_SUMMARY"
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main' && vars.CI_RUNNER == ''
+        run: cargo xtask warm-target seal --target target
 
   xplat:
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.passed != 'true' }}
     name: xplat (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -65,7 +133,7 @@ jobs:
           - { name: wasm32-wasip1, os: ubuntu-24.04, target: wasm32-wasip1 }
           - { name: aarch64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup target add ${{ matrix.target }}
       - if: matrix.target == 'wasm32-wasip1'
         uses: bytecodealliance/actions/wasmtime/setup@v1
@@ -86,38 +154,87 @@ jobs:
         run: cargo nextest run --target ${{ matrix.target }} -p scx-num -p scx-algo --lib
 
   difftest:
-    runs-on: ubuntu-24.04
+    needs: gate
+    if: ${{ !cancelled() }}
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 120 || 45 }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: difftest
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/checkout@v7
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-nextest@0.9.150
-      - run: cargo nextest run -p scx-difftest # no doctests in the crate
-      - run: cargo nextest run -p scx-testkit --test nurbs --run-ignored only # the full sweeps `tests` skips
-      - run: cargo nextest run -p scx-testkit --test ssi_truth --run-ignored only # the SSI truths' full sweeps
+      # target/ from main's last build (docs/02-testing.md 8.10): a Blacksmith sticky disk that only a push
+      # to main commits; branches mount a clone and never write back. The key holds the job, the
+      # toolchain and the profile, so a change of any of them starts a clean disk.
+      - name: Key of the build disk
+        id: disk
+        if: vars.CI_RUNNER == ''
+        run: echo "key=${{ github.repository }}-target-difftest-$(sha256sum rust-toolchain.toml | cut -c1-12)-$(sed -n '/^\[profile/,$p' Cargo.toml | sha256sum | cut -c1-12)-${{ vars.WARM_SALT }}" >> "$GITHUB_OUTPUT"
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
+        with:
+          key: ${{ steps.disk.outputs.key }}
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      # Marks only the files that differ from the tree the disk was built from; anything wrong with the
+      # disk is a clean build, not a failure.
+      - name: Mark what changed since the disk's tree
+        if: vars.CI_RUNNER == ''
+        run: cargo xtask warm-target prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
+      - name: Run the differential tests
+        if: needs.gate.outputs.passed != 'true'
+        run: |
+          cargo nextest run -p scx-difftest # no doctests in the crate
+          cargo nextest run -p scx-testkit --test nurbs --run-ignored only # the full sweeps `tests` skips
+          cargo nextest run -p scx-testkit --test ssi_truth --run-ignored only # the SSI truths' full sweeps
+      - name: Build the differential tests without running them (the same tree passed)
+        if: needs.gate.outputs.passed == 'true'
+        env:
+          RUN: ${{ needs.gate.outputs.run }}
+        run: |
+          cargo nextest run -p scx-difftest --no-run
+          cargo nextest run -p scx-testkit --test nurbs --test ssi_truth --no-run
+          echo "difftest: built, not run again: the same tree passed in $RUN" >> "$GITHUB_STEP_SUMMARY"
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main' && vars.CI_RUNNER == ''
+        run: cargo xtask warm-target seal --target target
       # The SSI corpus score is not run here: the corpus is not in the pin's public mirror (it sits
       # outside solidcore/), and a full score takes about 10 minutes. It runs locally (04, 11-27).
 
+  # On main and the gate branches: it keeps the bench crate from rotting, and a gate catches a
+  # break before main does. It runs beside the tests (about 2.5 minutes), so a gate waits no longer.
   bench-compile:
-    runs-on: ubuntu-24.04
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/gate-')
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }} # both kernels optimised: 19 minutes on 4 vCPU
+    env:
+      # the bench crate, the recorder and xtask build into the one target/ on the disk below
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: has
         run: test -d crates/scx-bench && echo "yes=true" >> "$GITHUB_OUTPUT" || echo "yes=false" >> "$GITHUB_OUTPUT"
       - if: steps.has.outputs.yes == 'true'
         uses: ./.github/actions/pin # the bench crate and the recorder link the pin, their own workspaces (80 QK14)
-      - if: steps.has.outputs.yes == 'true'
-        uses: Swatinem/rust-cache@v2
+      # target/ from main's last build, as for `tests` and `difftest` (docs/02-testing.md 8.10): a sticky disk
+      # that only a push to main commits. The key holds the toolchain, the pin's checkout script (it names
+      # the mirror commit) and the two crates' profiles. The pin's files carry a fixed time (pin.sh).
+      - name: Key of the build disk
+        id: disk
+        if: vars.CI_RUNNER == ''
+        run: echo "key=${{ github.repository }}-target-bench-$(cat rust-toolchain.toml .github/scripts/pin.sh | sha256sum | cut -c1-12)-$(for f in crates/scx-bench/Cargo.toml crates/scx-pin-record/Cargo.toml; do sed -n '/^\[profile/,$p' $f; done | sha256sum | cut -c1-12)-${{ vars.WARM_SALT }}" >> "$GITHUB_OUTPUT"
+      - name: Mount the build directory
+        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
+        if: vars.CI_RUNNER == ''
+        continue-on-error: true
         with:
-          # Their own workspaces, each with its own target directory.
-          workspaces: |
-            crates/scx-bench -> target
-            crates/scx-pin-record -> target
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ steps.disk.outputs.key }}
+          path: ${{ github.workspace }}/target
+          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+      - name: Mark what changed since the disk's tree
+        if: vars.CI_RUNNER == ''
+        run: cargo xtask warm-target prepare --target target ${{ github.ref == 'refs/heads/main' && '--writer' || '' }}
       - if: steps.has.outputs.yes == 'true'
         run: cargo clippy --manifest-path crates/scx-bench/Cargo.toml --all-targets -- -D warnings
       - if: steps.has.outputs.yes == 'true'
@@ -125,6 +242,7 @@ jobs:
       - if: steps.has.outputs.yes == 'true'
         run: cargo clippy --manifest-path crates/scx-pin-record/Cargo.toml --all-targets -- -D warnings
       - if: steps.has.outputs.yes == 'true'
-        run: cargo xtask headers # compares the derivation records with the pin's files (lint has no pin)
-      - if: steps.has.outputs.yes == 'true'
-        run: cargo xtask sync-pin-cases --check # the copied test inputs still match the pin
+        run: cargo xtask sync-pin-cases --pin ../sc-wt/scx-pin-08ddd4cd09 --check # the copied test inputs still match the pin
+      - name: Seal the build directory
+        if: success() && github.ref == 'refs/heads/main' && vars.CI_RUNNER == ''
+        run: cargo xtask warm-target seal --target target

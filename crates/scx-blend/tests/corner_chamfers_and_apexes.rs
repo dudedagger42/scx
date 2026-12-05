@@ -25,7 +25,7 @@
 //!   [`RoundBounds`] are closed-form bounds: the straight sections where nothing else reaches,
 //!   and every removed point inside the sector of radius `t` about some edge or near a vertex.
 //!
-//! **Measured at** scx `59563c0e47a609df98ed7aafd9ad393138411985` (main, 2026-12-04):
+//! **Measured at** scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (main, 2026-12-05):
 //! `KNOWN` is what failed there.
 
 #![allow(
@@ -1011,17 +1011,22 @@ const KNOWN: &[Known] = &[
         row: "C/apex4-pyramid-chamfer-through-vertex",
     },
     Known {
-        case: "apex4-square-pyramid-round-through-vertex",
-        cause: "differs from unsplit: blend_via_setback (BL14g), Unsupported: a split line at the apex leaves a corner no closed form takes and the fill does not take its hole; unsplit, it builds",
-        row: "C/apex4-square-pyramid-round-through-vertex",
-    },
-    Known {
-        case: "chamfer3-*-arm-cut-near",
-        cause: "defect: blend_corner_solve, Defect: the corner does not close, a rail of the edge does not cross the corner, when the x edge is cut 2 from the vertex and both pieces are asked",
+        case: "chamfer3-facet-arm-cut-near",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99; the unsplit reference builds",
         row: "C/chamfer3-arm-cut-near",
     },
     Known {
-        case: "apex4-*-arm-cut-near",
+        case: "chamfer3-mitre-arm-cut-near",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99; the unsplit reference builds",
+        row: "C/chamfer3-arm-cut-near",
+    },
+    Known {
+        case: "apex4-square-pyramid-round-arm-cut-near",
+        cause: "defect: Defect blend_corner_solve (-): the corner at the vertex does not close: a rail of the edge does not cross the corner",
+        row: "C/apex4-arm-cut-near",
+    },
+    Known {
+        case: "apex4-pyramid-chamfer-arm-cut-near",
         cause: "differs from unsplit: blend_unrolled (BL16), Unsupported: chain 1 changes the same faces (the slant edge cut 1.5 from the apex, both pieces asked); unsplit, it builds",
         row: "C/apex4-arm-cut-near",
     },

@@ -19,6 +19,8 @@ scx-mesh = { path = "../scx-mesh" }
 scx-num = { path = "../scx-num" }
 scx-nurbs = { path = "../scx-nurbs" }
 scx-planar = { path = "../scx-planar" }
+# A closed path's tube sewn into a solid (the pin's `stitch_faces`).
+scx-stitch = { path = "../scx-stitch" }
 scx-surface = { path = "../scx-surface" }
 
 [dev-dependencies]

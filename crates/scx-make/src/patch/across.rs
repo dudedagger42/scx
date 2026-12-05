@@ -22,9 +22,11 @@
 //!
 //! **The fit.** The curves are exact (homogeneous, on `[0, 1]`); the derivatives are not
 //! polynomial in the curve's parameter, so they are fitted (the pin's `fit_direction`): a cubic
-//! through their values at uniform breaks and the middles of the end spans, from 8 spans,
-//! doubled until every quarter point is within `1e-4` of the derivative's largest size, and
-//! [`PatchUnsupported::AcrossFit`] past 512. A homogeneous surface `H` whose weight does not
+//! through their values at the breaks and the middles of the end spans, from 8 equal spans,
+//! each span split where its quarter points or midpoint are off by more than `1e-4` of the
+//! derivative's largest size and the mesh graded (#24605, #24831), and
+//! [`PatchUnsupported::AcrossFit`] past 512 spans or where splitting cannot fit (a jump at a
+//! joint, a kink). A homogeneous surface `H` whose weight does not
 //! change across the edge, `H_v = (w S_v, 0)` (and `H_vv = (w S_vv, 0)`), has `S_v` (and
 //! `S_vv`) across it, so the fits are of `w S_v` and `w S_vv` with zero weight, made
 //! compatible with the curves and held at the skin's edges ([`Edge::Held`]). The result is
@@ -53,9 +55,12 @@
 //! | `network::EndCondition::derivatives_framed` | `Held::targets`, `crossing` whole |
 //! | `network::EndCondition::scale` | `Held::scale` whole |
 //! | `network::end_frame`, `boundary_network::EdgeFaces::frame` | `FaceAlong::frame` partial: the foot by [`Surface::invert`], `II` by [`Surface::normal_curvature`] |
-//! | `network::fit_direction` | `fit_across` partial: no end derivatives |
+//! | `network::fit_direction` | `fit_across`, replaced: the fits here are of fields, free at the ends as the pin's; its end derivatives, G2 end floor and lean rules act only on refitted curves, and every curve stays exact here |
+//! | `network::Mesh` (`parts`, `interval`, `at`, `breaks`, `width`, `split`, `grade`) | `Mesh` whole (`grade`'s G2 end floor guards refitted curves only, as above) |
+//! | `network::breaks_at`, `network::breaks_at_joint` | `breaks_at`, `breaks_at_joint` whole for fields (the curve-tangent branch: curves are exact here) |
+//! | `network::not_fitted`, `network::named` | replaced by [`PatchUnsupported::AcrossFit`] (no fitted curve to name a joint or a lean of) |
 //! | `network::network_surface` (u-curves only, conditioned) | [`loft_curves_across`] whole |
-//! | `network::network_surface` (both families, conditioned) | `network_holds` and [`gordon_across`](super::gordon_across) partial: the curves kept exact, not refitted |
+//! | `network::network_surface` (both families, conditioned) | `network_holds` and [`gordon_across`](super::gordon_across) partial: the curves kept exact, not refitted; held both ways G1 (#23840) with the creased-corner check `creased_corner` and the weighted residuals (`weighted`); tangent strength (`AcrossFace::strength`, the placements' end factors `super::monotone`) and the fold check (`super::folds`) |
 
 use scx_brep::op::Cx;
 use scx_brep::{Brep, EdgeId, EdgeShape, FaceId};
@@ -66,12 +71,15 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::fit::{self, End, interpolate_on};
 use scx_nurbs::{Approach, CompatibleCurves, KnotVector, NurbsCurve};
-use scx_nurbs_surface::ParamAxis;
 use scx_nurbs_surface::fit::{Edge, SurfaceFitError, interpolate_rows};
+use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use scx_surface::Surface;
 use scx_surface::certificate::SpanBound;
 
-use super::gordon::{CROSS_DEGREE, loft_curves_within, loft_face, loft_strands};
+use super::folds::{FOLD_EXTRA_CELLS, FoldCheck, check_folds};
+use super::gordon::{
+    CROSS_DEGREE, Strand, loft_curves_within, loft_face_of, loft_strands, skin_surface,
+};
 use super::{PatchError, PatchRefusal, PatchSide, PatchUnsupported, defect};
 use crate::Made;
 use crate::blend::EndOrder;
@@ -86,6 +94,33 @@ pub struct AcrossFace<'a> {
     pub edges: &'a [EdgeId],
     /// The continuity: [`EndOrder::G1`] or [`EndOrder::G2`] ([`EndOrder::G0`] holds nothing).
     pub order: EndOrder,
+    /// The tangent strength (G1 and G2, the pin's `Condition::strength`, #24168): a factor on
+    /// the length of the surface's tangent across the curve, 1 for the natural one, from
+    /// [`MIN_STRENGTH`] to [`MAX_STRENGTH`]. The direction it leaves the face is the same at
+    /// any strength; above 1 the surface is checked not to fold (`folds`).
+    pub strength: f64,
+}
+
+/// The smallest tangent strength (the pin's `MIN_STRENGTH`): across two curves the section's
+/// curvature at the edge grows as `1 / strength^2`, so at 0.1 it turns 100 times as sharply
+/// as at strength 1, a crease to the eye.
+pub const MIN_STRENGTH: f64 = 0.1;
+/// The largest tangent strength (the pin's `MAX_STRENGTH`): the largest factor on a crossing
+/// curve's end speed that keeps its placement rising for any network (Fritsch and Carlson's
+/// square, `super::monotone`).
+pub const MAX_STRENGTH: f64 = super::monotone::MAX_END_FACTOR;
+
+/// `Some` refusal where a held face's strength is out of range (the pin's
+/// `StrengthOutOfRange`); `curve` numbers the held curve.
+pub(super) fn strength_out_of_range(a: &AcrossFace<'_>, curve: usize) -> Result<(), PatchError> {
+    if (MIN_STRENGTH..=MAX_STRENGTH).contains(&a.strength) {
+        Ok(())
+    } else {
+        Err(PatchError::Refused(PatchRefusal::StrengthOutOfRange {
+            curve,
+            strength: a.strength,
+        }))
+    }
 }
 
 /// A loft held against its end curves' faces: the face, each curve's proved bound and what
@@ -108,7 +143,7 @@ const EDGE_SAMPLES: usize = 16;
 const SCALE_SAMPLES: usize = 32;
 /// The fit's first and most spans (the pin's `MIN_SPANS`, `MAX_SPANS`).
 const MIN_SPANS: usize = 8;
-const MAX_SPANS: usize = 512;
+pub(super) const MAX_SPANS: usize = 512;
 /// The fit's tolerance, of the derivative's largest size (the pin's `scale * 1e-4`).
 const FIT_SHARE: f64 = 1e-4;
 
@@ -162,6 +197,63 @@ fn loft_curves_across_within(
     }
     let (strands, v_at) = loft_strands(sides, *doc)?;
     let m = strands.len();
+    for (e, a) in across.iter().enumerate() {
+        if let Some(a) = a {
+            strength_out_of_range(a, if e == 0 { 0 } else { m - 1 })?;
+        }
+    }
+    let (skin, tols) = held_skin(&strands, &v_at, &across, budget, stop)?;
+    let surface = skin_surface(&skin)?;
+    let mut checks = Vec::new();
+    for (e, (a, tol)) in across.iter().zip(tols).enumerate() {
+        let (Some(a), Some(tol)) = (a, tol) else {
+            continue;
+        };
+        if a.strength > 1.0 {
+            checks.push(FoldCheck {
+                curve: if e == 0 { 0 } else { m - 1 },
+                strength: a.strength,
+                along_u: true,
+                end: e,
+                tol,
+            });
+        }
+    }
+    if !checks.is_empty() {
+        let one = across.map(|a| {
+            a.map(|mut a| {
+                a.strength = 1.0;
+                a
+            })
+        });
+        let mut at_one =
+            || held_skin(&strands, &v_at, &one, budget, stop).and_then(|(s, _)| skin_surface(&s));
+        check_folds(&surface, &checks, &mut at_one, FOLD_EXTRA_CELLS, stop)?;
+    }
+    let made = loft_face_of(surface, &strands, &v_at, cx, budget, stop)?;
+    Ok(Made {
+        body: made.body,
+        faces: HeldLoftFaces {
+            face: made.faces.face,
+            curves: made.faces.curves,
+            basis: Some(Basis::Sampled {
+                owed: Owed::BoundaryContinuity,
+            }),
+        },
+    })
+}
+
+/// The skin of a loft's `strands` at `v_at`, held against `across`, and the tolerance each
+/// held end's derivatives were fitted to.
+fn held_skin(
+    strands: &[Strand],
+    v_at: &[f64],
+    across: &[Option<AcrossFace<'_>>; 2],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(NurbsSurface<4>, [Option<f64>; 2]), PatchError> {
+    let m = strands.len();
+    let mut tols = [None; 2];
     let mut curves: Vec<NurbsCurve<4>> = strands.iter().map(|s| s.work.clone()).collect();
     // For each held end: its order and the index of its first derivative curve in `curves`.
     let mut held: [Option<(usize, usize)>; 2] = [None, None];
@@ -183,9 +275,11 @@ fn loft_curves_across_within(
             gap,
             face,
             second: a.order == EndOrder::G2,
+            strength: a.strength,
             fix: None,
         };
-        let fits = fit_across(&h, &[0.0, 1.0], k, budget, stop)?;
+        let (fits, tol) = fit_across(&h, &[0.0, 1.0], k, budget, stop)?;
+        *tols.get_mut(end).ok_or(defect("a held end"))? = Some(tol);
         *slot = Some((fits.len(), curves.len()));
         curves.extend(fits);
     }
@@ -197,18 +291,8 @@ fn loft_curves_across_within(
     let (edges, extra) = held_edges(&points, n, held)?;
     let q = CROSS_DEGREE.min(m - 1 + extra);
     let [start, end] = &edges;
-    let skin = interpolate_rows(&rows, &v_at, q, start, end).map_err(PatchError::Fit)?;
-    let made = loft_face(&skin, &strands, &v_at, cx, budget, stop)?;
-    Ok(Made {
-        body: made.body,
-        faces: HeldLoftFaces {
-            face: made.faces.face,
-            curves: made.faces.curves,
-            basis: Some(Basis::Sampled {
-                owed: Owed::BoundaryContinuity,
-            }),
-        },
-    })
+    let skin = interpolate_rows(&rows, v_at, q, start, end).map_err(PatchError::Fit)?;
+    Ok((skin, tols))
 }
 
 fn line_span(points: &[[f64; 4]], from: usize, to: usize) -> Result<Vec<[f64; 4]>, PatchError> {
@@ -359,6 +443,8 @@ struct Held<'a, 'c> {
     face: FaceAlong<'a>,
     /// G2: the second derivative too.
     second: bool,
+    /// The tangent strength: a factor on the natural tangent.
+    strength: f64,
     /// On a network, the corrections through the cross curves (the pin's
     /// `EndCondition::corr`): `(da, dc, kb, kt, w', w'')` on `[0, 1]`, the interpolant across
     /// `u` of the cross curves' values less the natural ones, and of their weights' first and
@@ -377,7 +463,8 @@ struct Natural<'a> {
 }
 
 impl<'a> Held<'a, '_> {
-    /// The pin's `natural`: `a = |step| / gap` (negated at the last curve), `c = step . t / gap`.
+    /// The pin's `natural`: `a = |step| / gap` (negated at the last curve), `c = step . t / gap`,
+    /// both times the strength.
     fn natural(
         &self,
         x: f64,
@@ -407,8 +494,13 @@ impl<'a> Held<'a, '_> {
         } else {
             (p - q, -1.0)
         };
-        let a = step.length() / self.gap * sign;
-        let c = step.dot(f.t) / self.gap;
+        let mut a = step.length() / self.gap * sign;
+        let mut c = step.dot(f.t) / self.gap;
+        // the whole tangent scaled, so it keeps its direction (strength 1 left as it was)
+        if self.strength != 1.0 {
+            a *= self.strength;
+            c *= self.strength;
+        }
         Ok(Natural { f, p, w, a, c })
     }
 
@@ -487,120 +579,506 @@ fn point_of(c: &NurbsCurve<4>, x: f64) -> Result<Point3, PatchError> {
     Ok(Point3::new(h[0] / w, h[1] / w, h[2] / w))
 }
 
+/// Breaks closer than this are one break (the pin's `BREAK_GAP`): the parameters carry about
+/// 1e-13 of rounding, so finer breaks resolve nothing.
+pub(super) const BREAK_GAP: f64 = 1e-12;
+/// Where each span of the fit is checked, as fractions of the span: the quarter points and
+/// the midpoint (the pin's `SAMPLES`, #24831). The error of a cubic that meets its data at a
+/// span's ends has the shape `t^2 (1 - t)^2` of the Hermite remainder, largest at the
+/// midpoint, which the quarter points alone see at 9/16 of its peak.
+pub(super) const SAMPLES: [f64; 3] = [0.25, 0.5, 0.75];
+/// The misfit a kink leaves at the quarter point nearer it, in units of `h J` (`h` the span's
+/// width, `J` the jump of the slope), for a kink at a break of equal spans (the pin's
+/// `KINK_QUARTER`, derived there: `(9 + 3 (2 - sqrt 3)) / 128`).
+const KINK_QUARTER: f64 = 0.0766;
+/// How many grading passes [`Mesh::grade`] makes at most (the pin's `GRADE_PASSES`): a pass
+/// moves a refinement's grading one span outward, and the levels stay below 40.
+const GRADE_PASSES: usize = 64;
+
+/// One span of the fit's mesh: part `index` of base interval `interval` cut into
+/// `m0 2^level` equal parts (the pin's `network::Span`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    interval: usize,
+    level: u32,
+    index: u64,
+}
+
+/// The fit's mesh: its base intervals, each cut into equal parts at the levels of its spans
+/// (the pin's `network::Mesh`, #24605).
+struct Mesh<'b> {
+    base: &'b [f64],
+    m0: u64,
+    spans: Vec<Span>,
+}
+
+impl<'b> Mesh<'b> {
+    /// Each interval of `base` cut into `m0` equal parts.
+    fn new(base: &'b [f64], m0: usize) -> Result<Self, PatchError> {
+        let m0 = u64::try_from(m0).map_err(|_| defect("a span count"))?;
+        let mut spans = Vec::new();
+        for interval in 0..base.len().saturating_sub(1) {
+            spans.extend((0..m0).map(|index| Span {
+                interval,
+                level: 0,
+                index,
+            }));
+        }
+        Ok(Self { base, m0, spans })
+    }
+
+    /// How many parts of its interval a span at `level` is: `m0 2^level`, below `2^53` so it
+    /// and every index are exact as floats.
+    fn parts(&self, level: u32) -> Result<u64, PatchError> {
+        1u64.checked_shl(level)
+            .and_then(|p| p.checked_mul(self.m0))
+            .filter(|p| *p < 1u64 << 53)
+            .ok_or(defect("a span past the mesh's levels"))
+    }
+
+    /// The ends of base interval `i`.
+    fn interval(&self, i: usize) -> Result<(f64, f64), PatchError> {
+        match (self.base.get(i), self.base.get(i + 1)) {
+            (Some(&a), Some(&b)) => Ok((a, b)),
+            _ => Err(defect("a base interval index")),
+        }
+    }
+
+    /// Break `i` of `interval` cut at `level`: `a + (b - a) i / (m0 2^level)`, the interval's
+    /// ends exactly. Equal cuts use the same expression, so a mesh that is not refined has
+    /// the equal breaks bit for bit, and a break is the same float at every level that has it.
+    fn at(&self, interval: usize, level: u32, i: u64) -> Result<f64, PatchError> {
+        let (a, b) = self.interval(interval)?;
+        let n = self.parts(level)?;
+        Ok(if i == 0 {
+            a
+        } else if i >= n {
+            b
+        } else {
+            a + (b - a) * i as f64 / n as f64
+        })
+    }
+
+    /// The breaks: each span's start and the last span's end.
+    fn breaks(&self) -> Result<Vec<f64>, PatchError> {
+        let mut out = Vec::with_capacity(self.spans.len() + 1);
+        for s in &self.spans {
+            out.push(self.at(s.interval, s.level, s.index)?);
+        }
+        if let Some(s) = self.spans.last() {
+            out.push(self.at(s.interval, s.level, s.index.saturating_add(1))?);
+        }
+        Ok(out)
+    }
+
+    /// A span's width, from its interval and level (so spans of one interval compare exactly).
+    fn width(&self, s: Span) -> Result<f64, PatchError> {
+        let (a, b) = self.interval(s.interval)?;
+        Ok((b - a) / self.parts(s.level)? as f64)
+    }
+
+    /// The mesh with each span flagged in `cut` split into its two halves.
+    fn split(&mut self, cut: &[bool]) -> Result<(), PatchError> {
+        let past = || defect("a span past the mesh's levels");
+        let mut out = Vec::with_capacity(self.spans.len() * 2);
+        for (s, c) in self.spans.iter().zip(cut) {
+            if *c {
+                let level = s.level.checked_add(1).ok_or_else(past)?;
+                let index = s.index.checked_mul(2).ok_or_else(past)?;
+                self.parts(level)?;
+                out.push(Span { level, index, ..*s });
+                out.push(Span {
+                    level,
+                    index: index + 1,
+                    ..*s
+                });
+            } else {
+                out.push(*s);
+            }
+        }
+        self.spans = out;
+        Ok(())
+    }
+
+    /// Splits every span more than twice as wide as a refined neighbour (level above 0), pass
+    /// by pass, until none is or [`GRADE_PASSES`] are made, so the misfit a span leaves does
+    /// not grow into coarser neighbours (the interpolant's Lebesgue constant is 3.2 at ratio
+    /// 2, 153 at ratio 4, the pin's #24604 design). Spans of the start mesh are not split for
+    /// each other, nor spans across a `corners` joint where a target breaks.
+    fn grade(&mut self, corners: &[f64]) -> Result<(), PatchError> {
+        for _ in 0..GRADE_PASSES {
+            let widths: Vec<f64> = self
+                .spans
+                .iter()
+                .map(|s| self.width(*s))
+                .collect::<Result<_, _>>()?;
+            let breaks = self.breaks()?;
+            // the break between span `i` and span `i + 1` is a corner
+            let corner = |i: usize| {
+                breaks
+                    .get(i + 1)
+                    .is_some_and(|x| corners.iter().any(|c| (c - x).abs() <= BREAK_GAP))
+            };
+            let finer = |w: f64, j: Option<usize>| {
+                j.and_then(|j| self.spans.get(j).zip(widths.get(j)))
+                    .is_some_and(|(n, wn)| n.level > 0 && w > 2.0 * wn)
+            };
+            let cut: Vec<bool> = widths
+                .iter()
+                .enumerate()
+                .map(|(i, &w)| {
+                    let left = i.checked_sub(1).filter(|&j| !corner(j));
+                    let right = i.checked_add(1).filter(|_| !corner(i));
+                    finer(w, left) || finer(w, right)
+                })
+                .collect();
+            if !cut.contains(&true) {
+                return Ok(());
+            }
+            self.split(&cut)?;
+        }
+        Ok(())
+    }
+}
+
+/// The distance between two homogeneous vectors.
+fn gap4(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
+}
+
+/// `2 a - b`, the linear extrapolation one step past `a` from `b`.
+fn past(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let mut out = [0.0; 4];
+    for ((o, x), y) in out.iter_mut().zip(a).zip(b) {
+        *o = 2.0 * x - y;
+    }
+    out
+}
+
+/// The targets of a fit across: the homogeneous derivatives at a parameter, both orders.
+type Value<'v> = dyn FnMut(f64) -> Result<[[f64; 4]; 2], PatchError> + 'v;
+
+/// For each order, whether the fitted derivative breaks at the held curve's joint `j` (the
+/// pin's `breaks_at` for a cross-boundary field): its one-sided values there, each
+/// extrapolated linearly from two points a 64th of `reach` on its side (at most a 64th of the
+/// way to the next joint or the end), differ by more than its tolerance. A joint at the end
+/// itself has no side there and is no break.
+fn breaks_at(
+    value: &mut Value<'_>,
+    joints: &[f64],
+    tol: [f64; 2],
+    j: f64,
+    reach: [f64; 2],
+) -> Result<[bool; 2], PatchError> {
+    let (mut below, mut above) = (0.0f64, 1.0f64);
+    for &x in joints {
+        if x < j - BREAK_GAP {
+            below = below.max(x);
+        } else if x > j + BREAK_GAP {
+            above = above.min(x);
+        }
+    }
+    let (gl, gr) = (j - below, above - j);
+    if !(gl > BREAK_GAP && gr > BREAK_GAP) {
+        return Ok([false; 2]);
+    }
+    let (a, b) = (reach[0].min(gl) / 64.0, reach[1].min(gr) / 64.0);
+    let (m2, m1) = (value(j - 2.0 * a)?, value(j - a)?);
+    let (p1, p2) = (value(j + b)?, value(j + 2.0 * b)?);
+    let mut out = [false; 2];
+    for ((((b, m1), m2), (p1, p2)), t) in out
+        .iter_mut()
+        .zip(m1)
+        .zip(m2)
+        .zip(p1.into_iter().zip(p2))
+        .zip(tol)
+    {
+        let jump = gap4(past(m1, m2), past(p1, p2));
+        *b = jump.is_nan() || jump > t;
+    }
+    Ok(out)
+}
+
+/// Whether order `o` breaks ([`breaks_at`]) at a joint at an end of the span `[lo, hi]`, each
+/// side read within the span's width (the pin's `breaks_at_joint`).
+fn breaks_at_joint(
+    value: &mut Value<'_>,
+    joints: &[f64],
+    tol: [f64; 2],
+    o: usize,
+    lo: f64,
+    hi: f64,
+) -> Result<bool, PatchError> {
+    let h = hi - lo;
+    for &j in joints {
+        if ((j - lo).abs() <= BREAK_GAP || (j - hi).abs() <= BREAK_GAP)
+            && breaks_at(value, joints, tol, j, [h, h])?
+                .get(o)
+                .copied()
+                .unwrap_or(false)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The joints of a held curve where its derivatives across may jump: its inner knots where
+/// its own tangent may turn (multiplicity at least its degree: the meeting of two edges of a
+/// chain, or a corner), the pin's `Track::joint_params` of a chain's pieces.
+fn joints_of(c: &NurbsCurve<4>) -> Vec<f64> {
+    let kv = c.knot_vector();
+    let (lo, hi) = (kv.domain().min(), kv.domain().max());
+    kv.breakpoints()
+        .filter(|&(t, m)| t > lo && t < hi && m >= kv.degree())
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// A span's misfit past the tolerance of one order ([`fit_across`], the pin's `Miss`).
+#[derive(Clone, Copy)]
+struct Miss {
+    span: usize,
+    order: usize,
+    /// `off` over the order's tolerance.
+    ratio: f64,
+    /// The largest misfit past the tolerance at the span's quarter points; 0 where only the
+    /// midpoint misses.
+    quarter: f64,
+}
+
 /// The cubic fits of the homogeneous derivatives across along held curve `k` on `[0, 1]` (the
-/// pin's `fit_direction` with no end derivatives): breaks at `base` (rising from 0 to 1) each
-/// split into equal parts, through the values at the breaks and the middles of the end spans,
-/// the parts doubled until each quarter point is within [`FIT_SHARE`] of the largest size,
-/// [`PatchUnsupported::AcrossFit`] past [`MAX_SPANS`] spans.
+/// pin's `fit_direction` with no end derivatives, #24605 and #24831): one common space for
+/// both orders, through the values at the breaks and the middles of the end spans, refined
+/// where the fit misses. The start mesh cuts each interval of `base` (rising from 0 to 1) into
+/// `m0 = ceil(MIN_SPANS / intervals)` equal parts; each round checks every span at
+/// [`SAMPLES`] against [`FIT_SHARE`] of the derivative's largest size, splits every span that
+/// misses in half and grades the mesh ([`Mesh::grade`]). A network that fits on its start mesh
+/// is fitted on it, as with equal spans.
+///
+/// `K` is the last level equal spans doubled reached (the smallest `k` with
+/// `intervals m0 2^k 2 > MAX_SPANS`). A span at `K` or past it that misses only at its
+/// midpoint is split; one that misses at a quarter point beside a joint where the derivative
+/// jumps ([`breaks_at_joint`]) is refused at once (the misfit there does not fall with the
+/// span); a coarser neighbour of any other is split with it and the miss judged later; one
+/// judged is refused where half the derivative's polyline over the span is shorter than
+/// `tol / (2 KINK_QUARTER sin(TANGENT_TOL / 2))` (a kink above [`TANGENT_TOL`] is not fitted
+/// by splitting) or its half width is below `2 BREAK_GAP`. More than [`MAX_SPANS`] spans
+/// refuse. The pin's further rules for a fitted curve leaning out of a face and for an end
+/// that takes two derivatives do not arise: the curves here are exact, not fitted, and the
+/// fits take no end derivatives.
+///
+/// # Errors
+///
+/// [`PatchUnsupported::AcrossFit`] where the fit is refused; the targets' refusals.
 fn fit_across(
     h: &Held<'_, '_>,
     base: &[f64],
     k: usize,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Vec<NurbsCurve<4>>, PatchError> {
+) -> Result<(Vec<NurbsCurve<4>>, f64), PatchError> {
+    let refused = || PatchError::Unsupported(PatchUnsupported::AcrossFit { curve: k });
     let scale = h.scale(budget, stop)?;
+    let tol = scale.map(|s| s * FIT_SHARE);
     let orders = if h.second { 2 } else { 1 };
     let intervals = base.len().saturating_sub(1).max(1);
-    let mut parts = MIN_SPANS.div_ceil(intervals);
-    loop {
-        stop.check().map_err(|_| PatchError::Stopped)?;
-        let mut breaks = Vec::with_capacity(intervals * parts + 1);
-        for w in base.windows(2) {
-            let [lo, hi] = w else { continue };
-            for i in 0..parts {
-                breaks.push(if i == 0 {
-                    *lo
-                } else {
-                    lo + (hi - lo) * i as f64 / parts as f64
-                });
-            }
+    let m0 = MIN_SPANS.div_ceil(intervals);
+    // The last level of equal spans (at most 6: `intervals m0` is at least MIN_SPANS).
+    let mut last = 0u32;
+    while intervals
+        .checked_mul(m0)
+        .and_then(|n| n.checked_mul(1usize.checked_shl(last)?))
+        .and_then(|n| n.checked_mul(2))
+        .is_some_and(|n| n <= MAX_SPANS)
+    {
+        last += 1;
+    }
+    let mut mesh = Mesh::new(base, m0)?;
+    let joints = joints_of(h.curve);
+    let mut near = None;
+    let mut value = |x: f64| -> Result<[[f64; 4]; 2], PatchError> {
+        Ok(h.targets(x, &mut near, budget, stop)?.0)
+    };
+    // The joints where a derivative breaks, each side read at the last level of equal spans
+    // of its base interval: grading does not cross them.
+    let level_k = mesh.parts(last)? as f64;
+    let mut corners: Vec<f64> = Vec::new();
+    for &j in &joints {
+        let Some(at) = base.iter().position(|b| (b - j).abs() <= BREAK_GAP) else {
+            continue;
+        };
+        let side = |d: isize| Some((base.get(at.checked_add_signed(d)?)? - base.get(at)?).abs());
+        let (Some(l), Some(r)) = (side(-1), side(1)) else {
+            continue;
+        };
+        let breaks = breaks_at(&mut value, &joints, tol, j, [l / level_k, r / level_k])?;
+        if breaks.iter().take(orders).any(|b| *b) {
+            corners.push(j);
         }
-        breaks.extend(base.last());
+    }
+    let kink = 2.0 * KINK_QUARTER * scx_num::fmath::sin(TANGENT_TOL / 2.0);
+    for _ in 0..=MAX_SPANS {
+        stop.check().map_err(|_| PatchError::Stopped)?;
+        let breaks = mesh.breaks()?;
         let spans = breaks.len() - 1;
         let span = |i: usize| match (breaks.get(i), breaks.get(i + 1)) {
             (Some(&a), Some(&b)) => Ok((a, b)),
             _ => Err(defect("a span of the fit")),
         };
-        let (first, last) = (span(0)?, span(spans - 1)?);
+        let (first, end) = (span(0)?, span(spans - 1)?);
         let mut at = breaks.clone();
         at.insert(1, f64::midpoint(first.0, first.1));
-        at.insert(at.len() - 1, f64::midpoint(last.0, last.1));
+        at.insert(at.len() - 1, f64::midpoint(end.0, end.1));
         let mut flat = vec![0.0; 4];
         flat.extend(breaks.iter().skip(1).take(spans - 1).copied());
         flat.extend([1.0; 4]);
         let kv = KnotVector::new(3, flat).map_err(PatchError::Compatible)?;
-        let mut near = None;
         let mut data: [Vec<[f64; 4]>; 2] = [Vec::new(), Vec::new()];
         for &x in &at {
-            let ([d1, d2], _) = h.targets(x, &mut near, budget, stop)?;
+            let [d1, d2] = value(x)?;
             data[0].push(d1);
             data[1].push(d2);
         }
         let mut fits = Vec::with_capacity(orders);
         for d in data.iter().take(orders) {
-            let spline = interpolate_on(&kv, d, &at, &End::Point, &End::Point)
-                .map_err(|_| PatchError::Unsupported(PatchUnsupported::AcrossFit { curve: k }))?;
+            let spline =
+                interpolate_on(&kv, d, &at, &End::Point, &End::Point).map_err(|_| refused())?;
             fits.push(
                 spline
                     .into_curve()
                     .map_err(|_| defect("a fit across as a curve"))?,
             );
         }
-        let mut within = true;
-        let mut near = None;
-        'check: for i in 0..spans {
-            let (a, b) = span(i)?;
-            for share in [0.25, 0.75] {
-                let x = a + (b - a) * share;
-                let (want, _) = h.targets(x, &mut near, budget, stop)?;
-                for ((c, want), scale) in fits.iter().zip(want).zip(scale) {
+        let mut misses: Vec<Miss> = Vec::new();
+        for s in 0..spans {
+            let (a, b) = span(s)?;
+            let mut found = [None::<Miss>; 2];
+            for q in SAMPLES {
+                let x = a + (b - a) * q;
+                let want = value(x)?;
+                for (o, (c, want)) in fits.iter().zip(want).enumerate() {
                     let got = c
                         .point(x, Approach::Above)
                         .map_err(PatchError::Compatible)?;
-                    let off = norm([
-                        got[0] - want[0],
-                        got[1] - want[1],
-                        got[2] - want[2],
-                        got[3] - want[3],
-                    ]);
-                    if off > scale * FIT_SHARE {
-                        within = false;
-                        break 'check;
+                    let off = gap4(got, want);
+                    let t = tol.get(o).copied().unwrap_or(0.0);
+                    if off > t
+                        && let Some(slot) = found.get_mut(o)
+                    {
+                        let m = slot.get_or_insert(Miss {
+                            span: s,
+                            order: o,
+                            ratio: 0.0,
+                            quarter: 0.0,
+                        });
+                        m.ratio = m.ratio.max(off / t);
+                        // the late-miss rules judge the quarter points only
+                        if q != 0.5 {
+                            m.quarter = m.quarter.max(off);
+                        }
                     }
                 }
             }
+            misses.extend(found.into_iter().flatten());
         }
-        if within {
-            return Ok(fits);
+        if misses.is_empty() {
+            return Ok((fits, tol[0]));
         }
-        if spans * 2 > MAX_SPANS {
-            return Err(PatchError::Unsupported(PatchUnsupported::AcrossFit {
-                curve: k,
-            }));
+        let mut cut = vec![false; mesh.spans.len()];
+        for m in &misses {
+            if let Some(c) = cut.get_mut(m.span) {
+                *c = true;
+            }
         }
-        parts *= 2;
+        // Misses at the last level of equal spans or past it, the worst first: refuse where
+        // splitting would fit what equal spans refused.
+        let mut late: Vec<Miss> = misses
+            .iter()
+            .filter(|m| mesh.spans.get(m.span).is_some_and(|sp| sp.level >= last))
+            .copied()
+            .collect();
+        late.sort_by(|a, b| b.ratio.total_cmp(&a.ratio));
+        for m in late {
+            let (lo, hi) = span(m.span)?;
+            let w = hi - lo;
+            let t = tol.get(m.order).copied().unwrap_or(0.0);
+            let floor = w / 2.0 < 2.0 * BREAK_GAP;
+            if m.quarter <= 0.0 {
+                // a miss at the midpoint only is split, unless the floor forbids it
+                if floor {
+                    return Err(refused());
+                }
+                continue;
+            }
+            if breaks_at_joint(&mut value, &joints, tol, m.order, lo, hi)? {
+                return Err(refused());
+            }
+            let mut coarse = false;
+            for j in [m.span.checked_sub(1), m.span.checked_add(1)]
+                .into_iter()
+                .flatten()
+            {
+                if mesh.spans.get(j).is_some_and(|sp| sp.level < last) {
+                    coarse = true;
+                    if let Some(c) = cut.get_mut(j) {
+                        *c = true;
+                    }
+                }
+            }
+            if coarse {
+                continue;
+            }
+            let mut length = 0.0;
+            let mut prev: Option<[f64; 4]> = None;
+            for x in [lo, lo + w * 0.25, lo + w * 0.75, hi] {
+                let p = value(x)?.get(m.order).copied().unwrap_or([0.0; 4]);
+                if let Some(q) = prev {
+                    length += gap4(p, q);
+                }
+                prev = Some(p);
+            }
+            if length / 2.0 * kink <= t || floor {
+                return Err(refused());
+            }
+        }
+        mesh.split(&cut)?;
+        mesh.grade(&corners)?;
+        if mesh.spans.len() > MAX_SPANS {
+            return Err(refused());
+        }
     }
+    Err(refused())
 }
 
 /// The angle (radians) within which a cross curve must leave a held face tangent, and its
 /// tangent must leave the face (the pin's `TANGENT_TOL`).
-const TANGENT_TOL: f64 = 0.0175;
+pub(super) const TANGENT_TOL: f64 = 0.0175;
 /// The share of the face's normal curvature (or of `1 / size`, the larger) within which a
 /// cross curve must follow it at a G2 edge (the pin's `CURVATURE_TOL`).
 const CURVATURE_TOL: f64 = 0.02;
+
+/// The fitted derivative fields across a held end of a network (one for G1, two for G2) and
+/// the tolerance the first met, for each end; `None` for an end not held.
+pub(super) type Fields = [Option<(Vec<NurbsCurve<4>>, f64)>; 2];
 
 /// The held edges of a network (row `PT37d`, the pin's `network_surface` with an
 /// `EndCondition` on the first or last u-curve and cross curves): `us` and `vs` the homogeneous
 /// curves on `[0, 1]` that the surface is blended from, crossing at `u_at` and `v_at`, `size`
 /// the network's size. For each held end, the fits of the homogeneous derivatives across it
 /// (one for G1, two for G2), whose values at the crossings are the cross curves' own up to
-/// their part along the face's normal (module docs of `gordon`, "Held"); `None` for an end not
-/// held.
+/// their part along the face's normal (module docs of `gordon`, "Held"), with the tolerance
+/// the first derivative's fit met; `None` for an end not held. `first` numbers the curves for
+/// the refusals: `us[k]` is curve `first[0] + k`, `vs[l]` curve `first[1] + l` (the v-curves
+/// count after the u-curves, whichever family is held).
 ///
 /// # Errors
 ///
-/// As [`loft_curves_across`]'s held curves, the cross curves counted after the `us`:
+/// As [`loft_curves_across`]'s held curves, the cross curves numbered by `first`:
 /// [`PatchRefusal::CrossNotTangent`], [`PatchRefusal::TurnsBack`] and
 /// [`PatchRefusal::CrossCurvature`] where a cross curve does not leave the face tangent, turns
 /// back over it, or does not follow its curvature.
@@ -611,11 +1089,14 @@ pub(super) fn network_holds(
     u_at: &[f64],
     v_at: &[f64],
     across: &[Option<AcrossFace<'_>>; 2],
+    places: &[Vec<Option<Place>>; 2],
+    first: [usize; 2],
     size: f64,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<[Option<Vec<NurbsCurve<4>>>; 2], PatchError> {
+) -> Result<Fields, PatchError> {
     let m = us.len();
+    let [own, cross_first] = first;
     let p = CROSS_DEGREE.min(vs.len().saturating_sub(1)).max(1);
     let mut out = [None, None];
     for ((end, a), slot) in across.iter().enumerate().zip(&mut out) {
@@ -632,8 +1113,9 @@ pub(super) fn network_holds(
             neighbour,
             end,
             gap: (vk - vn).abs().max(1e-12),
-            face: FaceAlong::new(a, k)?,
+            face: FaceAlong::new(a, own + k)?,
             second: a.order == EndOrder::G2,
+            strength: a.strength,
             fix: None,
         };
         let side = if end == 0 {
@@ -643,9 +1125,10 @@ pub(super) fn network_holds(
         };
         let mut near = None;
         let mut rows: Vec<[f64; 6]> = Vec::with_capacity(vs.len());
+        let place = |l: usize| places.get(end).and_then(|p| p.get(l)).copied().flatten();
         for (l, (cross, &x)) in vs.iter().zip(u_at).enumerate() {
             let nat = h.natural(x, &mut near, budget, stop)?;
-            let row = crossing(&h, &nat, cross, vk, side, m + l, size)?;
+            let row = crossing(&h, &nat, cross, place(l), vk, side, cross_first + l, size)?;
             rows.push(row);
         }
         let fix = fit::interpolate(&rows, u_at, p, &End::Point, &End::Point)
@@ -667,9 +1150,62 @@ pub(super) fn network_holds(
         base.sort_by(f64::total_cmp);
         base.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
         h.fix = Some(fix);
-        *slot = Some(fit_across(&h, &base, k, budget, stop)?);
+        *slot = Some(fit_across(&h, &base, own + k, budget, stop)?);
     }
     Ok(out)
+}
+
+/// The corner where held curve `curve` (numbered `ids[0]`, held against `a`) meets held
+/// curve `other` (numbered `ids[1]`, held against `b`) at its parameter `x`: refused as
+/// [`PatchRefusal::CreasedCorner`] where the two faces' tangent planes there are more than
+/// [`TANGENT_TOL`] apart, whichever way each normal points (the pin's check in `construct`,
+/// #23840). `ids` are `[u-curve, v-curve]` when `curve` is a u-curve.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn creased_corner(
+    curve: &NurbsCurve<4>,
+    x: f64,
+    other: &NurbsCurve<4>,
+    y: f64,
+    faces: [&AcrossFace<'_>; 2],
+    ids: [usize; 2],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(), PatchError> {
+    let mut normals = [Vec3::new(0.0, 0.0, 0.0); 2];
+    for ((c, t), (face, (id, n))) in [(curve, x), (other, y)]
+        .into_iter()
+        .zip(faces.into_iter().zip(ids.into_iter().zip(&mut normals)))
+    {
+        let side = if t >= 1.0 {
+            Approach::Below
+        } else {
+            Approach::Above
+        };
+        let [h, dh] = c.derivs::<2>(t, side).map_err(PatchError::Compatible)?;
+        let w = h[3];
+        if !(w.is_finite() && w > 0.0) {
+            return Err(defect("a curve's weight"));
+        }
+        let p = Point3::new(h[0] / w, h[1] / w, h[2] / w);
+        let tangent = Vec3::new(
+            dh[0] * w - h[0] * dh[3],
+            dh[1] * w - h[1] * dh[3],
+            dh[2] * w - h[2] * dh[3],
+        );
+        *n = FaceAlong::new(face, id)?
+            .frame(p, tangent, None, budget, stop)?
+            .n;
+    }
+    let [nu, nv] = normals;
+    let sin = nu.cross(nv).length().clamp(0.0, 1.0);
+    if sin > scx_num::fmath::sin(TANGENT_TOL) {
+        return Err(PatchError::Refused(PatchRefusal::CreasedCorner {
+            u: ids[0],
+            v: ids[1],
+            degrees: scx_num::fmath::asin(sin).to_degrees(),
+        }));
+    }
+    Ok(())
 }
 
 /// The interior knots of `kv`.
@@ -681,6 +1217,12 @@ fn inner_knots(kv: &KnotVector) -> impl Iterator<Item = f64> + '_ {
         .filter(move |&t| t > lo && t < hi)
 }
 
+/// A cross curve's placement at its end on a held curve whose strength is not 1: the
+/// derivatives `[phi', phi'']` of its placement at that strength and at strength 1
+/// (`super::monotone`). The G2 check reads the cross curve on its strength-1 placement (the
+/// pin's `Placement::ders_at_one`), so what it accepts does not depend on the strength.
+pub(super) type Place = [[f64; 2]; 2];
+
 /// The corrections' data at one crossing (the pin's checks of a cross curve against the face):
 /// the cross curve `cross` at its end `v` (`side`) leaves the face tangent, out of it, and for
 /// G2 with the face's normal curvature; its `a`, `c` less the natural ones, its `kb`, `kt`, and
@@ -689,6 +1231,7 @@ fn crossing(
     h: &Held<'_, '_>,
     nat: &Natural<'_>,
     cross: &NurbsCurve<4>,
+    place: Option<Place>,
     v: f64,
     side: Approach,
     curve: usize,
@@ -727,7 +1270,18 @@ fn crossing(
                 })
             })?
             .along;
-        let got = d2.dot(f.n) / (len * len);
+        // On its strength-1 placement: with `D_s` and `D_ss` the cross curve's own derivatives,
+        // `d1 = D_s phi'`, `d2 = D_ss phi'^2 + D_s phi''` at either strength.
+        let (c1, c2) = match place {
+            Some([[s1, s2], [o1, o2]]) => {
+                let ds = d1 * (1.0 / s1);
+                let dss = (d2 - ds * s2) * (1.0 / (s1 * s1));
+                (ds * o1, dss * (o1 * o1) + ds * o2)
+            }
+            None => (d1, d2),
+        };
+        let len1 = c1.length();
+        let got = c2.dot(f.n) / (len1 * len1);
         let scale = want.abs().max(1.0 / size.max(1e-9));
         let off = (got - want).abs();
         if off.is_nan() || off > CURVATURE_TOL * scale {
@@ -737,4 +1291,123 @@ fn crossing(
         kt = d2.dot(f.t);
     }
     Ok([a - nat.a, c - nat.c, kb, kt, dg[3], ddg[3]])
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::float_cmp)]
+mod mesh_tests {
+    use super::*;
+
+    fn widths(m: &Mesh<'_>) -> Vec<f64> {
+        m.spans.iter().map(|s| m.width(*s).unwrap()).collect()
+    }
+
+    #[test]
+    fn an_unrefined_mesh_has_the_equal_cuts_bit_for_bit() {
+        let base = [0.0, 0.3, 1.0];
+        let m = Mesh::new(&base, 4).unwrap();
+        let got = m.breaks().unwrap();
+        let mut want = Vec::new();
+        for w in base.windows(2) {
+            for i in 0..4 {
+                want.push(if i == 0 {
+                    w[0]
+                } else {
+                    w[0] + (w[1] - w[0]) * f64::from(i) / 4.0
+                });
+            }
+        }
+        want.push(1.0);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_split_keeps_every_break_and_halves_the_span() {
+        let base = [0.0, 1.0];
+        let mut m = Mesh::new(&base, 8).unwrap();
+        let before = m.breaks().unwrap();
+        let mut cut = vec![false; 8];
+        cut[3] = true;
+        m.split(&cut).unwrap();
+        let after = m.breaks().unwrap();
+        assert_eq!(after.len(), before.len() + 1);
+        for b in &before {
+            assert!(after.contains(b), "{b} lost");
+        }
+        assert!(after.contains(&(3.5 / 8.0)));
+    }
+
+    #[test]
+    fn grading_leaves_neighbours_within_a_factor_two() {
+        let base = [0.0, 1.0];
+        let mut m = Mesh::new(&base, 8).unwrap();
+        // span 3 to level 3: an eighth of its width
+        for _ in 0..3 {
+            let cut: Vec<bool> = m.spans.iter().map(|s| s.index >> s.level == 3).collect();
+            m.split(&cut).unwrap();
+        }
+        m.grade(&[]).unwrap();
+        let w = widths(&m);
+        for p in w.windows(2) {
+            assert!(p[0] <= 2.0 * p[1] && p[1] <= 2.0 * p[0], "{w:?}");
+        }
+        // the far spans keep the start width
+        assert_eq!(*w.last().unwrap(), 1.0 / 8.0);
+    }
+
+    #[test]
+    fn grading_crosses_neither_a_corner_nor_the_start_mesh() {
+        // 1:9 intervals: the start mesh is not graded between them
+        let base = [0.0, 0.1, 1.0];
+        let mut m = Mesh::new(&base, 4).unwrap();
+        m.grade(&[]).unwrap();
+        assert_eq!(m.spans.len(), 8);
+        // the span left of the break at 0.5 refined twice; a corner there stops the grading
+        let base = [0.0, 1.0];
+        let mut m = Mesh::new(&base, 8).unwrap();
+        for _ in 0..2 {
+            let cut: Vec<bool> = m.spans.iter().map(|s| s.index >> s.level == 3).collect();
+            m.split(&cut).unwrap();
+        }
+        let mut cornered = Mesh {
+            base: &base,
+            m0: m.m0,
+            spans: m.spans.clone(),
+        };
+        cornered.grade(&[0.5]).unwrap();
+        let w = widths(&cornered);
+        let at = cornered
+            .breaks()
+            .unwrap()
+            .iter()
+            .position(|b| *b == 0.5)
+            .unwrap();
+        assert_eq!(w[at], 1.0 / 8.0, "{w:?}");
+        m.grade(&[]).unwrap();
+        let w = widths(&m);
+        let at = m.breaks().unwrap().iter().position(|b| *b == 0.5).unwrap();
+        assert!(w[at] < 1.0 / 8.0, "{w:?}");
+    }
+
+    #[test]
+    fn a_field_breaks_where_it_jumps_and_not_where_it_turns_smoothly() {
+        let tol = [1e-6, 1e-6];
+        let mut jump = |x: f64| -> Result<[[f64; 4]; 2], PatchError> {
+            let y = if x < 0.5 { x } else { x + 0.1 };
+            Ok([[y, 0.0, 0.0, 0.0], [0.0; 4]])
+        };
+        let joints = [0.5];
+        let b = breaks_at(&mut jump, &joints, tol, 0.5, [0.1, 0.1]).unwrap();
+        assert_eq!(b, [true, false]);
+        let mut smooth = |x: f64| -> Result<[[f64; 4]; 2], PatchError> {
+            Ok([[x * x, 0.0, 0.0, 1.0], [0.0; 4]])
+        };
+        let b = breaks_at(&mut smooth, &joints, tol, 0.5, [0.1, 0.1]).unwrap();
+        assert_eq!(b, [false, false]);
+        // a joint at the end has no side there
+        let b = breaks_at(&mut jump, &[0.0], tol, 0.0, [0.1, 0.1]).unwrap();
+        assert_eq!(b, [false, false]);
+        assert!(breaks_at_joint(&mut jump, &joints, tol, 0, 0.25, 0.5).unwrap());
+        assert!(!breaks_at_joint(&mut jump, &joints, tol, 0, 0.0, 0.25).unwrap());
+    }
 }

@@ -5,7 +5,7 @@
 //! check and to equal record bytes on a second run; a spiric section refused by name.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-mod common;
+use crate::common;
 
 use core::f64::consts::PI;
 use scx_brep::op::PlainCx;

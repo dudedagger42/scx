@@ -310,8 +310,8 @@ struct Hit {
     foot: Foot,
 }
 
-/// The nearest point of `section` (on `[0, 1]`) to `p`.
-fn nearest(
+/// The nearest point of `section` to `p`.
+pub(super) fn nearest(
     section: &Curve,
     p: Point3,
     budget: &mut Budget,

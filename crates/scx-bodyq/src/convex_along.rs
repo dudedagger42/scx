@@ -135,6 +135,8 @@ pub fn convex_along(
         return Err(BodyqError::Refused(BodyqRefusal::Tolerance));
     }
     let run = Edge::of(body, edge)?;
+    // its normals are read from the faces' fields: a face read through its use is refused
+    run.faces.fields()?;
     let e = body
         .edge(edge)
         .ok_or(BodyqError::Refused(BodyqRefusal::NoEntity {

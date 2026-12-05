@@ -4,7 +4,7 @@
 //! tests (this crate sits below it).
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-mod common;
+use crate::common;
 
 use core::f64::consts::PI;
 use scx_brep::op::PlainCx;
@@ -407,9 +407,10 @@ fn a_concave_ring_between_a_plate_and_a_ball_is_removed_back_to_the_sharp_join()
 }
 
 #[test]
-fn a_nurbs_face_that_samples_agree_with_a_round_is_not_identified() {
-    // The cube's round, its surface as the exact rational NURBS: a round is read from the
-    // definition or the analytic kind, never by sampling.
+fn a_lone_nurbs_round_has_no_rails() {
+    // The cube's round, its surface as the exact rational NURBS, as a sheet: the pin's
+    // sampled test reads a NURBS round only between the two faces it is tangent to, and a
+    // lone face has none.
     let m = rounded_cube(2.0);
     let round = m.faces.walls[0][2];
     let scx_surface::Surface::Cylinder(c) = m.body.face(round).unwrap().surface() else {
@@ -425,5 +426,5 @@ fn a_nurbs_face_that_samples_agree_with_a_round_is_not_identified() {
         &mut PlainCx::new().cx(&doc()),
     )
     .unwrap();
-    assert_eq!(why(&sheet.body, sheet.faces), NotAFillet::Kind);
+    assert_eq!(why(&sheet.body, sheet.faces), NotAFillet::NoRails);
 }

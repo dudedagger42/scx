@@ -1,6 +1,8 @@
 // Written for solidcorex. Apache-2.0.
-//! Planar faces whose edges' polylines do not bound a region though the edges do, mended on the
-//! polylines alone, after a face was refused and before any is meshed again.
+//! Faces whose edges' polylines do not bound a region though the edges do, mended on the
+//! polylines alone, after a face was refused and before any is meshed again. A plane's
+//! boundary is placed in its frame, any other face's by its pcurves, as each face's own
+//! boundary is.
 //!
 //! Each edge is sampled to its own chord, apart from the others of its face. Two faults come of
 //! it:
@@ -8,14 +10,23 @@
 //! - **A near miss.** Two curves run closer than their chords sag, and the chords cross. Both
 //!   segments are cut on their curves at the crossing (the pin's `untangle`), at most
 //!   [`MEND_ROUNDS`] times over. A pair is cut only where the two pieces of curve are proved
-//!   at least the body's zone apart ([`Curve::proved_apart`]): edges that cross stay refused,
-//!   however fine their chords.
+//!   at least the body's zone apart ([`Curve::proved_apart`]): edges that meet are pinched (a
+//!   planar face) or refused, however fine their chords.
 //! - **A spike of no width.** One straight edge runs back along another, its end vertex inside
 //!   the other, which has no point there. The vertex goes into the other's polyline, so every
 //!   face on that edge has it, and the shared run is two sides that bound nothing between them.
 //!   Only a vertex proved within the zone of the edge is put in, its distance is added to the
 //!   polyline's chord, and only where the two runs are then one segment, once each way round
 //!   the face: edges that only touch stay refused.
+//! - **A touch.** On a planar face, two curves that meet where their chords cross (not proved
+//!   apart) share the boundary node nearest the crossing chord, within the spec's chord of it
+//!   (the pin's `snap_touches`): the boundary passes it twice. A node whose pinch would turn
+//!   part of its loop inside out by more than the chord is not put in, so edges that cross at
+//!   an angle stay refused. A curved face has no pinch: its node, off the surface, would have
+//!   the faces on that edge meet otherwise than along it.
+//! - **A sample on a chord.** A sample of one curve (not a vertex) lies on another's chord,
+//!   strictly inside it, though the chords do not cross: the chord is cut on its curve at the
+//!   sample's projection (the pin's `tangle::events`, its end events).
 //!
 //! What a face needs is read from the polylines of one round and put in for all faces at once,
 //! so neither the faces' order nor the edges' changes it. A face with anything else amiss is
@@ -24,7 +35,7 @@
 use core::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use scx_brep::{Brep, EdgeShape, Face, FaceId};
+use scx_brep::{Brep, EdgeShape, Face, FaceId, UseGeom};
 use scx_curve::Curve;
 use scx_num::budget::Stop;
 use scx_num::extent1d::Extent1d;
@@ -33,18 +44,50 @@ use scx_num::interval::Ivl;
 use scx_num::predicates::orient2d;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::Point3;
+use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
 use scx_surface::{Plane, Surface};
 
 use crate::error::{TessDefect, TessError};
 use crate::mesh::Mesh;
+use crate::spec::TessSpec;
 
 /// The most rounds of cuts at crossings (the pin's `MAX_UNTANGLE`).
 const MEND_ROUNDS: usize = 16;
 
 /// The most steps to a common point of two curves whose chords cross.
 const MEET_STEPS: usize = 5;
+
+/// How near a face's edges are taken to run: within the body's `zone` they meet; and within
+/// the `chord` of the spec one's chord may take a node of another where the two meet, `None`
+/// where none is put in.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reach {
+    pub(crate) zone: Length,
+    pub(crate) chord: Option<f64>,
+}
+
+impl Reach {
+    /// The reach on `face`. A pinch on a curved face is not made: its node, off the face's
+    /// surface, has the faces on that edge meet along it otherwise than the edge (a wrong
+    /// round's rail, refused).
+    fn on(self, face: Face<'_>) -> Self {
+        match plane_of(face) {
+            Some(_) => self,
+            None => Self {
+                chord: None,
+                ..self
+            },
+        }
+    }
+
+    pub(crate) fn of(spec: &TessSpec) -> Self {
+        Self {
+            zone: spec.resolution().zone(),
+            chord: Some(spec.chord().mm()),
+        }
+    }
+}
 
 /// A point to put inside a segment of an edge's polyline.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,7 +123,13 @@ struct Side<'b> {
     curve: &'b Curve,
     /// The curve's parameters at its ends.
     over: [f64; 2],
+    /// Its loop, and the place in that loop's [`Ring`] of the end the face runs it from.
+    ring: usize,
+    from: usize,
 }
+
+/// A face loop's nodes as the face runs them: each node's mesh index and place in the plane.
+type Ring = Vec<(u32, Point2)>;
 
 impl Side<'_> {
     fn straight(&self) -> bool {
@@ -100,7 +149,7 @@ impl Side<'_> {
 /// Whether `e` is a refusal [`repair`] may mend: of a planar face, or a crack.
 pub(crate) fn mendable(body: &Brep, e: &TessError) -> bool {
     match faulty(e) {
-        Some(face) => body.face(face).and_then(plane_of).is_some(),
+        Some(face) => body.face(face).is_some(),
         None => matches!(e, TessError::Defect(TessDefect::Crack { .. })),
     }
 }
@@ -127,7 +176,7 @@ fn plane_of(face: Face<'_>) -> Option<&Plane> {
 /// has no fault left that is known.
 pub(crate) fn repair(
     body: &Brep,
-    zone: Length,
+    reach: Reach,
     ids: &[FaceId],
     must: Option<FaceId>,
     on: &mut (Mesh, Vec<Vec<f64>>),
@@ -144,7 +193,7 @@ pub(crate) fn repair(
         let rest = look.iter().copied().filter(|f| Some(*f) != first);
         for id in first.into_iter().chain(rest) {
             stop.check()?;
-            match found(body, zone, id, on, line_of, stop)? {
+            match found(body, reach, id, on, line_of, stop)? {
                 // The refused face's fault is not one of these.
                 Some(found) if round == 0 && must == Some(id) && found.is_empty() => {
                     return Ok(false);
@@ -179,7 +228,7 @@ pub(crate) fn repair(
 /// face would mesh one.
 pub(crate) fn hopeful(
     body: &Brep,
-    zone: Length,
+    reach: Reach,
     mut faces: impl Iterator<Item = FaceId>,
     on: &(Mesh, Vec<Vec<f64>>),
     line_of: &[usize],
@@ -190,7 +239,7 @@ pub(crate) fn hopeful(
             return Ok(true);
         }
         stop.check()?;
-        let found = found(body, zone, id, on, line_of, stop)?;
+        let found = found(body, reach, id, on, line_of, stop)?;
         Ok(found.is_some_and(|cuts| !cuts.is_empty()))
     })
 }
@@ -199,32 +248,38 @@ pub(crate) fn hopeful(
 /// surface none is looked for.
 fn found(
     body: &Brep,
-    zone: Length,
+    reach: Reach,
     id: FaceId,
     on: &(Mesh, Vec<Vec<f64>>),
     line_of: &[usize],
     stop: &Stop,
 ) -> Result<Option<Vec<Cut>>, TessError> {
-    let Some((face, plane)) = body.face(id).and_then(|f| Some((f, plane_of(f)?))) else {
+    let Some(face) = body.face(id) else {
         return Ok(Some(Vec::new()));
     };
-    segments(body, on, line_of, face, plane).map_or(Ok(None), |s| {
-        faults(&s, &on.0, body.vertices().len(), zone, stop)
+    let reach = reach.on(face);
+    segments(body, on, line_of, face).map_or(Ok(None), |(s, rings)| {
+        faults(&s, &rings, &on.0, body.vertices().len(), reach, stop)
     })
 }
 
-/// The planar `face`'s boundary, or `None` where a polyline is missing.
+/// `face`'s boundary and its loops' [`Ring`]s, or `None` where a polyline is missing. A
+/// plane's places are its frame's; any other face's, its pcurves' at the samples'
+/// parameters, as the face's own boundary is placed ([`crate::curved::gather`]).
 fn segments<'b>(
     body: &'b Brep,
     (wire, params): &(Mesh, Vec<Vec<f64>>),
     line_of: &[usize],
     face: Face<'b>,
-    plane: &Plane,
-) -> Option<Vec<Side<'b>>> {
-    let frame = plane.frame();
-    let (o, x, y) = (frame.origin(), frame.x().as_vec(), frame.y().as_vec());
+) -> Option<(Vec<Side<'b>>, Vec<Ring>)> {
+    let frame = plane_of(face).map(|plane| {
+        let f = plane.frame();
+        (f.origin(), f.x().as_vec(), f.y().as_vec())
+    });
     let mut out = Vec::new();
-    for lp in face.loops() {
+    let mut rings = Vec::new();
+    for (ring, lp) in face.loops().enumerate() {
+        let mut nodes: Ring = Vec::new();
         for u in lp.uses() {
             let edge = u.edge().id();
             let line = *line_of.get(edge.index())?;
@@ -238,11 +293,28 @@ fn segments<'b>(
             let ts = core::iter::once(interval.min())
                 .chain(inner.iter().copied())
                 .chain(core::iter::once(interval.max()));
+            // The polyline's segments, each from the node at its place in `nodes`: the face
+            // runs a reversed use from its last node.
+            let (base, n) = (nodes.len(), points.len() - 1);
+            let from_of = |segment: usize| match u.sense() {
+                Sense::Forward => base + segment,
+                Sense::Reversed => base + n - 1 - segment,
+            };
+            let place = |i: u32, t: f64| -> Option<Point2> {
+                match (frame, u.geom()) {
+                    // As a planar face's own boundary is placed ([`crate::face`]).
+                    (Some((o, x, y)), _) => {
+                        let d = *wire.positions.get(i as usize)? - o;
+                        Some(Point2::new(d.dot(x), d.dot(y)))
+                    }
+                    (None, UseGeom::Pcurve { curve, .. }) => Some(curve.point(t)),
+                    (None, UseGeom::Point(p)) => Some(*p),
+                }
+            };
+            let mut placed = Vec::with_capacity(points.len());
             let mut last: Option<(u32, Point2, f64)> = None;
             for (segment, (&i, t)) in points.iter().zip(ts).enumerate() {
-                // As the face's own boundary is placed ([`crate::face`]).
-                let d = *wire.positions.get(i as usize)? - o;
-                let here = (i, Point2::new(d.dot(x), d.dot(y)), t);
+                let here = (i, place(i, t)?, t);
                 if let Some(from) = last {
                     out.push(Side {
                         line,
@@ -252,26 +324,52 @@ fn segments<'b>(
                         sense: u.sense(),
                         curve,
                         over: [from.2, here.2],
+                        ring,
+                        from: from_of(segment - 1),
                     });
                 }
+                placed.push((here.0, here.1));
                 last = Some(here);
             }
+            // Each node but the last, which the next use starts from.
+            match u.sense() {
+                Sense::Forward => nodes.extend(placed.get(..n)?),
+                Sense::Reversed => nodes.extend(placed.get(1..)?.iter().rev()),
+            }
         }
+        rings.push(nodes);
     }
-    Some(out)
+    Some((out, rings))
 }
 
-/// The cuts that mend a face's boundary `s`, none for one with no fault; `None` where one of its
-/// faults has no mend.
+/// The cuts that mend a face's boundary `s` (its loops `rings`), none for one with no fault;
+/// `None` where one of its faults has no mend.
 fn faults(
     s: &[Side<'_>],
+    rings: &[Ring],
     wire: &Mesh,
     vertices: usize,
-    zone: Length,
+    reach: Reach,
     stop: &Stop,
 ) -> Result<Option<Vec<Cut>>, TessError> {
+    let zone = reach.zone;
+    let mut cuts = Vec::new();
+    // Two curves that meet where their chords cross: the chords share a node there instead.
+    let share = |a: &Side<'_>, b: &Side<'_>, cuts: &mut Vec<Cut>| {
+        let Some(chord) = reach.chord else {
+            return false;
+        };
+        let found: Vec<Cut> = [a, b]
+            .into_iter()
+            .filter_map(|on| pinch(on, rings, wire, chord))
+            .collect();
+        let any = !found.is_empty();
+        cuts.extend(found);
+        any
+    };
     let mut crossings = Vec::new();
     let mut inside = Vec::new();
+    let mut touching = Vec::new();
     for [i, j] in close(s, zone.mm()) {
         let (Some(a), Some(b)) = (s.get(i), s.get(j)) else {
             continue;
@@ -292,18 +390,24 @@ fn faults(
         if inside.len() > before {
             continue;
         }
+        touching.extend(nodes_on(a, b, wire, vertices, zone));
         if let Some(at) = crossing(a, b) {
             // One proved to have no mend ends it, before any is proved to have one.
             if near(a, b, at, zone) {
-                return Ok(None);
+                if !share(a, b, &mut cuts) {
+                    return Ok(None);
+                }
+                continue;
             }
             crossings.push((a, b, at));
         }
     }
-    let mut cuts = Vec::new();
     for (a, b, at) in crossings {
         if !apart(a, b, zone, stop)? {
-            return Ok(None);
+            if !share(a, b, &mut cuts) {
+                return Ok(None);
+            }
+            continue;
         }
         // A straight edge is its chord already.
         for (seg, at) in [(a, at[0]), (b, at[1])] {
@@ -315,6 +419,7 @@ fn faults(
             }
         }
     }
+    cuts.extend(touching);
     if !inside.is_empty() {
         inside.sort_by(|a, b| a.1.order(&b.1));
         inside.dedup_by(|a, b| a.1.order(&b.1) == Ordering::Equal);
@@ -324,6 +429,70 @@ fn faults(
         cuts.extend(inside.iter().map(|(_, c)| *c));
     }
     Ok(Some(cuts))
+}
+
+/// How far off the line of a chord, as a fraction of its squared length times [`STRADDLE`], a
+/// point is still on it (the pin's `tangle::on`).
+const ON_LINE: f64 = 1e3;
+
+/// The pin's `tangle::STRADDLE`: the fraction of a chord's squared length, times [`ON_LINE`],
+/// within which a point lies on its line.
+const STRADDLE: f64 = 1e-10;
+
+/// The cuts that part two chords where a sample of one curve (not a vertex of the body: a vertex
+/// on an edge is a touch, not a near miss) lies on the other's chord, strictly inside it, though
+/// the chords do not cross: the chord it lies on is cut on its curve at the sample's projection
+/// (the pin's `tangle::events`, its `end` events). Not where the chords end on one node (they
+/// meet there and nowhere else), run along one line (a seam's two uses), or the sample is within
+/// the zone of the chord's ends in space (a cut there would be a rounding from that node, and
+/// the mesh would weld the two).
+fn nodes_on(a: &Side<'_>, b: &Side<'_>, wire: &Mesh, vertices: usize, zone: Length) -> Vec<Cut> {
+    if a.ends.iter().any(|e| b.ends.contains(e)) {
+        return Vec::new();
+    }
+    let at = |i: u32| wire.positions.get(i as usize).copied();
+    let mut out = Vec::new();
+    for (x, y) in [(a, b), (b, a)] {
+        if along(x.uv, y.uv) {
+            continue;
+        }
+        for (&node, q) in y.ends.iter().zip(y.uv) {
+            if node as usize >= vertices
+                && let Some(f) = on(x.uv, q)
+                && let Some(p) = at(node)
+                && x.ends
+                    .iter()
+                    .all(|&e| at(e).is_some_and(|c| (c - p).length() > zone.mm()))
+                && let Some(cut) = x.cut(f)
+            {
+                out.push(cut);
+            }
+        }
+    }
+    out
+}
+
+/// The fraction along the chord `ab` of the projection of `q`, where `q` lies on the chord,
+/// within [`ON_LINE`] times [`STRADDLE`] of its squared length off its line, strictly between
+/// its ends (the pin's `tangle::on`).
+fn on([a, b]: [Point2; 2], q: Point2) -> Option<f64> {
+    let (d, w) = (b - a, q - a);
+    let len2 = d.x * d.x + d.y * d.y;
+    if len2.partial_cmp(&0.0) != Some(Ordering::Greater) {
+        return None;
+    }
+    let off = (d.x * w.y - d.y * w.x).abs();
+    let along = (d.x * w.x + d.y * w.y) / len2;
+    (off <= ON_LINE * STRADDLE * len2 && 0.0 < along && along < 1.0).then_some(along)
+}
+
+/// Whether both ends of `other` lie on the line of `chord`, within [`on`]'s measure (the pin's
+/// `tangle::along`).
+fn along([a, b]: [Point2; 2], other: [Point2; 2]) -> bool {
+    let d = b - a;
+    let len2 = d.x * d.x + d.y * d.y;
+    let off = |q: Point2| (d.x * (q.y - a.y) - d.y * (q.x - a.x)).abs();
+    len2 > 0.0 && other.iter().all(|q| off(*q) <= ON_LINE * STRADDLE * len2)
 }
 
 /// The pairs of segments whose boxes, grown by `reach`, meet: a sweep in `x`.
@@ -489,6 +658,101 @@ fn runs_back(s: &[Side<'_>], inside: &[(&Side<'_>, Cut)]) -> bool {
     made.iter().all(|[a, b]| back(a) || back(b))
 }
 
+/// The cut putting into the segment `on` the node of the face's loops `rings` nearest its
+/// chord, the pin's `touch`: within `chord` of it, strictly between its ends, not on its edge's
+/// polyline already, and not turning part of its own loop inside out ([`inside_out`]). The two
+/// edges then share the node, and the boundary passes it twice (a pinch) instead of crossing
+/// itself; the node's distance from `on`'s curve is added to the polyline's chord.
+fn pinch(on: &Side<'_>, rings: &[Ring], wire: &Mesh, chord: f64) -> Option<Cut> {
+    let own = &wire.edges.get(on.line)?.points;
+    let at = |i: u32| wire.positions.get(i as usize).copied();
+    let [p, q] = [at(on.ends[0])?, at(on.ends[1])?];
+    let d = q - p;
+    let len2 = d.dot(d);
+    if len2.partial_cmp(&0.0) != Some(Ordering::Greater) {
+        return None;
+    }
+    let mut best: Option<(f64, f64, u32)> = None;
+    for (l, ring) in rings.iter().enumerate() {
+        for (k, &(i, _)) in ring.iter().enumerate() {
+            let c = at(i)?;
+            if own.contains(&i) || c == p || c == q {
+                continue;
+            }
+            let w = c - p;
+            let f = w.dot(d) / len2;
+            let t = on.over[0] + f * (on.over[1] - on.over[0]);
+            let off = d.cross(w).length() / d.length();
+            let inside = |t: f64| on.over[0].min(on.over[1]) < t && t < on.over[0].max(on.over[1]);
+            if !(0.0 < f && f < 1.0 && inside(t) && off <= chord)
+                || best.is_some_and(|(o, _, _)| o <= off)
+            {
+                continue;
+            }
+            if l == on.ring && inside_out(ring, wire, on.from, k, chord) {
+                continue;
+            }
+            best = Some((off, f, i));
+        }
+    }
+    let (_, at, i) = best?;
+    let t = on.over[0] + at * (on.over[1] - on.over[0]);
+    let off = off(on.curve, t, *wire.positions.get(i as usize)?);
+    Some(Cut {
+        line: on.line,
+        segment: on.segment,
+        at,
+        vertex: Some((i, off)),
+    })
+}
+
+/// Whether pinching `ring` at its node `k` and a new node on its chord from node `at` turns
+/// either part inside out by more than `tol`: a part wound in the face's places against the
+/// loop, more than `tol` across in space (twice its area, Newell's, over its length).
+fn inside_out(ring: &Ring, wire: &Mesh, at: usize, k: usize, tol: f64) -> bool {
+    let m = ring.len();
+    if m < 3 {
+        return false;
+    }
+    // Twice the signed area in the face's places, twice the area in space, and the length in
+    // space of the ring's nodes from `from` round to `to`.
+    let part = |from: usize, to: usize| -> (f64, f64, f64) {
+        let ids: Vec<usize> = (0..m)
+            .map(|s| (from + s) % m)
+            .take_while({
+                let mut done = false;
+                move |&i| !core::mem::replace(&mut done, i == to % m)
+            })
+            .collect();
+        let uv: Vec<Point2> = ids
+            .iter()
+            .filter_map(|&i| ring.get(i).map(|r| r.1))
+            .collect();
+        let next = uv.iter().cycle().skip(1);
+        let area = uv
+            .iter()
+            .zip(next)
+            .fold(0.0, |a, (p, q)| a + (p.x * q.y - p.y * q.x));
+        let pts: Vec<Vec3> = ids
+            .iter()
+            .filter_map(|&i| wire.positions.get(ring.get(i)?.0 as usize))
+            .map(|p| *p - Point3::ORIGIN)
+            .collect();
+        let next = pts.iter().cycle().skip(1);
+        let (newell, length) = pts
+            .iter()
+            .zip(next)
+            .fold((Vec3::ZERO, 0.0), |(n, l), (p, q)| {
+                (n + p.cross(*q), l + (*q - *p).length())
+            });
+        (area, newell.length(), length)
+    };
+    let (whole, _, _) = part(0, m - 1);
+    [part(at + 1, k), part(k, at)]
+        .into_iter()
+        .any(|(area, twice, length)| area * whole < 0.0 && twice > tol * length)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -520,7 +784,7 @@ mod tests {
         .unwrap();
         let line_of = lines_of(&b, &on.0);
         let ids: Vec<FaceId> = b.faces().map(Face::id).collect();
-        let zone = spec.resolution().zone();
+        let reach = Reach::of(&spec);
         let mut rounds = 0;
         let idle = |_: &mut (Mesh, Vec<Vec<f64>>), cuts: &[Cut]| {
             assert!(!cuts.is_empty());
@@ -530,27 +794,32 @@ mod tests {
         let must = ids.iter().copied().find(|&id| {
             let face = b.face(id).unwrap();
             plane_of(face)
-                .and_then(|p| segments(&b, &on, &line_of, face, p))
-                .and_then(|s| faults(&s, &on.0, b.vertices().len(), zone, &Stop::new()).unwrap())
+                .and_then(|_| segments(&b, &on, &line_of, face))
+                .and_then(|(s, r)| {
+                    faults(&s, &r, &on.0, b.vertices().len(), reach, &Stop::new()).unwrap()
+                })
                 .is_some_and(|cuts| !cuts.is_empty())
         });
         assert!(must.is_some());
         let (on, l) = (&mut on, &line_of);
-        assert!(!repair(&b, zone, &ids, must, on, l, idle, &Stop::new()).unwrap());
+        assert!(!repair(&b, reach, &ids, must, on, l, idle, &Stop::new()).unwrap());
         assert_eq!(rounds, MEND_ROUNDS);
     }
 
     /// Chords that cross: of edges that cross, a common point is found, so no search for a
     /// distance between them is made and the face has no mend; of edges that do not, none is.
-    /// Either way round.
+    /// Either way round, on planar faces and on the round whose rail crosses an upright, placed
+    /// by its pcurves.
     #[test]
     fn a_crossing_of_edges_is_told_from_one_of_chords() {
+        let rail = include_str!("../tests/data/wrong_rail_crosses_an_upright.txt");
         for (text, cross) in [
             (include_str!("../tests/data/wrong_loops_cross.txt"), true),
             (
                 include_str!("../tests/data/wrong_loop_crosses_itself.txt"),
                 true,
             ),
+            (rail, true),
             (
                 include_str!("../tests/data/rounds_nearer_than_their_chords.txt"),
                 false,
@@ -570,12 +839,20 @@ mod tests {
             .unwrap();
             let line_of = lines_of(&b, &on.0);
             let zone = spec.resolution().zone();
-            let mut seen = 0;
+            let reach = Reach::of(&spec);
+            let (mut seen, mut curved) = (0, 0);
             for face in b.faces() {
-                let Some(plane) = plane_of(face) else {
-                    continue;
-                };
-                let mut s = segments(&b, &on, &line_of, face, plane).unwrap();
+                let (mut s, rings) = segments(&b, &on, &line_of, face).unwrap();
+                // Each side runs from its place in its loop's ring to the next.
+                for g in &s {
+                    let ring = &rings[g.ring];
+                    let [p, q] = match g.sense {
+                        Sense::Forward => g.ends,
+                        Sense::Reversed => [g.ends[1], g.ends[0]],
+                    };
+                    assert_eq!(ring[g.from].0, p);
+                    assert_eq!(ring[(g.from + 1) % ring.len()].0, q);
+                }
                 let before = seen;
                 for [i, j] in close(&s, zone.mm()) {
                     for [i, j] in [[i, j], [j, i]] {
@@ -586,16 +863,160 @@ mod tests {
                         assert_eq!(apart(p, q, zone, &Stop::new()).unwrap(), !cross);
                     }
                 }
+                if plane_of(face).is_none() {
+                    curved += seen - before;
+                }
                 if seen > before {
                     for _ in 0..2 {
                         let n = b.vertices().len();
-                        let cuts = faults(&s, &on.0, n, zone, &Stop::new()).unwrap();
+                        let cuts =
+                            faults(&s, &rings, &on.0, n, reach.on(face), &Stop::new()).unwrap();
                         assert_eq!(cuts.is_none(), cross);
                         s.reverse();
                     }
                 }
             }
             assert!(seen > 0);
+            // The round's crossing is found in its own places.
+            assert_eq!(curved > 0, core::ptr::eq(text, rail), "{curved}");
+        }
+    }
+
+    /// The pin's `tangle::events` end events: a sample of one curve on the chord of another is
+    /// put on that curve, at its projection; not a vertex of the body, a chord it ends, a chord
+    /// along the same line, or a sample within the zone of the chord's end.
+    #[test]
+    fn a_sample_on_another_curves_chord_cuts_it_there() {
+        let line =
+            Curve::Line(scx_curve::Line::new(Point3::ORIGIN, Vec3::new(1.0, 0.0, 0.0)).unwrap());
+        let mut wire = Mesh::default();
+        // Nodes 0 and 1 are vertices of the body; 2.. are samples.
+        for x in [0.0, 2.0, 5.0, 1.0, 1.5, 0.5] {
+            wire.positions.push(Point3::new(x, 0.0, 0.0));
+        }
+        let side = |line_no: usize, ends: [u32; 2], uv: [[f64; 2]; 2]| Side {
+            line: line_no,
+            segment: 0,
+            ends,
+            uv: uv.map(|p| Point2::new(p[0], p[1])),
+            sense: Sense::Forward,
+            curve: &line,
+            over: [0.0, 1.0],
+            ring: 0,
+            from: 0,
+        };
+        let zone = Length::from_mm(1e-3);
+        let a = side(0, [0, 1], [[0.0, 0.0], [2.0, 0.0]]);
+        // Its sample 3 at (1, 0) is on `a`, strictly inside; its other end is off it.
+        let b = side(1, [3, 4], [[1.0, 0.0], [1.5, 1.0]]);
+        let cuts = nodes_on(&a, &b, &wire, 2, zone);
+        assert_eq!(cuts.len(), 1);
+        assert_eq!((cuts[0].line, cuts[0].segment, cuts[0].at), (0, 0, 0.5));
+        assert_eq!(cuts[0].vertex, None);
+        // The same either way round.
+        assert_eq!(nodes_on(&b, &a, &wire, 2, zone), cuts);
+        // A vertex of the body is a touch, not a near miss.
+        assert_eq!(nodes_on(&a, &b, &wire, 4, zone), vec![]);
+        // Chords that end on one node meet there and nowhere else.
+        let c = side(2, [1, 3], [[2.0, 0.0], [1.0, 0.0]]);
+        assert_eq!(nodes_on(&a, &c, &wire, 2, zone), vec![]);
+        // A chord along the same line, as a seam's two uses are.
+        let d = side(3, [5, 4], [[0.5, 0.0], [1.5, 0.0]]);
+        assert_eq!(nodes_on(&a, &d, &wire, 2, zone), vec![]);
+        // Off the line by more than the pin's measure.
+        let off = side(5, [3, 4], [[1.0, 1e-6], [1.5, 1.0]]);
+        assert_eq!(nodes_on(&a, &off, &wire, 2, zone), vec![]);
+        // A sample within the zone of the chord's end in space would be welded to it.
+        let mut near = wire.clone();
+        near.positions[3] = Point3::new(1e-4, 0.0, 0.0);
+        let e = side(4, [3, 4], [[1e-4, 0.0], [1.5, 1.0]]);
+        assert_eq!(nodes_on(&a, &e, &near, 2, zone), vec![]);
+    }
+
+    /// The pin's `inside_out`: a loop that runs out past its chord from `(0, 0)` to `(10, 0)` and
+    /// back to a node below it, pinched there, leaves a part wound against the loop; 2 below
+    /// is a part 16 wide over 18 long, inside out past a chord of 0.05, and 0.01 below one 0.08
+    /// wide over 16, within it. The other part keeps the loop's winding.
+    #[test]
+    fn a_pinch_that_turns_a_part_inside_out_past_the_chord_is_not_made() {
+        let ring = |below: f64, node: f64| -> (Ring, Mesh) {
+            let at = [
+                (0.0, 0.0),
+                (10.0, 0.0),
+                (10.0, -below),
+                (2.0, -node),
+                (2.0, 5.0),
+            ]
+            .into_iter()
+            .chain([(0.0, 5.0)])
+            .map(|(x, y)| Point2::new(x, y));
+            let ring: Ring = (0..).zip(at).collect();
+            let positions = ring
+                .iter()
+                .map(|(_, p)| Point3::new(p.x, p.y, 0.0))
+                .collect();
+            let wire = Mesh {
+                positions,
+                ..Mesh::default()
+            };
+            (ring, wire)
+        };
+        let ((far, far_at), (near, near_at)) = (ring(2.0, 0.1), ring(0.01, 0.001));
+        assert!(inside_out(&far, &far_at, 0, 3, 0.05));
+        assert!(!inside_out(&near, &near_at, 0, 3, 0.05));
+        // Pinched at the loop's own next corner, nothing turns.
+        assert!(!inside_out(&far, &far_at, 0, 2, 0.05));
+    }
+
+    /// The pin's `terminal_touch_keeps_a_strictly_interior_near_end_node`: another loop's node
+    /// on a chord, 2^-20 of the way along from its start, is the one put in, at that fraction,
+    /// whichever way the face runs the loops; within no chord at all, as it is on the chord.
+    #[test]
+    fn a_node_on_a_chord_near_its_end_is_put_in_strictly_inside() {
+        use scx_brep::EdgeId;
+
+        use crate::mesh::EdgePolyline;
+
+        // 2^-20.
+        let f = 1.0 / 1_048_576.0;
+        let at = [(0.0, 0.0), (1.0, 0.0), (1.0, -1.0), (0.0, -1.0)]
+            .into_iter()
+            .chain([(f, 0.0), (f, 1.0), (-1.0, 1.0), (-1.0, 0.0)])
+            .map(|(x, y)| Point2::new(x, y))
+            .collect::<Vec<_>>();
+        let wire = Mesh {
+            positions: at.iter().map(|p| Point3::new(p.x, p.y, 0.0)).collect(),
+            edges: vec![EdgePolyline {
+                edge: EdgeId::from_raw(0),
+                points: vec![0, 1],
+                chord: Length::from_mm(0.0),
+            }],
+            ..Mesh::default()
+        };
+        let line =
+            Curve::Line(scx_curve::Line::new(Point3::ORIGIN, Vec3::new(1.0, 0.0, 0.0)).unwrap());
+        for (sense, order) in [
+            (Sense::Forward, [[0, 1, 2, 3], [4, 5, 6, 7]]),
+            (Sense::Reversed, [[1, 0, 3, 2], [5, 4, 7, 6]]),
+        ] {
+            let rings: Vec<Ring> = order
+                .iter()
+                .map(|r| r.iter().map(|&i| (i, at[i as usize])).collect())
+                .collect();
+            let side = Side {
+                line: 0,
+                segment: 0,
+                ends: [0, 1],
+                uv: [at[0], at[1]],
+                sense,
+                curve: &line,
+                over: [0.0, 1.0],
+                ring: 0,
+                from: 0,
+            };
+            let cut = pinch(&side, &rings, &wire, 0.0).unwrap();
+            assert_eq!((cut.line, cut.segment, cut.at), (0, 0, f));
+            assert_eq!(cut.vertex.map(|v| v.0), Some(4));
         }
     }
 }

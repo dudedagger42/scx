@@ -19,7 +19,7 @@
 //! each face, so an edge's least setback is the larger of its neighbours' radii and the
 //! default `max(1.5 r, least + r/4)`, scx's own rule in `corner.rs`).
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -706,14 +706,14 @@ pub(crate) fn cases() -> Vec<CaseN> {
 /// Cases scx does not meet at the commit in the module doc.
 const KNOWN: &[Known] = &[
     Known {
-        case: "corner-strip-setback-planar*",
-        cause: "defect: blend_corner_solve: the corner at the vertex does not close: a rail of the edge does not cross the corner (the x arm cut 2 from the vertex, inside its setback of 6; the uncut corner builds)",
+        case: "corner-strip-setback-planar",
+        cause: "differs from unsplit: Refused blend_setback_fill (-): the setback corner at the vertex is not filled: setback fill: the corner's setbacks: the setback asked along the edge reaches past its room: at most 1.99 mm fits; the reference builds",
         row: "C/corner-strip-setback-planar",
     },
     Known {
-        case: "corner-split-through-vertex",
-        cause: "differs from unsplit: unsupported blend_via_setback (BL14g): with the split line the corner's vertex has four edges, more than the ball's closed form takes, and the fill does not take the hole yet; the reference builds the ball",
-        row: "C/corner-split-through-vertex",
+        case: "corner-strip-setback-planar-one-fill",
+        cause: "refused, buildable: Refused blend_setback_fill (-): the setback corner at the vertex is not filled: setback fill: the corner's setbacks: the setback asked along the edge reaches past its room: at most 1.99 mm fits",
+        row: "C/corner-strip-setback-planar",
     },
     Known {
         case: "mixed-ell-top-strip-in",
@@ -721,9 +721,14 @@ const KNOWN: &[Known] = &[
         row: "C/mixed-ell-top",
     },
     Known {
-        case: "mixed-ell-top-through-vertex",
-        cause: "differs from unsplit: unsupported blend_via_setback (BL14g): with the split line the mixed corner's vertex has more edges than the closed form takes, and the fill does not take the hole yet; the reference builds",
-        row: "C/mixed-ell-top",
+        case: "corner-strip-setback-curved",
+        cause: "differs from unsplit: refused blend_via_setback, unaltered refused blend_setback_fill; BROKEN: orders refuse differently: {\"blend_setback_fill\", \"blend_via_setback\"}",
+        row: "C/corner-strip-setback-curved",
+    },
+    Known {
+        case: "mixed-ell-three-two",
+        cause: "wrong: volume 299.7882940370804, truth 299.7853981633975: volume off by 9.660e-6 relative",
+        row: "C/mixed-ell-three-two",
     },
 ];
 

@@ -13,7 +13,7 @@
 //!     20, the dog-leg) and no pass through it inside the use (Face 24);
 //!   - each loop is closed in uv, so a seam is an edge and a pole's line is a collapsed
 //!     edge's pcurve, and turns the way its place in the face says;
-//!   - the loops span at most a period in each closed direction.
+//!   - the loops cover no place twice across a period of a closed direction, past the zone.
 //!
 //! Distances add (truth, and the pin's `tau_e + tau_v`): a curve end is within its edge's
 //! reach of the true end and the vertex point within its own reach of the same place, so
@@ -22,6 +22,7 @@
 
 use std::sync::Arc;
 
+use scx_curve::Curve2;
 use scx_num::cert::Recorded;
 use scx_num::domain::{ParamDomain, UvDomain};
 use scx_num::extent1d::Extent1d;
@@ -342,39 +343,56 @@ fn face_check(
         }
         rings.push(ring);
     }
-    for (direction, (d, h)) in [dom.u, dom.v].iter().zip(hull).enumerate() {
-        if let (Some(period), Some(h)) = (d.period(), h)
-            && too_wide(period, h, &rings, direction)
-            && !one_place(surface, &rings, direction, period, h, res)
-        {
-            return Err(GeometryCause::FaceWraps {
-                face: id,
-                direction,
-            });
-        }
+    match wrapped(surface, hull, &rings, res) {
+        Some(direction) => Err(GeometryCause::FaceWraps {
+            face: id,
+            direction,
+        }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// Whether the loops' span past the period in the closed direction `k` is one place: at
-/// every sample, the point that far back along `k` lies within the zone of it. A loop
-/// whose vertex at a seam stands off the seam by less than the zone (a merged point's gap
-/// within the resolution, recorded as exact) spans the period by that much in uv, and
-/// within the zone two places are one. A span past by half the period or more is a wrap
-/// whatever its points (a whole extra turn lands every point on itself).
+/// The first closed direction in which the face of `surface` with the samples `rings`, spanning
+/// `hull`, covers a place twice by more than the zone.
+fn wrapped(
+    surface: &Surface,
+    hull: [Option<(f64, f64)>; 2],
+    rings: &[Vec<Point2>],
+    res: Resolution,
+) -> Option<usize> {
+    let dom = surface.domain();
+    [dom.u, dom.v]
+        .iter()
+        .zip(hull)
+        .enumerate()
+        .find_map(|(k, (d, h))| {
+            let (period, h) = (d.period()?, h?);
+            let over = covered_twice(period, h, rings, k)?;
+            (!one_place(surface, rings, k, period, over, res)).then_some(k)
+        })
+}
+
+/// Whether a stretch `over` wide along the closed direction `k`, covered twice by the face
+/// ([`widest_overlap`]), is one place: at every sample, the point that far back along `k` lies
+/// within the zone of it. A loop whose vertex at a seam stands off the seam by less than the
+/// zone (a merged point's gap within the resolution, recorded as exact) covers the stretch
+/// between them twice, and within the zone two places are one. A stretch of half the period or
+/// more is a wrap whatever its points (a whole extra turn lands every point on itself).
+///
+/// The stretch is what the face covers twice, not the loops' span past a period: a strip wound
+/// round a cylinder spans several periods and covers each place once, and where its two sides
+/// meet across a seam a hair over a period apart, that hair is how far the places are apart
+/// (PF940). The zone is the resolution's, the same for every face.
 fn one_place(
     surface: &Surface,
     rings: &[Vec<Point2>],
     k: usize,
     period: f64,
-    (lo, hi): (f64, f64),
+    over: f64,
     res: Resolution,
 ) -> bool {
-    let over = hi - lo - period;
     let zone = res.zone().mm();
-    // Past by half the period or more is another turn, however close its points.
-    over.is_finite()
-        && over < 0.5 * period
+    over < 0.5 * period
         && rings.iter().flatten().all(|p| {
             let q = if k == 0 {
                 Point2::new(p.x - over, p.y)
@@ -385,107 +403,185 @@ fn one_place(
         })
 }
 
-/// Whether loops whose samples span `(lo, hi)` along the closed direction `k` of period
-/// `period`, and whose rings are `rings`, cover some row more than once: the face wraps.
-fn too_wide(period: f64, (lo, hi): (f64, f64), rings: &[Vec<Point2>], k: usize) -> bool {
-    hi - lo > period * (1.0 + WRAP_SLACK) && widest_row(rings, k) > period * (1.0 + WRAP_SLACK)
+/// The widest stretch the face covers more than once along the closed direction `k` of period
+/// `period`, its loops' samples in `rings` spanning `(lo, hi)`: `None` where that is rounding.
+/// A face spanning no more than a period covers no place twice, and its rows are not read.
+fn covered_twice(
+    period: f64,
+    (lo, hi): (f64, f64),
+    rings: &[Vec<Point2>],
+    k: usize,
+) -> Option<f64> {
+    let slack = period * WRAP_SLACK;
+    (hi - lo > period + slack)
+        .then(|| widest_overlap(rings, k, period))
+        .filter(|over| *over > slack)
 }
 
-/// Per direction of `domain`, whether `loops` (their uses' pcurves; a point use adds its
-/// point, as `use_check` does) wrap there as the check finds it ([`GeometryCause::FaceWraps`]), from the same
-/// samples: for a writer to change only a face the check would refuse.
-pub(crate) fn wraps(domain: UvDomain, loops: &[LoopRecord]) -> [bool; 2] {
-    let mut hull: [Option<(f64, f64)>; 2] = [None, None];
-    let rings: Vec<Vec<Point2>> = loops
-        .iter()
-        .map(|l| {
-            let mut ring = Vec::with_capacity(l.uses.len() * SEGMENTS);
-            for u in &l.uses {
-                let uvs = match &u.geom {
-                    UseGeom::Point(p) => {
-                        ring.push(*p);
-                        continue;
-                    }
-                    UseGeom::Pcurve { curve, interval } => {
-                        params(*interval).map(|t| curve.point(t))
-                    }
-                };
-                match u.sense {
-                    Sense::Forward => ring.extend(uvs.iter().take(SEGMENTS)),
-                    Sense::Reversed => ring.extend(uvs.iter().rev().take(SEGMENTS)),
+/// The first of a pcurve's samples `uvs` that is [`JUMP`] of a period or more from the one
+/// before it, in a closed direction of `domain`.
+fn jump(domain: UvDomain, uvs: &[Point2; SEGMENTS + 1]) -> Option<usize> {
+    let far = |d: &ParamDomain, delta: f64| d.period().is_some_and(|p| delta.abs() >= JUMP * p);
+    uvs.windows(2)
+        .position(|w| matches!(w, [a, b] if far(&domain.u, b.x - a.x) || far(&domain.v, b.y - a.y)))
+        .map(|k| k + 1)
+}
+
+/// Whether the check would find a jump ([`GeometryCause::PeriodJump`]) in the pcurve `curve`
+/// over `interval`, from the same samples: one of more turns than they can follow.
+pub(crate) fn jumps(domain: UvDomain, curve: &Curve2, interval: Extent1d) -> bool {
+    jump(domain, &params(interval).map(|t| curve.point(t))).is_some()
+}
+
+/// Per direction of `domain`, whether the samples of `loops` (their uses' pcurves; a point use
+/// adds its point, as `use_check` does) span more than a period there. Only such a face can
+/// cover a place twice ([`covered_twice`]): for a writer to leave the others as they are.
+pub(crate) fn past_a_period(domain: UvDomain, loops: &[LoopRecord]) -> [bool; 2] {
+    let mut hull = [(f64::INFINITY, f64::NEG_INFINITY); 2];
+    let mut take = |p: Point2| {
+        for ((lo, hi), x) in hull.iter_mut().zip([p.x, p.y]) {
+            (*lo, *hi) = (lo.min(x), hi.max(x));
+        }
+    };
+    for u in loops.iter().flat_map(|l| &l.uses) {
+        match &u.geom {
+            UseGeom::Point(p) => take(*p),
+            UseGeom::Pcurve { curve, interval } => {
+                for t in params(*interval) {
+                    take(curve.point(t));
                 }
             }
-            ring
-        })
-        .collect();
-    for uv in rings.iter().flatten() {
-        for (h, x) in hull.iter_mut().zip([uv.x, uv.y]) {
-            *h = Some(h.map_or((x, x), |(lo, hi)| (lo.min(x), hi.max(x))));
         }
     }
-    let mut out = [false; 2];
-    for (k, (d, h)) in [domain.u, domain.v].iter().zip(hull).enumerate() {
-        if let (Some(period), Some(h), Some(o)) = (d.period(), h, out.get_mut(k)) {
-            *o = too_wide(period, h, &rings, k);
-        }
-    }
-    out
+    let [u, v] = hull;
+    [(domain.u, u), (domain.v, v)].map(|(d, (lo, hi))| {
+        d.period()
+            .is_some_and(|period| hi - lo > period + period * WRAP_SLACK)
+    })
 }
 
-/// The widest the face is along the closed direction `k` (`0` for `u`) at any one value
-/// of the other: the length of the row inside its loops, each loop a closed polygon of its
-/// samples (`closure` holds them closed in uv). A face whose loops' hull spans more than a
-/// period may still cover each row once: a seam sheared along the face (a cylinder's seam
-/// twisted to a helix) makes its strip a parallelogram, a period wide in every row. It
-/// overlaps itself only where a row is wider than a period.
+/// The widest stretch the face covers more than once along the closed direction `k` (`0` for
+/// `u`) of period `period`, at any one value of the other: each loop a closed polygon of its
+/// samples (`closure` holds them closed in uv), places a period apart one place. A face whose
+/// loops span more than a period may still cover each place once: a seam sheared along the
+/// face (a cylinder's seam twisted to a helix) makes its strip a parallelogram, a period wide
+/// in every row. And one no row of which is a period wide may cover a place twice: an arch
+/// whose feet stand a period apart.
 ///
-/// The row's length is the signed sum of where the loops' segments cross it (`+` going up
-/// the other direction, `-` going down: a counter-clockwise outer loop's right side less its
-/// left, each hole taking its own width off), linear in the row between two samples' rows,
-/// so its largest is at a sample's row: read at two inner points of each gap and carried
-/// to its ends. Rows within a billionth of the height are taken as one, so no read falls
-/// across a segment flat to rounding.
-fn widest_row(rings: &[Vec<Point2>], k: usize) -> f64 {
+/// Between two samples' rows the loops' sides are straight, so a stretch's width is linear in
+/// the row until two sides cross at one place. Its largest is at an end of the gap or at such a
+/// crossing. Rows within a billionth of the height are taken as one, so no read falls across a
+/// segment flat to rounding. Infinite where a side is not finite.
+fn widest_overlap(rings: &[Vec<Point2>], k: usize, period: f64) -> f64 {
     let split = |p: &Point2| if k == 0 { (p.x, p.y) } else { (p.y, p.x) };
     let mut rows: Vec<f64> = rings.iter().flatten().map(|p| split(p).1).collect();
     rows.sort_by(f64::total_cmp);
-    // Rows nearer than a billionth of the face's height are one: between them lie only
-    // segments flat to rounding (a rim's samples), whose crossings rounding decides.
     let tol = match (rows.first(), rows.last()) {
         (Some(lo), Some(hi)) => (hi - lo) * 1e-9,
         _ => 0.0,
     };
     rows.dedup_by(|b, a| *b - *a <= tol);
-    let sum = |c: f64| -> f64 {
-        let mut s = 0.0;
-        for ring in rings {
-            let n = ring.len();
-            for i in 0..n {
-                let (Some(p), Some(q)) = (ring.get(i), ring.get((i + 1) % n)) else {
-                    continue;
-                };
-                let ((pa, pb), (qa, qb)) = (split(p), split(q));
-                if (pb <= c) != (qb <= c) {
-                    let x = pa + (c - pb) / (qb - pb) * (qa - pa);
-                    s += if qb > pb { x } else { -x };
-                }
-            }
-        }
-        s
-    };
+    let sides: Vec<_> = rings
+        .iter()
+        .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)))
+        .map(|(p, q)| (split(p), split(q)))
+        .collect();
     let mut widest = 0.0_f64;
     for w in rows.windows(2) {
         let &[lo, hi] = w else { continue };
-        let (s1, s2) = (sum(lo + 0.25 * (hi - lo)), sum(lo + 0.75 * (hi - lo)));
-        let step = 0.5 * (s2 - s1);
-        let ends = [(s1 - step).abs(), (s2 + step).abs()];
-        // A row not finite reads as wider than any period.
-        if !ends.iter().all(|e| e.is_finite()) {
+        let mid = lo + 0.5 * (hi - lo);
+        // The sides across the gap, at its ends, and whether the face starts there.
+        let across: Vec<Side> = sides
+            .iter()
+            .filter(|((_, pb), (_, qb))| (*pb <= mid) != (*qb <= mid))
+            .map(|&((pa, pb), (qa, qb))| {
+                let at = |c: f64| pa + (c - pb) / (qb - pb) * (qa - pa);
+                Side {
+                    at: [at(lo), at(hi)],
+                    start: qb < pb,
+                }
+            })
+            .collect();
+        if !across.iter().flat_map(|s| s.at).all(f64::is_finite) {
             return f64::INFINITY;
         }
-        widest = ends.into_iter().fold(widest, f64::max);
+        let mut reads = vec![0.0, 1.0];
+        for (i, a) in across.iter().enumerate() {
+            for b in across.iter().skip(i + 1) {
+                crossings(a, b, period, &mut reads);
+            }
+        }
+        for s in reads {
+            widest = widest.max(overlap_at(&across, s, period));
+        }
     }
     widest
+}
+
+/// A loop's side across the gap between two rows.
+struct Side {
+    /// Where it stands at the gap's first and last row.
+    at: [f64; 2],
+    /// Whether the face lies past it (it runs down) or before it.
+    start: bool,
+}
+
+impl Side {
+    /// Where it stands at the fraction `s` of the gap.
+    fn place(&self, s: f64) -> f64 {
+        let [a, b] = self.at;
+        a + s * (b - a)
+    }
+}
+
+/// The fractions inside the gap at which `a` and `b` stand at one place, whole periods apart.
+fn crossings(a: &Side, b: &Side, period: f64, out: &mut Vec<f64>) {
+    let (d0, d1) = (a.at[0] - b.at[0], a.at[1] - b.at[1]);
+    let (lo, hi) = (d0.min(d1) / period, d0.max(d1) / period);
+    let mut n = lo.ceil();
+    while n <= hi {
+        let s = (n * period - d0) / (d1 - d0);
+        if s > 0.0 && s < 1.0 {
+            out.push(s);
+        }
+        n += 1.0;
+    }
+}
+
+/// The longest stretch covered more than once at the fraction `s` of the gap `sides` cross,
+/// round one period.
+///
+/// How often a place is covered steps up by one past each start and down past each end, and its
+/// mean round the period is the row's width over the period, which gives the count before the
+/// first side. A gap as wide as rounding does not part two stretches: the row is one where the
+/// sides beside it cross, and past it they are one stretch.
+fn overlap_at(sides: &[Side], s: f64, period: f64) -> f64 {
+    let mut steps: Vec<(f64, f64)> = Vec::with_capacity(sides.len());
+    let mut width = 0.0;
+    for x in sides {
+        let (at, step) = (x.place(s), if x.start { 1.0 } else { -1.0 });
+        width -= step * at;
+        steps.push((at.rem_euclid(period), step));
+    }
+    steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Each step counts from its place to the period's end.
+    let stepped: f64 = steps.iter().map(|(at, step)| step * (period - at)).sum();
+    let mut count = ((width - stepped) / period).round();
+    // The stretch open at the period's start joins the one open at its end.
+    let (mut longest, mut run, mut first) = (0.0_f64, 0.0, None);
+    let mut from = 0.0;
+    for (at, step) in steps.into_iter().chain([(period, 0.0)]) {
+        if count.abs() >= 2.0 {
+            run += at - from;
+        } else if at - from > period * WRAP_SLACK {
+            first.get_or_insert(run);
+            longest = longest.max(run);
+            run = 0.0;
+        }
+        count += step;
+        from = at;
+    }
+    longest.max(run + first.unwrap_or(0.0)).min(period)
 }
 
 /// Twice the signed area of the closed polygon `ring`.
@@ -667,21 +763,14 @@ fn use_check(
             }
         }
     }
-    for (k, w) in uvs.windows(2).enumerate() {
-        let [a, b] = w else { continue };
-        for (d, delta) in [dom.u, dom.v].iter().zip([b.x - a.x, b.y - a.y]) {
-            if let Some(period) = d.period()
-                && delta.abs() >= JUMP * period
-            {
-                let (face, edge, sense, at) = cause(ts.get(k + 1).copied().unwrap_or(0.0));
-                return Err(GeometryCause::PeriodJump {
-                    face,
-                    edge,
-                    sense,
-                    at,
-                });
-            }
-        }
+    if let Some(k) = jump(dom, &uvs) {
+        let (face, edge, sense, at) = cause(ts.get(k).copied().unwrap_or(0.0));
+        return Err(GeometryCause::PeriodJump {
+            face,
+            edge,
+            sense,
+            at,
+        });
     }
     if matches!(edge.shape, EdgeShape::Curve { .. }) {
         for &i in poles(surface) {
@@ -712,7 +801,7 @@ fn pole_check(
     surface: &Surface,
     p: Pole,
     tol: f64,
-    curve: &scx_curve::Curve2,
+    curve: &Curve2,
     ts: &[f64; SEGMENTS + 1],
     uvs: &[Point2; SEGMENTS + 1],
     cause: impl Fn(f64) -> (FaceId, EdgeId, Sense, f64),
@@ -958,20 +1047,23 @@ mod tests {
         assert_eq!(oracle(&through), (false, true));
     }
 
+    fn p(u: f64, v: f64) -> Point2 {
+        Point2::new(u, v)
+    }
+
     #[test]
-    fn a_sheared_strip_is_a_period_wide_in_every_row_and_two_turns_are_two() {
+    fn a_sheared_strip_covers_each_place_once_and_two_turns_twice() {
         // A cylinder's wall with its seam twisted to a helix: a parallelogram a period wide,
         // sheared 7.5 along it over a height of 3, its hull wider than the period.
         let period = 4.0 * core::f64::consts::PI;
-        let p = |u: f64, v: f64| Point2::new(u, v);
-        let strip = vec![
-            p(0.0, 0.0),
-            p(period, 0.0),
-            p(period + 7.5, 3.0),
-            p(7.5, 3.0),
-        ];
-        let w = widest_row(&[strip], 0);
-        assert!((w - period).abs() < 1e-12 * period, "{w}");
+        let strip =
+            |w: f64, shear: f64| vec![p(0.0, 0.0), p(w, 0.0), p(w + shear, 3.0), p(shear, 3.0)];
+        let over = |rings: &[Vec<Point2>], k| widest_overlap(rings, k, period);
+        assert!(over(&[strip(period, 7.5)], 0) < 1e-12 * period);
+        // Wound three times round, and the same a thousandth too wide.
+        assert!(over(&[strip(period, 3.0 * period)], 0) < 1e-12 * period);
+        let w = over(&[strip(period + 1e-3, 3.0 * period)], 0);
+        assert!((w - 1e-3).abs() < 1e-12 * period, "{w}");
         // Its rims sampled flat to rounding still read one row each.
         let rim = vec![
             p(0.0, 0.0),
@@ -980,22 +1072,136 @@ mod tests {
             p(period + 7.5, 3.0),
             p(7.5, 3.0),
         ];
-        let w = widest_row(&[rim], 0);
-        assert!((w - period).abs() < 1e-9 * period, "{w}");
-        // Twice round, unsheared: every row two periods wide.
-        let twice = vec![
-            p(0.0, 0.0),
-            p(2.0 * period, 0.0),
-            p(2.0 * period, 3.0),
-            p(0.0, 3.0),
-        ];
-        let w = widest_row(&[twice], 0);
-        assert!((w - 2.0 * period).abs() < 1e-12 * period, "{w}");
-        // A hole takes its width off its rows; the same read across `v` (direction 1).
-        let outer = vec![p(0.0, 0.0), p(3.0, 0.0), p(3.0, period), p(0.0, period)];
-        let hole = vec![p(1.0, 1.0), p(1.0, 2.0), p(2.0, 2.0), p(2.0, 1.0)];
-        let w = widest_row(&[outer, hole], 1);
+        assert!(over(&[rim], 0) < 1e-9 * period);
+        // Once and a quarter round, and twice: a quarter, and the whole period, covered twice.
+        let w = over(&[strip(1.25 * period, 0.0)], 0);
+        assert!((w - 0.25 * period).abs() < 1e-12 * period, "{w}");
+        let w = over(&[strip(2.0 * period, 0.0)], 0);
         assert!((w - period).abs() < 1e-12 * period, "{w}");
+        // The same turned about, as the hole of an unbounded face runs.
+        let mut back = strip(1.25 * period, 0.0);
+        back.reverse();
+        let w = over(&[back], 0);
+        assert!((w - 0.25 * period).abs() < 1e-12 * period, "{w}");
+        // A hole leaves its places to the turn that covers them, wherever its loop stands:
+        // the wall 1.25 round in `v`, the hole over all of the overlap but 0.1 at each end.
+        let outer = vec![
+            p(0.0, 0.0),
+            p(3.0, 0.0),
+            p(3.0, 1.25 * period),
+            p(0.0, 1.25 * period),
+        ];
+        let hole = |at: f64| {
+            let (lo, hi) = (at + 0.1, at + 0.25 * period - 0.1);
+            vec![p(-0.5, lo), p(-0.5, hi), p(3.5, hi), p(3.5, lo)]
+        };
+        for at in [0.0, period] {
+            let w = over(&[outer.clone(), hole(at)], 1);
+            assert!((w - 0.1).abs() < 1e-12 * period, "{w}");
+        }
+    }
+
+    #[test]
+    fn an_arch_whose_feet_stand_a_period_apart_covers_them_twice() {
+        // Legs 0.2 wide rising 2 to an apex: no row is wider than 0.4 of the period 1, and the
+        // feet, a period apart, are one place.
+        let arch = |apart: f64| {
+            let top = 0.5 * apart;
+            vec![
+                p(0.0, 0.0),
+                p(0.2, 0.0),
+                p(top + 0.1, 1.8),
+                p(apart, 0.0),
+                p(apart + 0.2, 0.0),
+                p(top + 0.1, 2.0),
+            ]
+        };
+        let w = widest_overlap(&[arch(1.0)], 0, 1.0);
+        assert!((w - 0.2).abs() < 1e-12, "{w}");
+        // The feet wide of the period by half a leg share half of it; by a leg, they touch.
+        let w = widest_overlap(&[arch(0.9)], 0, 1.0);
+        assert!((w - 0.1).abs() < 1e-12, "{w}");
+        assert!(widest_overlap(&[arch(0.8)], 0, 1.0) < 1e-12);
+        // Feet past the period by 0.25 stand clear, and the legs cross above them: the overlap
+        // is widest between two samples' rows.
+        let w = widest_overlap(&[arch(1.25)], 0, 1.0);
+        assert!(w > 0.1, "{w}");
+    }
+
+    #[test]
+    fn two_stretches_meeting_where_their_sides_cross_are_one() {
+        // Once round the period 1, and over it once more in [0.1, 0.3] and [0.3, 0.6].
+        let side = |at: f64, start| Side {
+            at: [at, at],
+            start,
+        };
+        let sides = |gap: f64| {
+            [
+                side(0.0, true),
+                side(1.0, false),
+                side(0.1, true),
+                side(0.3, false),
+                side(0.3 + gap, true),
+                side(0.6 + gap, false),
+            ]
+        };
+        assert!((overlap_at(&sides(0.0), 0.0, 1.0) - 0.5).abs() < 1e-12);
+        assert!((overlap_at(&sides(0.1), 0.0, 1.0) - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_face_wraps_past_the_zone_however_far_its_strip_winds() {
+        // Strips on a cylinder of radius 2 and 5 high, wound `turns` times as they rise, their
+        // two sides a period and a hair apart: `gap` mm on the wall. The corners stand at whole
+        // quarters, the ends of the wall's rational arcs, where a step in `u` is
+        // `2 sqrt(2) / pi` of it on the wall.
+        let r = 2.0;
+        let round = core::f64::consts::TAU * r;
+        let s = Surface::Cylinder(
+            scx_surface::Cylinder::new(Frame::WORLD, Length::from_mm(r), Sense::Forward).unwrap(),
+        );
+        let period = s.domain().u.period().unwrap();
+        let res = Resolution::default();
+        let zone = res.zone().mm();
+        let speed = 2.0 * core::f64::consts::SQRT_2 * core::f64::consts::FRAC_1_PI;
+        let wraps = |gap: f64, turns: f64| {
+            let (w, shear) = (period * (1.0 + gap / speed / round), turns * period);
+            let strip = vec![p(0.0, 0.0), p(w, 0.0), p(w + shear, 5.0), p(shear, 5.0)];
+            wrapped(
+                &s,
+                [Some((0.0, w + shear)), Some((0.0, 5.0))],
+                &[strip],
+                res,
+            )
+        };
+        for turns in [0.0, 0.25, 1.0, 4.0] {
+            for within in [0.0, 1e-7, 0.5 * zone, 0.99 * zone] {
+                assert_eq!(wraps(within, turns), None, "{within:e} {turns}");
+            }
+            for past in [
+                1.01 * zone,
+                2.0 * zone,
+                1e-3,
+                1.0,
+                0.75 * round,
+                round,
+                2.0 * round,
+            ] {
+                assert_eq!(wraps(past, turns), Some(0), "{past:e} {turns}");
+            }
+        }
+        // An arch on the wall, its feet a period apart.
+        let q = |u: f64, v: f64| p(u * period, v);
+        let arch = vec![
+            q(0.0, 0.0),
+            q(0.2, 0.0),
+            q(0.6, 1.8),
+            q(1.0, 0.0),
+            q(1.2, 0.0),
+            q(0.6, 2.0),
+        ];
+        let hull = [Some((0.0, 1.2 * period)), Some((0.0, 2.0))];
+        assert_eq!(wrapped(&s, hull, &[arch], res), Some(0));
     }
 
     /// A use of edge `e` along `curve` over `[0, 1]`.

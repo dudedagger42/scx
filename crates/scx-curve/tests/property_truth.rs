@@ -1,0 +1,589 @@
+// Written for solidcorex. Apache-2.0.
+//! Curve properties (research 88, curve port slice 5): the zeros of each property and the
+//! extremes of each measure on lines, circles, ellipses and NURBS curves, against closed
+//! forms. Ported from the pin's property tests where it had them (a straight spline's
+//! projected maximum, the projected maximum being a maximum); the rest are new.
+
+#![allow(
+    missing_docs,
+    clippy::pedantic,
+    clippy::indexing_slicing,
+    clippy::float_cmp,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::disallowed_methods
+)]
+
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
+use std::sync::Arc;
+
+use scx_curve::{Circle, Curve, Ellipse, Line, Measure, Property, PropertyError, Zero};
+use scx_num::budget::{Budget, Stop};
+use scx_num::extent1d::Extent1d;
+use scx_num::frame::{Frame, Sense};
+use scx_num::units::Length;
+use scx_num::vector3d::{Point3, UnitVec3, Vec3};
+use scx_nurbs::{KnotVector, NurbsCurve};
+
+fn p(x: f64, y: f64, z: f64) -> Point3 {
+    Point3::new(x, y, z)
+}
+
+fn unit(x: f64, y: f64, z: f64) -> UnitVec3 {
+    Vec3::new(x, y, z).normalized().unwrap()
+}
+
+fn ext(a: f64, b: f64) -> Extent1d {
+    Extent1d::new(a, b).unwrap()
+}
+
+fn xy() -> Frame {
+    Frame::new(
+        p(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap()
+}
+
+fn circle(r: f64) -> Curve {
+    Curve::Circle(Circle::new(xy(), Length::from_mm(r), Sense::Forward).unwrap())
+}
+
+fn ellipse(a: f64, b: f64) -> Curve {
+    Curve::Ellipse(
+        Ellipse::new(xy(), Length::from_mm(a), Length::from_mm(b), Sense::Forward).unwrap(),
+    )
+}
+
+fn line(o: Point3, d: Vec3) -> Curve {
+    Curve::Line(Line::new(o, d).unwrap())
+}
+
+/// The planar S-shaped cubic through (0,0), (1,1), (2,-1), (3,0): symmetric about its
+/// middle, where it inflects.
+fn s_cubic() -> Curve {
+    let n = NurbsCurve::new(
+        KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+        vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [2.0, -1.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ],
+        None,
+    )
+    .unwrap();
+    Curve::Nurbs(Arc::new(n))
+}
+
+fn zeros(c: &Curve, over: Extent1d, prop: Property, tol: f64) -> Vec<Zero> {
+    c.property_zeros(over, prop, tol, &mut Budget::new(1 << 20), &Stop::new())
+        .unwrap()
+}
+
+/// The parameters of the answers, each a proved zero.
+fn at(zs: &[Zero]) -> Vec<f64> {
+    zs.iter()
+        .map(|z| match z {
+            Zero::At(t) => *t,
+            other => panic!("not a proved zero: {other:?} in {zs:?}"),
+        })
+        .collect()
+}
+
+fn close(got: &[f64], want: &[f64], tol: f64) {
+    assert_eq!(got.len(), want.len(), "{got:?} against {want:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!((g - w).abs() <= tol, "{got:?} against {want:?}");
+    }
+}
+
+#[test]
+fn a_circle_crosses_a_plane_twice() {
+    let plane = Property::Plane {
+        origin: p(0.5, 0.0, 0.0),
+        normal: UnitVec3::X,
+    };
+    let zs = zeros(&circle(1.0), ext(0.0, TAU), plane, 1e-9);
+    close(&at(&zs), &[FRAC_PI_3, TAU - FRAC_PI_3], 1e-14);
+}
+
+#[test]
+fn a_plane_touching_a_circle_is_a_short_stretch_within_the_tolerance() {
+    // x = 1 touches the unit circle at t = 0: 1 - cos t is within 1e-10 for |t| up to about
+    // sqrt(2e-10).
+    let plane = Property::Plane {
+        origin: p(1.0, 0.0, 0.0),
+        normal: UnitVec3::X,
+    };
+    let zs = zeros(&circle(1.0), ext(-1.0, 1.0), plane, 1e-10);
+    assert_eq!(zs.len(), 1, "{zs:?}");
+    let Zero::Along(e) = zs[0] else {
+        panic!("{zs:?}")
+    };
+    let reach = (2e-10_f64).sqrt();
+    assert!(
+        e.min() < 0.0 && e.max() > 0.0 && e.min() >= -reach && e.max() <= reach,
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_line_in_a_plane_lies_along_it_and_one_across_crosses_once() {
+    let plane = Property::Plane {
+        origin: p(0.0, 0.0, 2.0),
+        normal: UnitVec3::Z,
+    };
+    let along = line(p(0.0, 0.0, 2.0), Vec3::new(1.0, 1.0, 0.0));
+    let zs = zeros(&along, ext(-3.0, 5.0), plane, 1e-9);
+    assert_eq!(zs, vec![Zero::Along(ext(-3.0, 5.0))]);
+    let across = line(p(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 1.0));
+    let zs = zeros(&across, ext(-3.0, 5.0), plane, 1e-9);
+    // the point at t is the origin plus t times the direction
+    close(&at(&zs), &[2.0], 1e-14);
+}
+
+/// A straight degree-2 span in the plane `x = 55` but for rounding (its height falls from
+/// 5.7e-14 to 0 along it, so its slope never holds 0) lies along the plane: within the
+/// tolerance comes before monotone, which read it as one crossing at its start (from the
+/// surface area's extrusion-and-plane case).
+#[test]
+fn a_span_in_a_plane_but_for_rounding_lies_along_it() {
+    let n = NurbsCurve::new(
+        KnotVector::new(2, vec![2.0, 2.0, 2.0, 3.0, 3.0, 3.0]).unwrap(),
+        vec![
+            [55.000_000_000_000_06, 9.999_999_999_999_998, 9.5],
+            [55.000_000_000_000_01, 20.0, 9.5],
+            [55.0, 30.0, 9.5],
+        ],
+        None,
+    )
+    .unwrap();
+    let plane = Property::Plane {
+        origin: p(55.0, 10.0, 5.0),
+        normal: UnitVec3::X,
+    };
+    let zs = zeros(
+        &Curve::Nurbs(Arc::new(n)),
+        ext(2.0, 3.0),
+        plane,
+        9.999_999e-6,
+    );
+    assert_eq!(zs, vec![Zero::Along(ext(2.0, 3.0))]);
+}
+
+/// Within the tolerance before monotone does not turn a steep crossing into a stretch:
+/// a circle crossing a plane, and a line crossing it at a slant, at a coarse tolerance,
+/// still cross at proved points (the pieces near a crossing are monotone and wider than
+/// the tolerance across).
+#[test]
+fn a_steep_crossing_at_a_coarse_tolerance_stays_a_point() {
+    let plane = Property::Plane {
+        origin: p(0.5, 0.0, 0.0),
+        normal: UnitVec3::X,
+    };
+    for tol in [1e-3, 1e-6, 1e-9] {
+        let zs = zeros(&circle(1.0), ext(0.0, TAU), plane, tol);
+        close(&at(&zs), &[FRAC_PI_3, TAU - FRAC_PI_3], 1e-14);
+        let slant = line(p(0.0, 0.0, 0.0), Vec3::new(1.0, 1e-2, 0.0));
+        let zs = zeros(&slant, ext(-3.0, 5.0), plane, tol);
+        close(&at(&zs), &[0.5], 1e-14);
+    }
+}
+
+#[test]
+fn a_circles_extremes_along_an_axis_are_where_its_tangent_is_square_to_it() {
+    let zs = zeros(
+        &circle(2.0),
+        ext(-1.0, 5.0),
+        Property::Across(UnitVec3::X),
+        1e-12,
+    );
+    close(&at(&zs), &[0.0, PI], 1e-14);
+    let zs = zeros(
+        &circle(2.0),
+        ext(-1.0, 5.0),
+        Property::Along(UnitVec3::X),
+        1e-9,
+    );
+    close(&at(&zs), &[FRAC_PI_2, 3.0 * FRAC_PI_2], 1e-9);
+}
+
+#[test]
+fn an_ellipses_feet_from_its_centre_are_its_vertices() {
+    let zs = zeros(
+        &ellipse(2.0, 1.0),
+        ext(0.0, TAU),
+        Property::Foot(p(0.0, 0.0, 0.0)),
+        1e-12,
+    );
+    close(&at(&zs), &[0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2], 1e-13);
+    // and from a point off the major axis's line, the distance from that line turns at the
+    // same four places
+    let line_foot = Property::LineFoot {
+        at: p(5.0, 0.0, 0.0),
+        dir: UnitVec3::X,
+    };
+    let zs = zeros(&ellipse(2.0, 1.0), ext(0.0, TAU), line_foot, 1e-12);
+    close(&at(&zs), &[0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2], 1e-13);
+}
+
+#[test]
+fn a_line_meets_a_sphere_and_a_cylinder_at_their_radius() {
+    let l = line(p(-5.0, 0.5, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    let sphere = Property::Sphere {
+        center: p(0.0, 0.0, 0.0),
+        radius: 1.0,
+    };
+    let half = (1.0_f64 - 0.25).sqrt();
+    close(
+        &at(&zeros(&l, ext(0.0, 10.0), sphere, 1e-12)),
+        &[5.0 - half, 5.0 + half],
+        1e-13,
+    );
+    // a cylinder about z through the line's plane: the same two places
+    let cylinder = Property::Cylinder {
+        center: p(0.0, 0.0, 7.0),
+        axis: UnitVec3::Z,
+        radius: 1.0,
+    };
+    close(
+        &at(&zeros(&l, ext(0.0, 10.0), cylinder, 1e-12)),
+        &[5.0 - half, 5.0 + half],
+        1e-13,
+    );
+}
+
+#[test]
+fn the_tangents_from_a_point_outside_a_circle_touch_it_at_a_third_of_a_half_turn() {
+    let through = Property::TangentThrough {
+        at: p(2.0, 0.0, 0.0),
+        normal: UnitVec3::Z,
+    };
+    let zs = zeros(&circle(1.0), ext(-PI, PI), through, 1e-12);
+    close(&at(&zs), &[-FRAC_PI_3, FRAC_PI_3], 1e-13);
+}
+
+#[test]
+fn a_symmetric_s_cubic_inflects_at_its_middle() {
+    // a zero of the slope of κ² proved, or the short stretch where κ is within 1e-9
+    let zs = zeros(&s_cubic(), ext(0.0, 1.0), Property::Inflection, 1e-9);
+    assert_eq!(zs.len(), 1, "{zs:?}");
+    assert!(
+        zs[0].start() <= 0.5 + 1e-9 && zs[0].end() >= 0.5 - 1e-9,
+        "{zs:?}"
+    );
+    assert!(zs[0].end() - zs[0].start() <= 1e-8, "{zs:?}");
+}
+
+#[test]
+fn an_ellipses_radius_of_curvature_passes_one_four_times() {
+    // ρ(t) = (a² sin² t + b² cos² t)^{3/2} / (a b), from b²/a = 0.5 to a²/b = 4
+    let (a, b) = (2.0_f64, 1.0_f64);
+    let zs = zeros(&ellipse(a, b), ext(0.0, TAU), Property::Radius(1.0), 1e-12);
+    // ρ = 1: a² sin² + b² cos² = (a b)^{2/3}
+    let s2 = ((a * b).powf(2.0 / 3.0) - b * b) / (a * a - b * b);
+    let t = s2.sqrt().asin();
+    close(&at(&zs), &[t, PI - t, PI + t, TAU - t], 1e-12);
+    // and its speed passes 1.5 at the same kind of places
+    let zs = zeros(&ellipse(a, b), ext(0.0, TAU), Property::Speed(1.5), 1e-12);
+    let t = ((1.5_f64 * 1.5 - b * b) / (a * a - b * b)).sqrt().asin();
+    close(&at(&zs), &[t, PI - t, PI + t, TAU - t], 1e-12);
+}
+
+#[test]
+fn a_line_has_its_speed_everywhere_and_no_radius() {
+    let l = line(p(1.0, 2.0, 3.0), Vec3::new(0.0, 3.0, 4.0));
+    assert_eq!(
+        zeros(&l, ext(-2.0, 2.0), Property::Speed(5.0), 1e-12),
+        vec![Zero::Along(ext(-2.0, 2.0))]
+    );
+    assert!(zeros(&l, ext(-2.0, 2.0), Property::Radius(1.0), 1e-12).is_empty());
+}
+
+#[test]
+fn a_circles_silhouette_is_where_its_normal_is_square_to_the_view() {
+    let zs = zeros(
+        &circle(1.0),
+        ext(-1.0, 5.0),
+        Property::SilhouetteView(UnitVec3::X),
+        1e-12,
+    );
+    close(&at(&zs), &[FRAC_PI_2, 3.0 * FRAC_PI_2], 1e-13);
+    // seen along its axis every point is on the silhouette
+    let zs = zeros(
+        &circle(1.0),
+        ext(-1.0, 5.0),
+        Property::SilhouetteView(UnitVec3::Z),
+        1e-12,
+    );
+    assert_eq!(zs, vec![Zero::Along(ext(-1.0, 5.0))]);
+    // an eye at (3, 0, 0): the normal -C is square to C - eye where cos t = 1/3
+    let eye = Property::SilhouetteEye(p(3.0, 0.0, 0.0));
+    let t = (1.0_f64 / 3.0).acos();
+    close(
+        &at(&zeros(&circle(1.0), ext(-2.0, 5.0), eye, 1e-12)),
+        &[-t, t],
+        1e-13,
+    );
+}
+
+#[test]
+fn an_ellipses_extremes_of_curvature_and_speed_are_at_its_vertices() {
+    let e = ellipse(2.0, 1.0);
+    let over = ext(-1.0, 5.0);
+    let (mut b, s) = (Budget::new(1 << 20), Stop::new());
+    // κ from b/a² = 0.25 (at ±π/2) to a/b² = 2 (at 0, π)
+    let most = e
+        .greatest(over, Measure::Curvature, 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        (most.value - 2.0).abs() <= 1e-12 && (most.at.abs() < 1e-5 || (most.at - PI).abs() < 1e-5),
+        "{most:?}"
+    );
+    let least = e
+        .least(over, Measure::Curvature, 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        (least.value - 0.25).abs() <= 1e-12 && (least.at - FRAC_PI_2).abs() < 1e-5,
+        "{least:?}"
+    );
+    // speed from b = 1 (at 0, π) to a = 2 (at ±π/2)
+    let slow = e.least(over, Measure::Speed, 1e-12, &mut b, &s).unwrap();
+    assert!((slow.value - 1.0).abs() <= 1e-12, "{slow:?}");
+    let fast = e.greatest(over, Measure::Speed, 1e-12, &mut b, &s).unwrap();
+    assert!((fast.value - 2.0).abs() <= 1e-12, "{fast:?}");
+}
+
+/// The pin's `projected_maximum_of_a_straight_spline_is_at_its_ends` and
+/// `projected_maximum_is_a_maximum_of_the_projected_distance`: the greatest projected distance
+/// of a straight piece is at an end; of an ellipse seen along its normal, at a major vertex.
+#[test]
+fn the_projected_distance_is_greatest_at_an_end_or_a_vertex() {
+    let (mut b, s) = (Budget::new(1 << 20), Stop::new());
+    let l = line(p(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0));
+    let seen = Measure::ProjectedDistance {
+        at: p(0.0, 0.0, 0.0),
+        normal: UnitVec3::Z,
+    };
+    let far = l.greatest(ext(-1.0, 3.0), seen, 1e-12, &mut b, &s).unwrap();
+    assert_eq!(far.at, 3.0);
+    let near = l.least(ext(-1.0, 3.0), seen, 1e-12, &mut b, &s).unwrap();
+    assert!((near.value - 0.5_f64.sqrt()).abs() <= 1e-12, "{near:?}");
+    let far = ellipse(2.0, 1.0)
+        .greatest(ext(-1.0, 1.0), seen, 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        (far.value - 2.0).abs() <= 1e-12 && far.at.abs() < 1e-5,
+        "{far:?}"
+    );
+}
+
+#[test]
+fn the_part_of_a_circle_above_a_plane_is_between_its_crossings() {
+    let c = circle(1.0);
+    let up = c
+        .above_plane(
+            ext(-PI, PI),
+            p(0.5, 0.0, 0.0),
+            UnitVec3::X,
+            1e-9,
+            &mut Budget::new(1 << 20),
+            &Stop::new(),
+        )
+        .unwrap();
+    assert_eq!(up.len(), 1, "{up:?}");
+    assert!((up[0].min() + FRAC_PI_3).abs() < 1e-14 && (up[0].max() - FRAC_PI_3).abs() < 1e-14);
+}
+
+#[test]
+fn a_nurbs_curves_crossings_are_proved_across_its_knots() {
+    // the S-cubic split into four spans by knot insertion keeps its shape: the plane y = 0
+    // cuts it at its ends and its middle
+    let plane = Property::Plane {
+        origin: p(0.0, 0.0, 0.0),
+        normal: UnitVec3::Y,
+    };
+    let zs = zeros(&s_cubic(), ext(0.0, 1.0), plane, 1e-12);
+    close(&at(&zs), &[0.0, 0.5, 1.0], 1e-14);
+    let zs = zeros(
+        &s_cubic(),
+        ext(0.0, 1.0),
+        Property::Across(unit(0.0, 1.0, 0.0)),
+        1e-12,
+    );
+    // y(t) = 3t(1-t)(1-2t)·... symmetric: its extremes are where y' = 0, two of them
+    assert_eq!(zs.len(), 2, "{zs:?}");
+    assert!(
+        (zs[0].start() + zs[1].start() - 1.0).abs() < 1e-12,
+        "{zs:?}"
+    );
+}
+
+#[test]
+fn a_bad_range_or_tolerance_is_refused() {
+    let c = circle(1.0);
+    let (mut b, s) = (Budget::new(1000), Stop::new());
+    let plane = Property::Plane {
+        origin: p(0.0, 0.0, 0.0),
+        normal: UnitVec3::X,
+    };
+    assert!(matches!(
+        c.property_zeros(ext(0.0, 1.0), plane, 0.0, &mut b, &s),
+        Err(PropertyError::Tolerance { .. })
+    ));
+    assert!(matches!(
+        c.property_zeros(ext(1.0, 1.0), plane, 1e-9, &mut b, &s),
+        Err(PropertyError::Range { .. })
+    ));
+    assert!(matches!(
+        s_cubic().property_zeros(ext(-1.0, 1.0), plane, 1e-9, &mut b, &s),
+        Err(PropertyError::Range { .. })
+    ));
+    assert!(matches!(
+        c.property_zeros(ext(0.0, 1.0), Property::Speed(f64::NAN), 1e-9, &mut b, &s),
+        Err(PropertyError::Tolerance { .. })
+    ));
+    // a budget of one piece runs out
+    assert!(matches!(
+        c.property_zeros(ext(0.0, TAU), plane, 1e-9, &mut Budget::new(1), &s),
+        Err(PropertyError::Exhausted(_))
+    ));
+}
+
+#[test]
+fn a_circles_turn_about_its_axis_is_its_parameter_up_to_the_cut() {
+    let (mut b, s) = (Budget::new(1 << 20), Stop::new());
+    let c = circle(1.0);
+    let turn = |ccw| Measure::Turn {
+        origin: p(0.0, 0.0, 0.0),
+        axis: UnitVec3::Z,
+        from: UnitVec3::X,
+        ccw,
+    };
+    let least = c
+        .least(ext(0.5, 2.5), turn(false), 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        (least.value - 0.5).abs() <= 1e-12 && least.at == 0.5,
+        "{least:?}"
+    );
+    let most = c
+        .greatest(ext(0.5, 2.5), turn(false), 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        (most.value - 2.5).abs() <= 1e-12 && most.at == 2.5,
+        "{most:?}"
+    );
+    // past the half turn the directed turn jumps to -pi: its least is just past pi
+    let least = c
+        .least(ext(2.5, 4.0), turn(false), 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        least.value < -PI + 1e-9 && (least.at - PI).abs() < 1e-6,
+        "{least:?}"
+    );
+    // counterclockwise, the cut is at 0: least 0 there, greatest just before it
+    let least = c
+        .least(ext(-1.0, 1.0), turn(true), 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        least.value.abs() <= 1e-12 && least.at.abs() < 1e-9,
+        "{least:?}"
+    );
+    let most = c
+        .greatest(ext(-1.0, 1.0), turn(true), 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(most.value > TAU - 1e-9 && most.at.abs() < 1e-6, "{most:?}");
+    // a turn from the axis itself is refused
+    let along = Measure::Turn {
+        origin: p(0.0, 0.0, 0.0),
+        axis: UnitVec3::Z,
+        from: UnitVec3::Z,
+        ccw: false,
+    };
+    assert!(matches!(
+        c.least(ext(0.0, 1.0), along, 1e-12, &mut b, &s),
+        Err(PropertyError::Tolerance { .. })
+    ));
+}
+
+#[test]
+fn a_circles_least_angle_to_a_plane_is_where_it_crosses_it() {
+    let (mut b, s) = (Budget::new(1 << 20), Stop::new());
+    let to_plane = Measure::AngleToPlane {
+        origin: p(0.0, 0.0, 0.0),
+        axis: UnitVec3::Z,
+        normal: unit(1.0, 1.0, 0.0),
+    };
+    // |cos(t - pi/4)| is least, 0, at 3 pi / 4
+    let least = circle(2.0)
+        .least(ext(0.0, 3.0), to_plane, 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        least.value <= 1e-12 && (least.at - 3.0 * PI / 4.0).abs() < 1e-11,
+        "{least:?}"
+    );
+    let most = circle(2.0)
+        .greatest(ext(0.0, 3.0), to_plane, 1e-12, &mut b, &s)
+        .unwrap();
+    assert!(
+        (most.value - 1.0).abs() <= 1e-12 && (most.at - PI / 4.0).abs() < 1e-5,
+        "{most:?}"
+    );
+}
+
+#[test]
+fn a_circle_in_the_xy_plane_is_square_to_x_or_y_at_its_quarter_turns() {
+    let zs = circle(1.0)
+        .across_axes_zeros(
+            ext(-0.5, 5.0),
+            1e-12,
+            &mut Budget::new(1 << 20),
+            &Stop::new(),
+        )
+        .unwrap();
+    close(&at(&zs), &[0.0, FRAC_PI_2, PI, 3.0 * FRAC_PI_2], 1e-14);
+}
+
+fn circles(c: &Curve, over: Extent1d) -> Vec<f64> {
+    let zs = c
+        .tangent_circles(
+            over,
+            p(0.0, 0.0, 0.0),
+            UnitVec3::X,
+            1e-12,
+            &mut Budget::new(1 << 20),
+            &Stop::new(),
+        )
+        .unwrap();
+    zs.iter().map(|z| 0.5 * z.start() + 0.5 * z.end()).collect()
+}
+
+#[test]
+fn circles_tangent_to_the_x_axis_at_the_origin_and_to_a_line() {
+    // the line x = 3: the circles about (0, 3) and (0, -3) of radius 3 touch it at y = 3 and
+    // y = -3, one on each branch of the pin's flip
+    let l = line(p(3.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+    close(&circles(&l, ext(-10.0, 10.0)), &[-3.0, 3.0], 1e-12);
+}
+
+#[test]
+fn circles_tangent_to_the_x_axis_at_the_origin_and_to_a_circle() {
+    // the unit circle about (0, 2): the circles about (0, 1/2) of radius 1/2 and about
+    // (0, 3/2) of radius 3/2 touch it at (0, 1) and (0, 3)
+    let frame = Frame::new(
+        p(0.0, 2.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let c = Curve::Circle(Circle::new(frame, Length::from_mm(1.0), Sense::Forward).unwrap());
+    close(
+        &circles(&c, ext(0.0, TAU)),
+        &[FRAC_PI_2, 3.0 * FRAC_PI_2],
+        1e-9,
+    );
+}

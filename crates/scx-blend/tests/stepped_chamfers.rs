@@ -1,0 +1,721 @@
+// Written for solidcorex. Apache-2.0.
+//! Row `PF528`: two chamfers that share no support turn over one cylinder, on the part of the
+//! pin's #23831 (`23831-chamfer-chain-folds-onto-a-step-over-a-cove`), made here.
+//!
+//! The part is a block 28 wide with a block 20 wide on it, one cove of radius 5 running up the
+//! front of both, and a slope at 45 degrees, 4 high, filling the corner of the step. The step's slope meets
+//! the cove at a vertex of four edges, so a chamfer of the front's edge down the wide block
+//! and one up the slope share no support there: each is between one side of the cove and a
+//! plane of its own.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+
+use scx_blend::{BlendAsk, Blended, Chamfer, InsertError, Size, blend};
+use scx_boolean::{BooleanOp, Tool, boolean, split_faces};
+use scx_brep::op::{Cx, Done, NoTrace, Scratch, Settings};
+use scx_brep::{Brep, Document, Edge, EdgeId, EdgeShape, FaceId, Touch};
+use scx_check::{Class, Contacts, Scope};
+use scx_mass::{MassSpec, RelAccuracy, edge_length, face_area, mass, volume};
+use scx_num::budget::{Budget, Stop};
+use scx_num::cert::Owed;
+use scx_num::error::ErrorKind;
+use scx_num::fmath;
+use scx_num::frame::{Frame, Sense};
+use scx_num::units::Length;
+use scx_num::vector2d::Point2;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_surface::blend::Section;
+use scx_surface::{Plane, Surface};
+use scx_testkit::bodies::made::{self, Region, Segment, Span};
+use scx_testkit::relations::{Map, mirrored, moved, turned};
+
+/// Where the slope of the step meets the cove.
+const TURN: Point3 = Point3::new(-4.993_595_976_083_25, 29.0, 14.0);
+
+fn with_cx<T>(f: impl FnOnce(&mut Cx<'_>) -> T) -> T {
+    let doc = Document::default();
+    let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    f(&mut cx)
+}
+
+fn extruded(segs: Vec<Segment>, half: f64) -> Brep {
+    extruded_on(&Frame::WORLD, segs, half)
+}
+
+fn extruded_on(frame: &Frame, segs: Vec<Segment>, half: f64) -> Brep {
+    let doc = Document::default();
+    let region = Region::new(segs, vec![], doc.resolution()).unwrap();
+    let span = Span::new(Length::from_mm(-half), Length::from_mm(half));
+    made::extrude(&region, frame, span, &doc).unwrap().body
+}
+
+/// The edge whose middle is nearest `at`.
+fn edge_at(body: &Brep, at: [f64; 3]) -> EdgeId {
+    let at = Point3::new(at[0], at[1], at[2]);
+    let off = |e: &Edge<'_>| match e.shape() {
+        EdgeShape::Curve { curve, interval } => (curve.point(interval.mid()) - at).length(),
+        EdgeShape::Collapsed => f64::INFINITY,
+    };
+    body.edges()
+        .min_by(|a, b| off(a).total_cmp(&off(b)))
+        .unwrap()
+        .id()
+}
+
+fn chamfered(body: &Brep, at: &[[f64; 3]], d: f64) -> Blended {
+    let asks = [BlendAsk {
+        edges: at.iter().map(|p| edge_at(body, *p)).collect(),
+        size: Size::Chamfer(Chamfer::Equal(Length::from_mm(d))),
+        section: Section::Chord,
+    }];
+    with_cx(|cx| blend(body, &asks, cx)).unwrap()
+}
+
+/// The centre of the cove's circle, in its section.
+const CENTRE: Point2 = Point2::new(-9.9, 29.962_912_017_836_1);
+
+/// The wide block under the step and the narrow one on it, with the slope. The front of the
+/// wide one goes down from the step by `front`, which ends at `low`.
+fn blocks(low: Point2, front: impl FnOnce(Point2, Point2) -> Segment) -> Brep {
+    let p = Point2::new;
+    let (mid, high) = (p(TURN.x, TURN.y), p(-4.9, 29.962_912_017_836_1));
+    let round = |ps: &[Point2]| -> Vec<Segment> {
+        ps.windows(2).map(|w| Segment::line(w[0], w[1])).collect()
+    };
+    let mut wide = round(&[mid, p(20.9, 29.0), p(12.9, 9.0), p(-12.9, 9.0), low]);
+    wide.push(front(low, mid));
+    let mut narrow = round(&[high, p(-4.9, 65.0), p(20.9, 65.0), p(20.9, 29.0), mid]);
+    narrow.push(Segment::arc(CENTRE, mid, high, Sense::Forward));
+    let (low, high) = (extruded(wide, 14.0), extruded(narrow, 14.0));
+    // the upper block's faces across, its step at 45 degrees up from the lower one's side
+    let across = round(&[
+        p(14.0, 29.0),
+        p(10.0, 33.0),
+        p(10.0, 65.0),
+        p(-10.0, 65.0),
+        p(-10.0, 29.0),
+        p(14.0, 29.0),
+    ]);
+    let side = Frame::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(-1.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    )
+    .unwrap();
+    let across = extruded_on(&side, across, 30.0);
+    let cut = |a: &Brep, b: &Brep, op| with_cx(|cx| boolean(a, b, op, cx).unwrap().body);
+    let high = cut(&high, &across, BooleanOp::Intersect);
+    cut(&low, &high, BooleanOp::Union)
+}
+
+/// The model with the cove one face, as the union leaves it.
+fn merged() -> Brep {
+    let low = Point2::new(-5.257_616_545_573_7, 28.105_958_636_065_74);
+    let part = blocks(low, |low, mid| {
+        Segment::arc(CENTRE, low, mid, Sense::Forward)
+    });
+    assert!(
+        (vol(&part) - 33_231.903_546_8).abs() <= 1e-6,
+        "{}",
+        vol(&part)
+    );
+    part
+}
+
+/// The model, which keeps the two blocks' coves apart at the step.
+fn part() -> Brep {
+    let part = merged();
+    let cove = part
+        .faces()
+        .find(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .unwrap()
+        .id();
+    let step = Surface::Plane(Plane::new(
+        Frame::new(TURN, Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 0.0, 0.0)).unwrap(),
+    ));
+    with_cx(|cx| {
+        split_faces(&part, &[cove], &[Tool::Surface(&step)], cx)
+            .unwrap()
+            .body
+    })
+}
+
+fn sound(body: &Brep) {
+    let class = with_cx(|cx| scx_check::check(body, cx, Scope::Import).unwrap().class);
+    assert_eq!(class, Class::Solid);
+    with_cx(|cx| scx_check::contract(body, cx, Contacts::Refused)).unwrap();
+}
+
+fn vol(b: &Brep) -> f64 {
+    volume(
+        b,
+        RelAccuracy::new(1e-11).unwrap(),
+        &mut Scratch::new(),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap()
+    .value
+}
+
+/// The volume of `out`, measured about `about`, and the most it may stand from the true
+/// solid's by what the kernel claims of the faces and edges the blend made (those not in
+/// `body`). Each such face is within the resolution's zone of its true surface (none records a
+/// wider accuracy), which moves the volume by at most the zone times its area. Each such edge
+/// is within the zone of both its faces, so the boundary may be open along it by up to the zone;
+/// the integrator closes that gap about its reference point, which moves the volume by at most
+/// the zone times the edge's length times its farthest distance from that point. Measured
+/// about a point of the body, near the blend, so that every placement measures the same thing
+/// and the second term stays small.
+fn vol_within_claim(out: &Brep, body: &Brep, about: Point3) -> (f64, f64) {
+    let one = || (Scratch::new(), Budget::unlimited(), Stop::new());
+    let zone = out.resolution().zone().mm();
+    let made = |f: FaceId| body.face(f).is_none();
+    let mut off = 0.0;
+    for f in out.faces().filter(|f| made(f.id())) {
+        assert!(f.accuracy().is_none(), "{:?} records an accuracy", f.id());
+        let (mut s, mut b, stop) = one();
+        off += zone
+            * face_area(f, RelAccuracy::new(1e-11).unwrap(), &mut s, &mut b, &stop)
+                .unwrap()
+                .value;
+    }
+    for e in out
+        .edges()
+        .filter(|e| e.uses().any(|u| made(u.face().id())))
+    {
+        assert!(e.accuracy().is_none(), "{:?} records an accuracy", e.id());
+        let (_, mut b, stop) = one();
+        let length = edge_length(e, RelAccuracy::new(1e-9).unwrap(), &mut b, &stop)
+            .unwrap()
+            .value;
+        off += zone * length * e.bounding_box().unwrap().max_distance_to_point(about);
+    }
+    let (mut s, mut b, stop) = one();
+    let mut spec = MassSpec::new(RelAccuracy::new(1e-12).unwrap());
+    spec.about = Some(about);
+    (mass(out, &spec, &mut s, &mut b, &stop).unwrap().volume, off)
+}
+
+/// The edge of `body` between `a` and `b`, both within 2e-6.
+fn between(body: &Brep, a: Point3, b: Point3) -> Edge<'_> {
+    let mut found: Vec<Edge<'_>> = body
+        .edges()
+        .filter(|e| {
+            let EdgeShape::Curve { curve, interval } = e.shape() else {
+                return false;
+            };
+            let [p, q] = [interval.min(), interval.max()].map(|t| curve.point(t));
+            let near = |p: Point3, q: Point3| (p - q).length() <= 2e-6;
+            (near(p, a) && near(q, b)) || (near(p, b) && near(q, a))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{a:?} to {b:?}");
+    found.remove(0)
+}
+
+const DOWN: [f64; 3] = [-9.078_8, 18.553, 14.0];
+const COVE: [f64; 3] = [-5.125_6, 28.553, 14.0];
+const SLOPE: [f64; 3] = [-4.946_8, 29.481_5, 13.518_5];
+const UP: [f64; 3] = [-4.9, 31.481_5, 11.518_5];
+
+/// The four edges up the front, chamfered 1. At the step the two chamfers end on three edges,
+/// the pin's: the piece of the slope's rail run on to the other chamfer, the seam the two
+/// share, and that other chamfer's cut by the slope. The volume is the pin's and, to 1e-11 of
+/// it, an integral of the removed sections computed apart from both.
+#[test]
+fn two_chamfers_that_share_no_support_meet_on_a_seam_and_a_cut_each() {
+    let out = chamfered(&part(), &[DOWN, COVE, SLOPE, UP], 1.0).done.body;
+    sound(&out);
+    let (v, truth) = (vol(&out), 33_218.773_339_7);
+    assert!((v - truth).abs() <= 1e-9 * truth, "{v} against {truth}");
+    let p = Point3::new;
+    let on_rail = p(-4.993_595_976, 29.0, 12.778_368_841);
+    let low = p(-5.033_481_371, 28.815_307_368, 13.0);
+    let high = p(-4.098_290_911, 29.140_256_841, 13.859_743_159);
+    let own = p(-3.977_770_652, 29.0, 14.0);
+    between(&out, on_rail, low);
+    between(&out, high, own);
+    let seam = between(&out, low, high);
+    let owed = seam.accuracy().and_then(|r| r.basis.owed());
+    assert_eq!(owed, Some(Owed::RibTrace));
+}
+
+/// The ask for the slope's edge and the one above it alone, `size` a chamfer or a round.
+fn end_ask(part: &Brep, size: Size) -> [BlendAsk; 1] {
+    let section = match size {
+        Size::Chamfer(_) => Section::Chord,
+        _ => Section::Circle,
+    };
+    [BlendAsk {
+        edges: vec![edge_at(part, SLOPE), edge_at(part, UP)],
+        size,
+        section,
+    }]
+}
+
+fn chamfer(d: f64) -> Size {
+    Size::Chamfer(Chamfer::Equal(Length::from_mm(d)))
+}
+
+fn round(r: f64) -> Size {
+    Size::Radius(Length::from_mm(r))
+}
+
+/// The edge between the cove's two faces, at the step.
+fn cove_split(body: &Brep) -> Edge<'_> {
+    let round = |f: FaceId| matches!(body.face(f).unwrap().surface(), Surface::Cylinder(_));
+    let mut found: Vec<Edge<'_>> = body
+        .edges()
+        .filter(|e| e.fins().all(|f| round(f.face) && on_cove(body, f.face)))
+        .collect();
+    assert_eq!(found.len(), 1);
+    found.remove(0)
+}
+
+/// Whether `f` lies on a cylinder of the cove's radius.
+fn on_cove(body: &Brep, f: FaceId) -> bool {
+    match body.face(f).unwrap().surface() {
+        Surface::Cylinder(c) => (c.radius().mm() - 5.0).abs() <= 1e-9,
+        _ => false,
+    }
+}
+
+/// Row `PF937`: the slope's edge and the one above it alone end at the step, where the cove is
+/// split in two. The blend's rail on the cove runs on over the split to the free end, a
+/// roll-on piece on the cove's lower face (row `PF953` B), and the split is trimmed back to
+/// the rail. Volumes: the pin's, and an integral computed apart from both kernels (for a
+/// chamfer of the removed sections, for a round of the region under the ball's envelope).
+/// Faces, edges and vertices: the pin's 16, 38 and 24 at the other join, where the links meet
+/// at the crossing's section as the pin's (88, "PF1017 as built"); and one face, two edges and
+/// a vertex more for the piece past the split (its rib, and the knot on the other rail there).
+#[test]
+fn a_blend_that_ends_where_its_cylinder_is_split_runs_on_over_the_split() {
+    // the size, then for the chamfer and for the round the pin's volume and the integral
+    let rows = [
+        (
+            0.1,
+            [33_231.876_267_781_7, 33_231.876_267_801_6],
+            [33_231.891_880_234_6, 33_231.891_880_254_4],
+        ),
+        (
+            0.25,
+            [33_231.734_626_413_2, 33_231.734_626_433_6],
+            [33_231.831_186_041_9, 33_231.831_186_061_3],
+        ),
+        (
+            0.5,
+            [33_231.239_523_268_5, 33_231.239_523_296_7],
+            [33_231.618_128_714_4, 33_231.618_128_734_9],
+        ),
+        (
+            0.7,
+            [33_230.622_140_235_6, 33_230.622_140_286_3],
+            [33_231.350_944_687_1, 33_231.350_944_699_8],
+        ),
+        (
+            0.8,
+            [33_230.243_680_416_1, 33_230.243_680_487_7],
+            [33_231.186_430_903_7, 33_231.186_430_921_8],
+        ),
+    ];
+    let part = part();
+    for map in [Map::IDENTITY, turned(), mirrored()] {
+        let body = moved(&part, &map).unwrap();
+        for (d, chamfered, rounded) in rows {
+            for (size, truths, is_round) in
+                [(chamfer(d), chamfered, false), (round(d), rounded, true)]
+            {
+                let asks = end_ask(&part, size);
+                let out = with_cx(|cx| blend(&body, &asks, cx)).unwrap().done.body;
+                // the full check is the slow part: every size upright, the ends of the range moved
+                if map == Map::IDENTITY || d == 0.1 || d == 0.8 {
+                    sound(&out);
+                }
+                let shown = format!("{} {:?}", map.name, asks[0].size);
+                let counts = [
+                    out.faces().count(),
+                    out.edges().count(),
+                    out.vertices().count(),
+                ];
+                assert_eq!(counts, [16 + 1, 38 + 2, 24 + 1], "{shown}");
+                // the round within 3e-7 as before; the chamfer within what the kernel claims
+                let (v, off) = if is_round {
+                    (vol(&out), 3e-7)
+                } else {
+                    vol_within_claim(&out, &body, map.affine.apply(TURN))
+                };
+                for truth in truths {
+                    assert!(
+                        (v - truth).abs() <= off,
+                        "{shown}: {v} against {truth}, {off:e}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Rows `PF937`, `PF953` (B): the split is trimmed back to where the rail crosses it, as any
+/// edge at a blend's end is: the same edge on its own curve, with its far end, and its two
+/// faces keep their ids, each only changed at its boundary. Nothing is merged, split or put
+/// back. The step's other edges keep their curves and faces.
+#[test]
+fn the_split_is_trimmed_back_to_the_rail_and_keeps_its_id() {
+    let part = part();
+    let old = cove_split(&part);
+    let EdgeShape::Curve { curve, interval } = old.shape() else {
+        panic!("{old:?}");
+    };
+    let faces = |e: &Edge<'_>| -> Vec<FaceId> {
+        let mut fs: Vec<FaceId> = e.fins().map(|f| f.face).collect();
+        fs.sort();
+        fs
+    };
+    let turn = part
+        .vertices()
+        .find(|v| (v.point() - TURN).length() <= 1e-9)
+        .unwrap();
+    let far = old.ends().into_iter().find(|v| *v != turn.id()).unwrap();
+    for size in [chamfer(0.5), round(0.5)] {
+        let asks = end_ask(&part, size);
+        let Done { body, changes, .. } = with_cx(|cx| blend(&part, &asks, cx)).unwrap().done;
+        let new = cove_split(&body);
+        assert_eq!(new.id(), old.id());
+        assert_eq!(faces(&new), faces(&old));
+        assert!(new.ends().contains(&far));
+        let EdgeShape::Curve {
+            curve: c,
+            interval: t,
+        } = new.shape()
+        else {
+            panic!("{new:?}");
+        };
+        assert_eq!(c, curve);
+        assert!(t.min() >= interval.min() && t.max() <= interval.max());
+        let cut = interval.length() - t.length();
+        assert!((0.1..1.0).contains(&cut), "{cut}");
+
+        assert!(!changes.edges.removed.contains(&old.id()));
+        assert!(changes.edges.created.iter().all(|(e, _)| *e != old.id()));
+        for f in faces(&old) {
+            assert!(
+                changes.faces.replaced.contains(&(f, Touch::Boundary)),
+                "{f:?}"
+            );
+            assert!(!changes.faces.removed.contains(&f));
+        }
+        assert!(changes.faces.merged.is_empty() && changes.faces.split.is_empty());
+
+        let asked = &asks[0].edges;
+        for e in turn
+            .edges()
+            .filter(|e| e.id() != old.id() && !asked.contains(&e.id()))
+        {
+            let (EdgeShape::Curve { curve: a, .. }, EdgeShape::Curve { curve: b, .. }) =
+                (e.shape(), body.edge(e.id()).unwrap().shape())
+            else {
+                panic!("{e:?}");
+            };
+            assert_eq!(a, b);
+            assert_eq!(faces(&e), faces(&body.edge(e.id()).unwrap()));
+        }
+    }
+}
+
+/// The refusal of the two edges' blend at the step, checked to be the free end's.
+fn refused_at_the_step(part: &Brep, size: Size) -> InsertError {
+    let refused = with_cx(|cx| blend(part, &end_ask(part, size), cx)).unwrap_err();
+    let InsertError::EndFaces { vertex, .. } = &refused else {
+        panic!("{refused:?}");
+    };
+    assert!((part.vertex(*vertex).unwrap().point() - TURN).length() <= 1e-9);
+    assert_eq!(refused.kind(), ErrorKind::Unsupported);
+    refused
+}
+
+/// Row `PF953` (B): from about 0.85 on the rail that rolled on over the split leaves the
+/// cove's lower face too, over its smooth edge with the slanted front. The round is planned
+/// on over the split to the free end, and the end is cut by the chain round the vertex less
+/// the cove: the top and the front. Volumes: the pin's, and for the chamfer of 1 an integral
+/// computed apart from both kernels. Faces, edges and vertices: those of the smaller sizes
+/// above, and the piece past the split, its rib and the rail's knot there.
+#[test]
+fn a_blend_that_runs_past_its_whole_cylinder_is_cut_by_the_top_and_the_front() {
+    // the size, whether a round, and the volumes it is checked against
+    let rows: [(f64, bool, &[f64]); 4] = [
+        (1.0, false, &[33_229.355_110_949_524, 33_229.355_111_091_5]),
+        (1.2, false, &[33_228.302_221_946_62]),
+        (1.0, true, &[33_230.798_149_784_99]),
+        (1.2, true, &[33_230.334_535_455_66]),
+    ];
+    let part = part();
+    for map in [Map::IDENTITY, turned(), mirrored()] {
+        let body = moved(&part, &map).unwrap();
+        for (d, rounded, truths) in rows {
+            let size = if rounded { round(d) } else { chamfer(d) };
+            let asks = end_ask(&part, size);
+            let out = with_cx(|cx| blend(&body, &asks, cx)).unwrap().done.body;
+            if map == Map::IDENTITY || d == 1.2 {
+                sound(&out);
+            }
+            let shown = format!("{} {:?}", map.name, asks[0].size);
+            let counts = [
+                out.faces().count(),
+                out.edges().count(),
+                out.vertices().count(),
+            ];
+            assert_eq!(counts, [16 + 1, 38 + 2, 24 + 1], "{shown}");
+            // the round within what its faces claim (the resolution times the area the blend
+            // made: row PF968's marched curves moved the round of 1 by 4.5e-7 from the pin's,
+            // row PF1009); the chamfer within what the kernel claims of its faces and edges
+            let (v, off) = if rounded {
+                let zone = out.resolution().zone().mm();
+                (vol(&out), zone * super::roll_on::new_area(&body, &out))
+            } else {
+                vol_within_claim(&out, &body, map.affine.apply(TURN))
+            };
+            for truth in truths {
+                assert!(
+                    (v - truth).abs() <= off,
+                    "{shown}: {v} against {truth}, {off:e}"
+                );
+            }
+        }
+    }
+}
+
+/// Only an edge that splits one surface is taken out. With a front under the step on a
+/// cylinder of another radius, smooth at the step, and with a plane one, which makes a crease
+/// there, the same blends are refused.
+#[test]
+fn an_edge_between_two_surfaces_is_not_taken_for_a_split() {
+    // the same tangent at the step, radius 6
+    let d = Point2::new(TURN.x, TURN.y) - CENTRE;
+    let wider = Point2::new(TURN.x - 1.2 * d.x, TURN.y - 1.2 * d.y);
+    let a = -0.39_f64;
+    let low = Point2::new(wider.x + 6.0 * fmath::cos(a), wider.y + 6.0 * fmath::sin(a));
+    let smooth = blocks(low, |low, mid| {
+        Segment::arc(wider, low, mid, Sense::Forward)
+    });
+    let crease = blocks(Point2::new(-6.0, 28.0), Segment::line);
+    for part in [smooth, crease] {
+        for size in [chamfer(0.5), round(0.5)] {
+            refused_at_the_step(&part, size);
+        }
+    }
+}
+
+/// Row `PF962`: the model with the cove one face, as the union leaves it, the stand-in for
+/// the pin's body of the same volume cut from one extrusion (88, "PF962 as built"). The four
+/// edges up the front, chamfered: at the step the cove's chamfer, a cone, and the slope's, a
+/// net, share the cove, and their side rails reach the sharp edge apart. The two rails cross
+/// on the cove once; both end there, the net on the seam alone, and the cone runs on, cut by
+/// the slope. Volumes: the pin's, and an integral of the removed sections computed apart from
+/// both. Faces, edges and vertices: the pin's 17, 41 and 26; at the other join the links meet
+/// at the crossing's section as the pin's (88, "PF1017 as built").
+#[test]
+fn chamfers_on_one_cove_whose_rails_reach_the_step_apart_meet_on_a_seam_and_a_cut() {
+    // the size, the pin's volume and the integral
+    let rows = [
+        (0.5, [33_228.574_677_112, 33_228.574_677_136]),
+        (1.0, [33_218.773_339_597, 33_218.773_339_674]),
+    ];
+    let part = merged();
+    for map in [Map::IDENTITY, turned(), mirrored()] {
+        let body = moved(&part, &map).unwrap();
+        for (d, truths) in rows {
+            let asks = [BlendAsk {
+                edges: [DOWN, COVE, SLOPE, UP]
+                    .iter()
+                    .map(|p| edge_at(&part, *p))
+                    .collect(),
+                size: chamfer(d),
+                section: Section::Chord,
+            }];
+            let out = with_cx(|cx| blend(&body, &asks, cx)).unwrap().done.body;
+            sound(&out);
+            let shown = format!("{} {d}", map.name);
+            let counts = [
+                out.faces().count(),
+                out.edges().count(),
+                out.vertices().count(),
+            ];
+            assert_eq!(counts, [17, 41, 26], "{shown}");
+            let v = vol(&out);
+            for truth in truths {
+                assert!((v - truth).abs() <= 1e-7, "{shown}: {v} against {truth}");
+            }
+            let seam = out
+                .edges()
+                .any(|e| e.accuracy().and_then(|r| r.basis.owed()) == Some(Owed::RibTrace));
+            assert!(seam, "{shown}");
+        }
+    }
+}
+
+/// The two blocks joined by the union, the narrow one 20 deep: one cove face up the front of
+/// both, and the step between them a sharp edge, with no slope.
+fn joined() -> Brep {
+    let p = Point2::new;
+    let (low, mid, high) = (
+        p(-5.257_616_545_573_7, 28.105_958_636_065_74),
+        p(TURN.x, TURN.y),
+        p(-4.9, 29.962_912_017_836_1),
+    );
+    let lines = |ps: &[Point2]| -> Vec<Segment> {
+        ps.windows(2).map(|w| Segment::line(w[0], w[1])).collect()
+    };
+    let mut wide = lines(&[mid, p(20.9, 29.0), p(12.9, 9.0), p(-12.9, 9.0), low]);
+    wide.push(Segment::arc(CENTRE, low, mid, Sense::Forward));
+    let mut narrow = lines(&[high, p(-4.9, 65.0), p(20.9, 65.0), p(20.9, 29.0), mid]);
+    narrow.push(Segment::arc(CENTRE, mid, high, Sense::Forward));
+    with_cx(|cx| {
+        boolean(
+            &extruded(wide, 14.0),
+            &extruded(narrow, 10.0),
+            BooleanOp::Union,
+            cx,
+        )
+        .unwrap()
+        .body
+    })
+}
+
+/// Where the step's section of height `y` (over the step, `y = 29`) begins: on the cove up to
+/// its tangent with the narrow block's front, then on that front.
+fn step_start(y: f64) -> f64 {
+    if y < CENTRE.y {
+        CENTRE.x + (25.0 - (y - CENTRE.y) * (y - CENTRE.y)).sqrt()
+    } else {
+        -4.9
+    }
+}
+
+/// `f` integrated over `[a, b]`, Gauss-Legendre on 400 pieces.
+fn integral(a: f64, b: f64, f: impl Fn(f64) -> f64) -> f64 {
+    let nodes = [
+        (0.0, 128.0 / 225.0),
+        (0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+        (-0.538_469_310_105_683_1, 0.478_628_670_499_366_5),
+        (0.906_179_845_938_664, 0.236_926_885_056_189_1),
+        (-0.906_179_845_938_664, 0.236_926_885_056_189_1),
+    ];
+    let n = 400;
+    let h = (b - a) / f64::from(n);
+    let mut sum = 0.0;
+    for k in 0..n {
+        let mid = a + h * (f64::from(k) + 0.5);
+        for (x, w) in nodes {
+            sum += w * 0.5 * h * f(mid + 0.5 * h * x);
+        }
+    }
+    sum
+}
+
+/// What a chamfer (`round` false) or a round of the step's edge adds, of size `d`, as an
+/// integral over the height `y - 29` of the section's depth there times the step's length
+/// at that height, which runs from [`step_start`] to the far end, `x = 20.9`. Split where
+/// the start leaves the cove, both pieces smooth; the round's depth is taken in the angle
+/// round its centre.
+fn step_added(d: f64, round: bool) -> f64 {
+    let length = |h: f64| 20.9 - step_start(29.0 + h);
+    let knee = CENTRE.y - 29.0;
+    if round {
+        // h = d (1 - sin a): depth d (1 - cos a), dh = d cos a da
+        let f = |a: f64| {
+            let (s, c) = (fmath::sin(a), fmath::cos(a));
+            d * (1.0 - c) * length(d * (1.0 - s)) * d * c
+        };
+        let half = std::f64::consts::FRAC_PI_2;
+        if knee < d {
+            let at = fmath::asin(1.0 - knee / d);
+            integral(0.0, at, f) + integral(at, half, f)
+        } else {
+            integral(0.0, half, f)
+        }
+    } else {
+        let f = |h: f64| (d - h) * length(h);
+        if knee < d {
+            integral(0.0, knee, f) + integral(knee, d, f)
+        } else {
+            integral(0.0, d, f)
+        }
+    }
+}
+
+/// Row `PF953` (A): the step's edge on the union of the two blocks, chamfered or rounded. At
+/// the cove its rail on the step's top leaves onto the cove, the one end face, and from a
+/// size of about 1 the rail on the narrow block's side runs past the cove onto that block's
+/// front: the end is cut by both, the chain of the cove and the face beyond
+/// ([`scx_blend`]'s end faces round the vertex and the face a rail runs past onto, one shape
+/// with rows `BL16-cove` and `BL7n-b`). Volumes: the pin's, on its body cut from one
+/// extrusion (the same part), and an integral of the added sections computed apart from
+/// both. Faces, edges and vertices: the pin's; at 4 the chamfer meets the top's edge.
+#[test]
+fn a_step_whose_rail_runs_past_the_cove_onto_the_front_beyond_is_cut_by_both() {
+    // the size, whether a round, the pin's volume and its counts
+    let rows = [
+        (0.5, false, 33_028.624_181_128_7, [14, 34, 22]),
+        (1.0, false, 33_038.313_762_231_8, [14, 34, 22]),
+        (2.0, false, 33_077.043_690_414_5, [14, 34, 22]),
+        (3.9, false, 33_221.709_553_961_8, [14, 34, 22]),
+        (4.0, false, 33_231.903_546_780_0, [13, 31, 20]),
+        (0.5, true, 33_026.779_172_066_6, [14, 34, 22]),
+        (1.0, true, 33_030.940_330_968_6, [14, 34, 22]),
+        (2.0, true, 33_047.572_075_446_0, [14, 34, 22]),
+        (3.9, true, 33_109.684_694_883_1, [14, 34, 22]),
+        (4.0, true, 33_114.061_215_085_4, [13, 31, 20]),
+    ];
+    let part = joined();
+    let before = vol(&part);
+    let edge = edge_at(&part, [7.953_202, 29.0, 10.0]);
+    for map in [Map::IDENTITY, turned(), mirrored()] {
+        let body = moved(&part, &map).unwrap();
+        for (d, round, pin, counts) in rows {
+            let size = if round {
+                Size::Radius(Length::from_mm(d))
+            } else {
+                chamfer(d)
+            };
+            let section = if round {
+                Section::Circle
+            } else {
+                Section::Chord
+            };
+            let asks = [BlendAsk {
+                edges: vec![edge],
+                size,
+                section,
+            }];
+            let out = with_cx(|cx| blend(&body, &asks, cx)).unwrap().done.body;
+            sound(&out);
+            let shown = format!("{} {d} {round}", map.name);
+            let got = [
+                out.faces().count(),
+                out.edges().count(),
+                out.vertices().count(),
+            ];
+            assert_eq!(got, counts, "{shown}");
+            let v = vol(&out);
+            let integral = before + step_added(d, round);
+            // Within what the faces claim: every face is within the body's resolution of its
+            // surface, so the volume is within the resolution times the area of the faces the
+            // blend made. The marched curves' longer proved spans (row `PF968`) moved the
+            // mirrored round of 3.9 by 1.5e-6 from the pin's; row `PF1009` restores 1e-6.
+            let bound = out.resolution().zone().mm() * super::roll_on::new_area(&body, &out);
+            for truth in [pin, integral] {
+                assert!(
+                    (v - truth).abs() <= bound,
+                    "{shown}: {v} against {truth}, {bound}"
+                );
+            }
+        }
+    }
+}

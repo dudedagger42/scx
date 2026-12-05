@@ -10,13 +10,16 @@
 )]
 
 use crate::along_common;
+use crate::common::nurbs_twin;
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
 use along_common::{
     between, deg, doc, extrude_polygon, seams, span_of, stadium, tangency, tilted_sheet,
 };
-use scx_bodyq::{BodyqError, BodyqRefusal, BodyqUnsupported, Tangency, tangent_all_along};
+use scx_bodyq::{
+    BodyqError, BodyqRefusal, Tangency, TubeRegularity, tangent_all_along, tube_regularity,
+};
 use scx_brep::{EdgeId, Entity};
 use scx_num::budget::{Budget, Stop};
 use scx_num::fmath;
@@ -320,14 +323,83 @@ fn refusals() {
 }
 
 #[test]
-fn nurbs_face_is_pending() {
-    let (body, e, face) = along_common::nurbs_meets_plane();
-    assert_eq!(
-        tangent_all_along(&body, e, SMOOTH, &mut Budget::unlimited(), &Stop::new()),
-        Err(BodyqError::Unsupported(BodyqUnsupported::Nurbs {
-            at: Entity::Face(face)
-        }))
-    );
+fn a_nurbs_face_meets_its_plane_at_its_slope() {
+    // the patch rises at 45 degrees from the floor's edge, its natural normal
+    // (0, -1, -1) / sqrt 2; the finished sheet runs it coherently with the floor, its normal
+    // turned to (0, 1, 1) / sqrt 2, 45 degrees from the floor's +z (the analytic faces' rule)
+    let (body, e, _) = along_common::nurbs_meets_plane();
+    parts_by(&body, e, 0.25 * PI, 1e-9);
+}
+
+#[test]
+fn a_nurbs_twin_box_is_square() {
+    let m = block(
+        &Frame::WORLD,
+        [
+            Length::from_mm(10.0),
+            Length::from_mm(6.0),
+            Length::from_mm(4.0),
+        ],
+        &doc(),
+    )
+    .unwrap();
+    let twin = nurbs_twin(&m.body);
+    for e in twin.edges() {
+        parts_by(&twin, e.id(), FRAC_PI_2, 1e-9);
+    }
+}
+
+#[test]
+fn a_nurbs_twin_cylinder_has_square_caps_and_a_tangent_seam() {
+    // the twin's wall is a rational net: its normal along the caps' circles and the seam
+    let m = cylinder(
+        &Frame::WORLD,
+        Length::from_mm(3.0),
+        Length::from_mm(7.0),
+        &doc(),
+    )
+    .unwrap();
+    let twin = nurbs_twin(&m.body);
+    let f = m.faces;
+    for cap in [f.bottom, f.top] {
+        let es = between(&twin, f.wall, cap);
+        assert!(!es.is_empty());
+        for e in es {
+            parts_by(&twin, e, FRAC_PI_2, 1e-9);
+        }
+    }
+    let s = seams(&twin);
+    assert!(!s.is_empty());
+    for e in s {
+        match tangency(&twin, e, 1e-6) {
+            Tangency::Tangent { bound } => assert!(bound < 1e-9, "{bound}"),
+            other => panic!("{e}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_nurbs_twin_stadium_is_tangent_where_its_lines_meet_its_arcs() {
+    // tangent to a micro-radian on a modest budget: the normals are Taylor models along the
+    // pcurves, so the bound falls with the piece faster than its width
+    let (body, f) = stadium();
+    let twin = nurbs_twin(&body);
+    let walls = &f.walls[0];
+    for (i, &w) in walls.iter().enumerate() {
+        let next = walls[(i + 1) % walls.len()];
+        for e in between(&twin, w, next) {
+            let mut budget = Budget::new(10_000);
+            match tangent_all_along(&twin, e, 1e-6, &mut budget, &Stop::new()) {
+                Ok(Tangency::Tangent { bound }) => assert!(bound < 1e-9, "{bound}"),
+                other => panic!("{e}: {other:?}"),
+            }
+        }
+        for cap in [f.start, f.end] {
+            for e in between(&twin, w, cap) {
+                parts_by(&twin, e, FRAC_PI_2, 1e-9);
+            }
+        }
+    }
 }
 
 #[test]
@@ -366,4 +438,69 @@ fn deterministic() {
     for _ in 0..3 {
         assert_eq!(go(), first);
     }
+}
+
+/// [`tube_regularity`] of `e` at radius `d`.
+fn tube(body: &scx_brep::Brep, e: EdgeId, d: f64, outward: bool) -> TubeRegularity {
+    tube_regularity(body, e, d, outward, &mut Budget::unlimited(), &Stop::new()).unwrap()
+}
+
+#[test]
+fn a_rims_tube_folds_past_its_radius_on_the_axis_side_only() {
+    // The pin's #13685 truths on a cylinder r 3: a rim's curvature vector points at the axis
+    // with length 1/3. Into the body (the arc from the wall's inward normal to the cap's),
+    // max u . k is 1/3, so the tube is regular below d = 3 and folds past it; out of it the
+    // arc faces away from the axis, max u . k is 0, and it never folds. The seam is
+    // straight: k = 0. The same on the NURBS twin, its normals read through the uses.
+    let m = cylinder(
+        &Frame::WORLD,
+        Length::from_mm(3.0),
+        Length::from_mm(7.0),
+        &doc(),
+    )
+    .unwrap();
+    let f = m.faces;
+    let twin = nurbs_twin(&m.body);
+    for body in [&m.body, &twin] {
+        for cap in [f.bottom, f.top] {
+            for e in between(body, f.wall, cap) {
+                assert_eq!(tube(body, e, 2.9, false), TubeRegularity::Regular);
+                assert_eq!(tube(body, e, 3.5, true), TubeRegularity::Regular);
+                assert_eq!(tube(body, e, 100.0, true), TubeRegularity::Regular);
+                match tube(body, e, 3.5, false) {
+                    TubeRegularity::Folds { largest } => {
+                        // The sizing names a radius proved regular, short of 3.
+                        let r = largest.expect("a regular radius named");
+                        assert!(r < 3.0 && r > 1.5, "{r}");
+                        assert_eq!(tube(body, e, r, false), TubeRegularity::Regular);
+                    }
+                    v => panic!("rim at 3.5 inward: {v:?}"),
+                }
+            }
+        }
+        for e in seams(body) {
+            assert_eq!(tube(body, e, 50.0, false), TubeRegularity::Regular);
+        }
+    }
+    let e = between(&m.body, f.wall, f.top)[0];
+    for d in [0.0, -1.0, f64::NAN] {
+        assert_eq!(
+            tube_regularity(&m.body, e, d, true, &mut Budget::unlimited(), &Stop::new()),
+            Err(BodyqError::Refused(BodyqRefusal::BadOption { name: "d" }))
+        );
+    }
+    let ghost = EdgeId::from_raw(999);
+    assert_eq!(
+        tube_regularity(
+            &m.body,
+            ghost,
+            1.0,
+            true,
+            &mut Budget::unlimited(),
+            &Stop::new()
+        ),
+        Err(BodyqError::Refused(BodyqRefusal::NoEntity {
+            entity: Entity::Edge(ghost)
+        }))
+    );
 }

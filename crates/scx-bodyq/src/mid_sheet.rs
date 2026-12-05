@@ -31,6 +31,14 @@ pub enum Wall {
         /// The distance to the other face.
         thickness: Length,
     },
+    /// A drafted wall: the wedge behind both faces (each face's outward normal points out of
+    /// the wall), two planes tilted apart ([`drafted_planes`](crate::drafted_planes), #23826).
+    Drafted {
+        /// The wall's first face.
+        first: OutwardPlane,
+        /// The wall's second face.
+        second: OutwardPlane,
+    },
     /// A round wall: the shell between two radii about one axis.
     Round {
         /// A point on the axis.
@@ -58,8 +66,9 @@ pub enum Holds {
 }
 
 /// Whether every one of `points` lies in `wall`, within `slack`: no farther in front of the
-/// first face or behind the second than `slack` (flat), or no nearer the axis than the inner
-/// radius less `slack` nor farther than the outer radius and `slack` (round).
+/// first face or behind the second than `slack` (flat), no farther in front of either face
+/// than `slack` (drafted), or no nearer the axis than the inner radius less `slack` nor
+/// farther than the outer radius and `slack` (round).
 ///
 /// # Errors
 ///
@@ -83,6 +92,16 @@ pub fn wall_holds(wall: &Wall, points: &[Point3], slack: Length) -> Result<Holds
             Ok(first_out(points, |p| {
                 let depth = (face.point - p).dot(n);
                 depth >= -slack && depth <= thickness + slack
+            }))
+        }
+        Wall::Drafted { first, second } => {
+            finite_point(first.point)?;
+            finite_point(second.point)?;
+            let (na, nb) = (unit3(first.outward)?, unit3(second.outward)?);
+            // How far in front of each face: negative behind it, in the wall.
+            Ok(first_out(points, |p| {
+                p.distance_along(first.point, na) <= slack
+                    && p.distance_along(second.point, nb) <= slack
             }))
         }
         Wall::Round {

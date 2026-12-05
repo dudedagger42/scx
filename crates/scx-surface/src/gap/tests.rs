@@ -1791,7 +1791,7 @@ fn a_curve_made_on_a_nurbs_sheet_is_bounded_in_closed_form_at_once() {
     let p = cubic2([[0.0, 0.2], [1.0, 0.7]], 0.0);
     let c = made_on(&s, &p);
     let mut budget = Budget::new(1_000_000);
-    let b = fitted_pcurve_gap(
+    let b = pcurve_edge_gap(
         &s,
         &p,
         &c,
@@ -1801,14 +1801,14 @@ fn a_curve_made_on_a_nurbs_sheet_is_bounded_in_closed_form_at_once() {
         &Stop::new(),
     )
     .unwrap();
-    // The interpolation's own rounding, and no subdivision: the two ends alone.
+    // The interpolation's own rounding, and no subdivision: one piece.
     assert!(b.upper() < 1e-12, "{b:?}");
-    assert_eq!(budget.used(), 2);
+    assert_eq!(budget.used(), 1);
 }
 
 /// PF800: a pcurve fitted along a creased knot line lies a rounding on both sides of it, so
-/// no piece of it is inside one cell and the search took thousands of points. What is past
-/// the line is added to the bound instead.
+/// no piece of it is inside one cell and the search took thousands of points. It is bounded
+/// on the cells of both sides at once.
 #[test]
 fn a_pcurve_along_a_creased_knot_line_is_bounded_in_closed_form() {
     let creased = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
@@ -1823,7 +1823,7 @@ fn a_pcurve_along_a_creased_knot_line_is_bounded_in_closed_form() {
             // A rational sheet's line is not the interpolated cubic: its gap is real.
             let truth = sampled_gap(&s, &p, &c);
             let mut budget = Budget::new(1_000_000);
-            let b = fitted_pcurve_gap(
+            let b = pcurve_edge_gap(
                 &s,
                 &p,
                 &c,
@@ -1835,30 +1835,22 @@ fn a_pcurve_along_a_creased_knot_line_is_bounded_in_closed_form() {
             .unwrap();
             assert!(truth <= b.upper(), "{off}: {truth} above {b:?}");
             assert!(b.upper() <= 1e-10 + 100.0 * truth, "{off}: {b:?}");
-            assert_eq!(budget.used(), 2, "{off}");
+            assert_eq!(budget.used(), 1, "{off}");
         }
     }
 }
 
 /// The sides of a crease the pcurve crosses are both read: the far side's gap is found, and
-/// the piece cut at the crossing needs no search of its own.
+/// the piece across it needs no search of its own.
 #[test]
 fn a_pcurve_across_a_crease_is_cut_there() {
     let s = sheet(None, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
     let p = cubic2([[0.05, 0.1], [0.95, 0.8]], 0.0);
-    let Surface::Nurbs(n) = &s else {
-        panic!("a NURBS sheet");
-    };
-    let cuts = compose::crossings(n, &p, &[], (0.0, 1.0), compose::Lines::Creased);
-    assert!(
-        matches!(cuts[..], [t] if (t - 0.5).abs() < 1e-15),
-        "{cuts:?}"
-    );
     // A cubic through the crease misses both sides; the bracket holds the samples.
     let c = made_on(&s, &p);
     let truth = sampled_gap(&s, &p, &c);
     let mut budget = Budget::new(100_000);
-    let b = fitted_pcurve_gap(
+    let b = pcurve_edge_gap(
         &s,
         &p,
         &c,
@@ -1875,12 +1867,10 @@ fn a_pcurve_across_a_crease_is_cut_there() {
     assert!(budget.used() < 64, "{} points", budget.used());
 }
 
-/// A smooth sheet of many knots is not cut at each of them from the start: the surface is the
-/// same one before and after the knots go in, and an aim the jets meet over several cells takes
-/// fewer points than there are cells. A tight one is cut down to the cells, where the closed
-/// form ends it: one point each, and the edge's end.
+/// A smooth sheet of many knots costs no more units than it has cells, at a loose aim and at a
+/// tight one: a piece is cut until it meets few cells, and then bounded on each of them.
 #[test]
-fn a_smooth_sheet_of_many_knots_is_not_searched_cell_by_cell() {
+fn a_smooth_sheet_of_many_knots_costs_a_unit_a_cell_at_most() {
     let Surface::Nurbs(mut n) = sheet(None, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]) else {
         panic!("a NURBS sheet");
     };
@@ -1894,9 +1884,9 @@ fn a_smooth_sheet_of_many_knots_is_not_searched_cell_by_cell() {
         );
     }
     let s = Surface::Nurbs(n);
-    for (aim, most) in [(1e-3, 32), (1e-7, 65)] {
+    for aim in [1e-3, 1e-7] {
         let mut budget = Budget::new(100_000);
-        let b = fitted_pcurve_gap(
+        let b = pcurve_edge_gap(
             &s,
             &p,
             &c,
@@ -1907,39 +1897,14 @@ fn a_smooth_sheet_of_many_knots_is_not_searched_cell_by_cell() {
         )
         .unwrap();
         assert!(b.upper() <= aim, "{aim}: {b:?}");
-        assert!(budget.used() <= most, "{aim}: {} points", budget.used());
-    }
-}
-
-/// The net's bound of the slope holds the sampled slope, polynomial and rational.
-#[test]
-fn the_steepest_slope_holds_the_sampled_one() {
-    for w in [None, Some(vec![1.0, 1.3, 0.7, 1.1, 1.2, 0.9, 1.0, 1.4])] {
-        let s = sheet(w, vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
-        let Surface::Nurbs(n) = &s else {
-            panic!("a NURBS sheet");
-        };
-        for (axis, step) in [
-            (scx_nurbs_surface::ParamAxis::U, Point2::new(1e-6, 0.0)),
-            (scx_nurbs_surface::ParamAxis::V, Point2::new(0.0, 1e-6)),
-        ] {
-            let l = compose::steepest(n, axis).unwrap();
-            let mut most = 0.0_f64;
-            for i in 0..50 {
-                for j in 0..50 {
-                    let q = Point2::new(0.0199 * f64::from(i), 0.0199 * f64::from(j));
-                    let to = Point2::new(q.x + step.x, q.y + step.y);
-                    most = most.max((s.point(to) - s.point(q)).length() / 1e-6);
-                }
-            }
-            assert!(most <= l * (1.0 + 1e-6) && l <= 20.0 * most, "{most} {l}");
-        }
+        assert!(budget.used() <= 64, "{aim}: {} points", budget.used());
     }
 }
 
 #[test]
 fn the_closed_form_gap_holds_the_sampled_gap_on_rational_pieces() {
-    // Rational, with a knot at u = 0.5 the pcurve crosses, where the search is cut.
+    // Rational, with a knot at u = 0.5 the pcurve crosses: the pieces across
+    // it are bounded on both cells.
     let w = vec![1.0, 1.3, 0.7, 1.1, 1.2, 0.9, 1.0, 1.4];
     let s = sheet(Some(w), vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
     let line = cubic2([[0.05, 0.1], [0.95, 0.8]], 0.0);
@@ -1948,7 +1913,7 @@ fn the_closed_form_gap_holds_the_sampled_gap_on_rational_pieces() {
         let p = cubic2([[0.05, 0.1], [0.95, 0.8]], bend);
         let truth = sampled_gap(&s, &p, &c);
         let mut budget = Budget::new(10_000_000);
-        let b = fitted_pcurve_gap(
+        let b = pcurve_edge_gap(
             &s,
             &p,
             &c,

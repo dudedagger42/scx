@@ -38,15 +38,17 @@ use scx_num::extent1d::Extent1d;
 use scx_num::extent3d::Extent3d;
 use scx_num::fmath;
 use scx_num::frame::Sense;
+use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, NurbsCurve};
 use scx_ssi::analytic::{Contact, IntersectionCurve};
 use scx_surface::{Contact as Crossing, CurveSurfaceHit, Surface, intersect_curve};
 
 use super::{
-    Bound, Carry, Ins, NewEdge, NewLoop, OpenArc, Plan, Reach, Run, bound_use, box_corners,
-    closed_near, cut_at, enclose, extend, nth, open_arc, out_reversed, own_seam, placed, rail_of,
-    rail_sense, runs_of, shared_ok, span_of, spoke_growth, within,
+    Bound, Carry, Ins, NewEdge, NewLoop, OpenArc, Plan, Reach, Run, bound_curves, bound_use,
+    box_corners, closed_near, cut_at, enclose, extend, grown_reach, growth, nth, open_arc,
+    out_reversed, own_seam, placed, rail_of, rail_sense, runs_of, shared_ok, span_of, spoke_growth,
+    within,
 };
 use crate::error::{LocalDefect, LocalError};
 use crate::replace::{NewCurve, Work, absent, is_analytic};
@@ -353,13 +355,14 @@ pub(super) fn ring(
     faces: &[FaceId],
     cycles: &[Vec<Bound>],
     rails: &[Option<(Bound, Vec<Bound>)>; 2],
+    reach: &BTreeMap<FaceId, Length>,
     plan: &mut Plan,
 ) -> Result<Option<Reach>, LocalError> {
     let gone: BTreeSet<FaceId> = faces.iter().copied().collect();
     let Some(gap) = read(work, &gone, cycles, rails, plan)? else {
         return Ok(None);
     };
-    let Some(patch) = heal(work, &gone, &gap, plan)? else {
+    let Some(patch) = heal(work, faces, &gone, &gap, reach, plan)? else {
         return Ok(None);
     };
     let mut reach = Reach::whole(patch);
@@ -805,8 +808,10 @@ fn mouth_crosses(body: &Brep, mouth: EdgeId, rail: FaceId, top: FaceId, tol: f64
 /// found before any of it is written to the plan; returns the box of what it adds.
 fn heal(
     work: &mut Work<'_, '_>,
+    faces: &[FaceId],
     gone: &BTreeSet<FaceId>,
     gap: &Gap,
+    reach: &BTreeMap<FaceId, Length>,
     plan: &mut Plan,
 ) -> Result<Option<Extent3d>, LocalError> {
     let body = work.body;
@@ -952,7 +957,12 @@ fn heal(
             }
         }
     }
-    let sense = rail_sense(body, &used, p0, &ring.curve)?;
+    let sense = rail_sense(
+        body,
+        &used,
+        ring.curve.invert(p0, None)?.foot().at,
+        &ring.curve,
+    )?;
     let t0 = ring.curve.invert(p, None)?.foot().at;
     let Some(whole) = ring
         .curve
@@ -962,6 +972,18 @@ fn heal(
     else {
         return Ok(None);
     };
+    if !reach.is_empty() {
+        grown_mouths(
+            work,
+            faces,
+            gap,
+            &laid,
+            &ring.curve,
+            whole,
+            &extended,
+            reach,
+        )?;
+    }
 
     // Into the plan.
     let mut patch = enclose(&ring.curve, whole.min(), whole.max())?;
@@ -1067,6 +1089,60 @@ fn heal(
     Ok(Some(write.done()))
 }
 
+/// Each face's growth against the reach (`PT39`; the pin extends each of them by it,
+/// `ext_surface_rebuild`): the side and the top grow from their rails to the ring, each wall
+/// from its runs to its new mouth's arcs, and each face over the added parts of the seams and
+/// corners it holds.
+#[expect(clippy::too_many_arguments, reason = "the heal's own parts, read once")]
+fn grown_mouths(
+    work: &mut Work<'_, '_>,
+    faces: &[FaceId],
+    gap: &Gap,
+    laid: &[Laid<'_>],
+    ring: &Curve,
+    whole: Extent1d,
+    extended: &BTreeMap<EdgeId, (Curve, Extent1d)>,
+    reach: &BTreeMap<FaceId, Length>,
+) -> Result<(), LocalError> {
+    type Growth = (Vec<(Curve, Extent1d)>, Vec<(Curve, f64, f64)>);
+    let body = work.body;
+    let mut each: BTreeMap<FaceId, Growth> = BTreeMap::new();
+    for rail in [gap.side.bounds(), gap.top.bounds()] {
+        let face = nth(&rail, 0)?.face;
+        let at = each.entry(face).or_default();
+        at.0.extend(bound_curves(body, &rail)?);
+        at.1.push((ring.clone(), whole.min(), whole.max()));
+    }
+    for l in laid {
+        for w in &l.mouth.walls {
+            let old = bound_curves(body, &w.bounds)?;
+            each.entry(w.face).or_default().0.extend(old);
+        }
+        for a in &l.arcs {
+            let w = nth(&l.mouth.walls, a.wall)?;
+            if let (Some(s), Some(t)) = (a.stops.first(), a.stops.last()) {
+                let piece = (a.curve.clone(), s.0.min(t.0), s.0.max(t.0));
+                each.entry(w.face).or_default().1.push(piece);
+            }
+        }
+    }
+    for (e, (c, i)) in extended {
+        let edge = body.edge(*e).ok_or_else(|| absent((*e).into()))?;
+        let EdgeShape::Curve { interval: old, .. } = edge.shape() else {
+            return Err(absent((*e).into()));
+        };
+        for (lo, hi, _) in growth(work, c, *i, *old)? {
+            for f in work.fins(*e)? {
+                if let Some(at) = each.get_mut(&f) {
+                    at.1.push((c.clone(), lo, hi));
+                }
+            }
+        }
+    }
+    let each: Vec<_> = each.into_iter().map(|(f, (o, p))| (f, o, p)).collect();
+    grown_reach(work, faces, &each, reach)
+}
+
 /// The side's own seam, a line; `None` when it has none, or several on different lines.
 fn line_seam(work: &Work<'_, '_>, side: FaceId) -> Result<Option<EdgeId>, LocalError> {
     let body = work.body;
@@ -1148,7 +1224,7 @@ impl<'a> TopBite<'a> {
         } else {
             ([top.junction, wall.junction], [0, 1])
         };
-        let Some(mut cuts) = cut_at(curve, ivl, &lifted, ends, runs)? else {
+        let Some(mut cuts) = cut_at(work, curve, ivl, &lifted, ends, runs)? else {
             return Ok(None);
         };
         // Past a seam the pieces are taken back by the turns `open_arc` went on, to where the
@@ -1469,6 +1545,7 @@ fn bite_top<'m>(
         } else {
             let back = curve.reversed();
             let Some(was) = span_of(
+                work,
                 &back,
                 curve.point(interval.max()),
                 curve.point(interval.min()),
@@ -1649,7 +1726,7 @@ fn mouth_curve(
 }
 
 /// The traced pieces joined end to end into the closed curve through `at`, run from there.
-fn closed_from(
+pub(super) fn closed_from(
     work: &mut Work<'_, '_>,
     pieces: &[IntersectionCurve],
     at: Point3,

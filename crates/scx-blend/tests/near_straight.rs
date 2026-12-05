@@ -41,7 +41,7 @@ use scx_make::Span;
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::error::ErrorKind;
-use scx_num::fmath::{cos, sin, tan};
+use scx_num::fmath::{acos, atan, cos, hypot, sin, tan};
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
@@ -155,12 +155,17 @@ fn ask(edges: &[EdgeId], round: bool) -> BlendAsk {
 
 /// The blend, checked against the contract and for crossing faces when built.
 fn run(p: &Plate, round: bool, turn: TurnChoice) -> Result<Brep, InsertError> {
+    checked(&p.body, ask(&p.edges, round), turn)
+}
+
+/// `ask` on `body`, checked against the contract and for crossing faces when built.
+fn checked(body: &Brep, ask: BlendAsk, turn: TurnChoice) -> Result<Brep, InsertError> {
     let doc = Document::default();
     let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
     let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
     let out = blend_with(
-        &p.body,
-        &[ask(&p.edges, round)],
+        body,
+        &[ask],
         &BlendOptions {
             turn,
             ..BlendOptions::default()
@@ -213,9 +218,13 @@ fn nearest_vertex(b: &Brep, q: Point3) -> f64 {
 
 /// The kinks (degrees) of the pin's
 /// `blends_turn_round_a_corner_a_ten_thousandth_of_a_degree_off_straight` and
-/// `blends_join_at_a_near_straight_corner_only_within_the_vertex_check`, and two finer still.
-const KINKS: [f64; 13] = [
-    3e-7, 1e-6, 1e-5, 5e-5, 1e-4, 2e-4, 3e-4, 1e-3, 1.14e-3, 1.15e-3, 1.5e-3, 2e-3, 1e-2,
+/// `blends_join_at_a_near_straight_corner_only_within_the_vertex_check`, and two finer still;
+/// 0.35 and 0.375 are `a_near_straight_corner_joins_only_below_the_intersection_tolerance`'s
+/// convex pair, where the pin's over-side bound (#13911, `blend_corner::join_gap`) joins and
+/// then turns: scx mitres both, exactly.
+const KINKS: [f64; 15] = [
+    3e-7, 1e-6, 1e-5, 5e-5, 1e-4, 2e-4, 3e-4, 1e-3, 1.14e-3, 1.15e-3, 1.5e-3, 2e-3, 1e-2, 0.35,
+    0.375,
 ];
 
 #[test]
@@ -302,4 +311,201 @@ fn a_turn_too_near_straight_to_place_is_refused_by_name() {
         run(&p, true, TurnChoice::default())
             .unwrap_or_else(|e| panic!("1e-3 at 1e5 (convex {convex}): {e}"));
     }
+}
+
+/// A crease the pin refuses as tangent (its `CREASE_ANGLE`: faces within 89.5 degrees of
+/// binormal to normal, so turning under half a degree) is rounded here, against truth. The
+/// prism's upright edge at `(10, 0)` joins two side planes turning `turn` degrees (convex);
+/// it is rounded `r = 1000`. Truth: the round is the cylinder tangent to both planes, so its
+/// rails are the upright lines `r tan(turn / 2)` from the edge along each plane (their ends
+/// to 1e-9), and it takes off `h r^2 (tan(turn / 2) - turn / 2)`, the section between the
+/// two tangents and the arc, times the height.
+#[test]
+fn rounds_a_crease_the_pin_refuses_as_tangent() {
+    let (r, h) = (1000.0, 1.0);
+    for turn in [0.3_f64, 0.1] {
+        let t = turn.to_radians();
+        let (c, s) = (cos(t), sin(t));
+        let p2 = (10.0 + 10.0 * c, 10.0 * s);
+        let pts = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            p2,
+            (p2.0 - 5.0 * s, p2.1 + 5.0 * c),
+            (0.0, 5.0),
+        ];
+        let area: f64 = (0..pts.len())
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+                a.0 * b.1 - b.0 * a.1
+            })
+            .sum::<f64>()
+            / 2.0;
+        let body = prism(&pts, h);
+        let edge = edge_at(&body, Point3::new(10.0, 0.0, h / 2.0));
+        let ask = BlendAsk {
+            edges: vec![edge],
+            size: Size::Radius(mm(r)),
+            section: Section::Circle,
+        };
+        let b = checked(&body, ask, TurnChoice::default())
+            .unwrap_or_else(|e| panic!("turn {turn}: {e}"));
+        let d = r * tan(t / 2.0);
+        for z in [0.0, h] {
+            for q in [
+                Point3::new(10.0 - d, 0.0, z),
+                Point3::new(10.0 + d * c, d * s, z),
+            ] {
+                let off = nearest_vertex(&b, q);
+                assert!(off <= 1e-9, "turn {turn}: no rail end at {q:?} ({off})");
+            }
+        }
+        let want = h * r * r * (tan(t / 2.0) - t / 2.0);
+        let off = area * h - vol(&b);
+        assert!(
+            (off - want).abs() <= 1e-6 * want,
+            "turn {turn}: off {off}, want {want}"
+        );
+    }
+}
+
+/// The plate of [`plate`] drafted (the pin's `drafted_plate`): its outline at `z = 0`, the
+/// body running 2 down to `z = -2`, its walls leaning in 30 degrees, so they meet the top
+/// cap at 60 degrees and the bottom cap at 120. The two edges at `z` leaving the kink's
+/// vertex, the vertex, and the edges' unit normals into the cap there.
+fn drafted_plate(kink: f64, convex: bool, z: f64) -> (Brep, [EdgeId; 2], Point3, [[f64; 2]; 2]) {
+    let t = if convex { -kink } else { kink }.to_radians();
+    let (c, s) = (cos(t), sin(t));
+    let (u, n) = ([c, s], [s, -c]);
+    // the outline counterclockwise from above (the plate's runs clockwise)
+    let mut top = vec![
+        [0.0, 0.0],
+        [50.0, 0.0],
+        [50.0 + 40.0 * u[0], 40.0 * u[1]],
+        [50.0 + 40.0 * u[0] + 30.0 * n[0], 40.0 * u[1] + 30.0 * n[1]],
+        [0.0, -30.0],
+    ];
+    top.reverse();
+    let k = top.len();
+    // each edge's unit normal into the outline (left of a counterclockwise run)
+    let inward: Vec<[f64; 2]> = (0..k)
+        .map(|i| {
+            let (a, b) = (top[i], top[(i + 1) % k]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l = hypot(dx, dy);
+            [-dy / l, dx / l]
+        })
+        .collect();
+    // the bottom outline: every edge moved in by 2 tan 30
+    let h = 2.0 * tan(30.0_f64.to_radians());
+    let bottom: Vec<[f64; 2]> = (0..k)
+        .map(|i| {
+            let (na, nb) = (inward[(i + k - 1) % k], inward[i]);
+            let m = h / (1.0 + na[0] * nb[0] + na[1] * nb[1]);
+            [
+                top[i][0] + (na[0] + nb[0]) * m,
+                top[i][1] + (na[1] + nb[1]) * m,
+            ]
+        })
+        .collect();
+    let corners: Vec<Point3> = top
+        .iter()
+        .map(|q| Point3::new(q[0], q[1], 0.0))
+        .chain(bottom.iter().map(|q| Point3::new(q[0], q[1], -2.0)))
+        .collect();
+    let mut rings = vec![(0..k).collect::<Vec<_>>(), (k..2 * k).rev().collect()];
+    for i in 0..k {
+        let j = (i + 1) % k;
+        rings.push(vec![i, i + k, j + k, j]);
+    }
+    let doc = Document::default();
+    let body = scx_make::polyhedron(&corners, &rings, &mut PlainCx::new().cx(&doc))
+        .unwrap()
+        .body;
+    // the kink's vertex is the outline's fourth point (index 3 once reversed)
+    let ring = if z == 0.0 { &top } else { &bottom };
+    let v = ring[3];
+    let mid = |q: [f64; 2]| Point3::new((v[0] + q[0]) / 2.0, (v[1] + q[1]) / 2.0, z);
+    let edges = [edge_at(&body, mid(ring[2])), edge_at(&body, mid(ring[4]))];
+    (
+        body,
+        edges,
+        Point3::new(v[0], v[1], z),
+        [inward[2], inward[3]],
+    )
+}
+
+/// The pin's `a_near_straight_corner_s_join_holds_on_acute_and_obtuse_wedges` (#16627) and
+/// its over-side bound (#13911, `blend_corner::join_gap`): rounds r 1 on the drafted plate's
+/// edges at a kink of 0.97 and 1.03 times the angle where the pin's shared section stands the
+/// intersection tolerance off. The pin joins below it and turns above; scx turns at both, an
+/// exact mitre, so no gap bound is read (the module docs of `plan`). Truth: the rails on the
+/// cap are the edges moved the ball's reach `r cot(w / 2)` into it (`sqrt 3` on the 60 degree
+/// wedge at the top, `1 / sqrt 3` on the 120 degree one at the bottom), so the mitre's rib
+/// ends where they cross, `v + d (n_a + n_b) / (1 + n_a . n_b)`.
+#[test]
+fn rounds_mitre_at_near_straight_turns_on_drafted_walls() {
+    let (c, s) = (cos(30.0_f64.to_radians()), sin(30.0_f64.to_radians()));
+    let a_max = 2.0 * atan(2e-5_f64 / 2.0);
+    let k_max = acos((cos(a_max) - s * s) / (c * c)).to_degrees();
+    for (z, reach) in [(0.0, 3.0_f64.sqrt()), (-2.0, 1.0 / 3.0_f64.sqrt())] {
+        for f in [0.97, 1.03] {
+            for convex in [false, true] {
+                let kink = f * k_max;
+                let tag = format!("z {z}, kink {kink} (convex {convex})");
+                let (body, edges, v, [na, nb]) = drafted_plate(kink, convex, z);
+                let b = checked(&body, ask(&edges, true), TurnChoice::Mitre)
+                    .unwrap_or_else(|e| panic!("{tag}: {e}"));
+                let m = reach / (1.0 + na[0] * nb[0] + na[1] * nb[1]);
+                let q = v + Vec3::new((na[0] + nb[0]) * m, (na[1] + nb[1]) * m, 0.0);
+                let tol = 1e-9_f64.max(1e-15 / sin(kink.to_radians()));
+                let d = nearest_vertex(&b, q);
+                assert!(d <= tol, "{tag}: no vertex at {q:?} ({d})");
+            }
+        }
+    }
+}
+
+/// The pin's `a_variable_radius_round_takes_only_the_first_order_join_bound` (#13911): on
+/// the plate's convex corner 0.35 degrees off straight the pin joins rounds r 1 by its
+/// over-side bound, and calls the corner of rounds by a cubic law whose control radii are all
+/// 1 the Turn (its bound takes no varying offset). scx reads no gap bound: each top edge
+/// rounded by that law (a cross-section law of four values 1 from the edge's start) is the
+/// Turn too, the mitre, which scx takes through the setback route and refuses by name there,
+/// a round's size not one radius. The pin's own build of that Turn fails as well (its
+/// `find_fillet_brep_edge`, probed on the pin 12-05), so neither builds it.
+#[test]
+fn a_constant_law_round_at_a_near_straight_corner_is_refused_like_the_pin() {
+    use scx_blend::{CornerEvent, EdgeLaw, SetbackWhy, TurnKind};
+    use scx_surface::blend::{LawRound, Measure};
+    let p = plate(0.35, true, 0.0);
+    let asks: Vec<BlendAsk> = p
+        .edges
+        .iter()
+        .map(|&e| {
+            let from = p.body.edge(e).unwrap().start().id();
+            let law =
+                EdgeLaw::new(Measure::Radius, LawRound::CrossSection, &[mm(1.0); 4], from).unwrap();
+            BlendAsk {
+                edges: vec![e],
+                size: Size::law(law),
+                section: Section::Circle,
+            }
+        })
+        .collect();
+    let doc = Document::default();
+    let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let e = blend_with(&p.body, &asks, &BlendOptions::default(), &mut cx).expect_err("built");
+    assert!(
+        matches!(
+            e,
+            InsertError::ViaSetback {
+                event: CornerEvent::Turn(TurnKind::Mitre),
+                why: SetbackWhy::SizeNotRadius,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
 }

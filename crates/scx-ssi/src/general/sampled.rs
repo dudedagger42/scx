@@ -19,6 +19,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
 use scx_surface::Surface;
 
+use crate::analytic::Contact;
 use crate::error::SsiError;
 
 /// A loose branch as the pin's intersector would emit it: re-traced by Hermite cubic spans
@@ -28,10 +29,12 @@ use crate::error::SsiError;
 /// ([`onto`]), and each span is kept where the pin's span test passes on it, else halved
 /// ([`hermite_spans`]); the whole is then judged by [`sampled_deviation`]. `None` where the
 /// spans do not pass ([`MAX_HERMITE_SPANS`] reached, a span that cannot be halved or an end
-/// that does not solve) or the test fails: the branch is then refused as before.
+/// that does not solve) or the test fails: the branch is then refused as before. `contact`
+/// is the trace's own proof of how the surfaces meet along the branch.
 pub fn refit(
     curve: &NurbsCurve<3>,
     pcurves: &[Curve2; 2],
+    contact: Contact,
     surfaces: [&Surface; 2],
     tol: f64,
     budget: &mut Budget,
@@ -43,7 +46,7 @@ pub fn refit(
     // charged the share at most.
     let share = budget.remaining() / REFIT_BUDGET_SHARE;
     let mut own = Budget::new(share);
-    let out = refit_within(curve, pcurves, surfaces, tol, &mut own, stop);
+    let out = refit_within(curve, pcurves, contact, surfaces, tol, &mut own, stop);
     budget.charge(own.used().min(share))?;
     out
 }
@@ -52,6 +55,7 @@ pub fn refit(
 fn refit_within(
     curve: &NurbsCurve<3>,
     pcurves: &[Curve2; 2],
+    contact: Contact,
     surfaces: [&Surface; 2],
     tol: f64,
     budget: &mut Budget,
@@ -61,7 +65,8 @@ fn refit_within(
         return Ok(None);
     };
     let uv: [&NurbsCurve<2>; 2] = [na, nb];
-    let Some((spans, tangent)) = hermite_spans(curve, uv, surfaces, tol, budget, stop)? else {
+    let Some((spans, tangent)) = hermite_spans(curve, uv, contact, surfaces, tol, budget, stop)?
+    else {
         return Ok(None);
     };
     let (Some(c3), Some(pa), Some(pb)) = (
@@ -181,13 +186,21 @@ fn ends_at(
 /// `n_A x n_B`, on the branch's side and of its speed, and each pcurve's is the uv velocity
 /// on its surface that gives it. `None` where Newton does not settle within a sixteenth of
 /// `tol` (beside a pole, where a surface's chart is singular and the uv steps do not
-/// contract): there the pin's step fails too, and the branch stays refused. Where the
+/// contract): there the pin's step fails too, and the branch stays refused. On a branch proved
+/// a tangency ([`Contact::Tangent`]) the point is first solved as the surfaces' contact
+/// ([`touching`]), marked `tangent`, and as a crossing only where that has no root. Where the
 /// surfaces touch at the point (their normals parallel, [`SAMPLED_PARALLEL`]: a tangent
 /// node, where two branches cross) `n_A x n_B` has no direction, and beside one it is
 /// rounding that turns off the branch by more than the pin's span turn
 /// ([`PIN_SPAN_TURN`]): the derivative is then the branch's own, moved into the first
 /// surface's tangent plane, and the end is marked `tangent` (row `PT13f`, [`Taken`]).
-fn onto(e: Ends3, surfaces: [&Surface; 2], tol: f64, chord: Option<Vec3>) -> Option<Ends3> {
+fn onto(
+    e: Ends3,
+    contact: Contact,
+    surfaces: [&Surface; 2],
+    tol: f64,
+    chord: Option<Vec3>,
+) -> Option<Ends3> {
     let v3 = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let x0 = Point3::new(e.space.at[0], e.space.at[1], e.space.at[2]);
     let n = Vec3::from(v3(e.space.d1).normalized()?);
@@ -198,7 +211,18 @@ fn onto(e: Ends3, surfaces: [&Surface; 2], tol: f64, chord: Option<Vec3>) -> Opt
     };
     let mut last = f64::INFINITY;
     let mut settled = None;
-    for step in 0..ONTO_STEPS {
+    // Where the surfaces touch along the branch the crossing is a double root, which Newton
+    // nears slowly or not at all; the contact there is a simple one.
+    let touch = match contact {
+        Contact::Tangent => touching(x0, n, uv, surfaces, tol),
+        Contact::Transversal => None,
+    };
+    if let Some(t) = &touch {
+        uv = t.uv;
+        settled = Some((t.at, t.d1));
+    }
+    let steps = if touch.is_some() { 0 } else { ONTO_STEPS };
+    for step in 0..steps {
         let (pa, au, av) = partials(surfaces[0], uv[0])?;
         let (pb, bu, bv) = partials(surfaces[1], uv[1])?;
         let d = pa - pb;
@@ -256,8 +280,15 @@ fn onto(e: Ends3, surfaces: [&Surface; 2], tol: f64, chord: Option<Vec3>) -> Opt
         .flatten()
         .map(Vec3::from)
         .filter(|c| c.dot(toward).abs() >= scx_num::fmath::cos(PIN_SPAN_TURN));
-    let tangent = normals.is_none();
+    // A point of the contact solve is no crossing, whatever the normals' angle: its gap is
+    // computed, not proved, and it owes the contact's proof.
+    let tangent = touch.is_some() || normals.is_none();
     let along = if let Some(c) = normals {
+        c
+    } else if let Some(c) = touch
+        .map(|t| t.along)
+        .filter(|c| c.dot(toward).abs() >= scx_num::fmath::cos(PIN_SPAN_TURN))
+    {
         c
     } else {
         let d = chord.unwrap_or_else(|| v3(e.space.d1));
@@ -293,6 +324,121 @@ fn onto(e: Ends3, surfaces: [&Surface; 2], tol: f64, chord: Option<Vec3>) -> Opt
         ),
         tangent,
         near,
+    })
+}
+
+/// A point where two surfaces touch, as [`touching`] places it.
+struct Touching {
+    /// The middle of the two surface points.
+    at: Point3,
+    uv: [Point2; 2],
+    /// Each surface's first partials there.
+    d1: [(Vec3, Vec3); 2],
+    /// The unit direction of the line of contact.
+    along: Vec3,
+}
+
+/// The surfaces' contact on the plane through `x0` across `n`, from `uv`: Newton on
+/// `S_A - S_B` along `n` and along `e` (across the branch in the first surface), the middle
+/// of the two points on the plane, and the unit normals' parts along `e` equal. On that
+/// plane the two sections then have parallel tangents and their points are nearest each
+/// other, a simple root wherever their curvatures differ, where the crossing [`onto`] solves
+/// is a double one (the surfaces touch along a whole branch, research 88 `PF692`). The line of
+/// contact's direction is the root's derivative as the plane moves. `None` where it does not
+/// settle in [`ONTO_STEPS`] steps or the two points are farther apart than a sixteenth of `tol`
+/// ([`onto`]'s bar): the surfaces then do not touch there.
+fn touching(
+    x0: Point3,
+    n: Vec3,
+    mut uv: [Point2; 2],
+    surfaces: [&Surface; 2],
+    tol: f64,
+) -> Option<Touching> {
+    let mut frame: Option<(Vec3, f64)> = None;
+    for _ in 0..ONTO_STEPS {
+        let [a, b] = [turn(surfaces[0], uv[0])?, turn(surfaces[1], uv[1])?];
+        let (e, same) = if let Some(f) = frame {
+            f
+        } else {
+            let f = (
+                Vec3::from(a.n.cross(n).normalized()?),
+                if a.n.dot(b.n) < 0.0 { -1.0 } else { 1.0 },
+            );
+            *frame.insert(f)
+        };
+        let (d, m) = (a.p - b.p, a.p + (b.p - a.p) * 0.5);
+        let plane = (m - x0).dot(n);
+        let j = [
+            [a.su.dot(n), a.sv.dot(n), -b.su.dot(n), -b.sv.dot(n)],
+            [a.su.dot(e), a.sv.dot(e), -b.su.dot(e), -b.sv.dot(e)],
+            [
+                0.5 * a.su.dot(n),
+                0.5 * a.sv.dot(n),
+                0.5 * b.su.dot(n),
+                0.5 * b.sv.dot(n),
+            ],
+            [
+                a.nu.dot(e),
+                a.nv.dot(e),
+                -same * b.nu.dot(e),
+                -same * b.nv.dot(e),
+            ],
+        ];
+        let off = (a.n - b.n * same).dot(e);
+        let [du, dv, ds, dt] = solve4(&j, &[-d.dot(n), -d.dot(e), -plane, -off]).ok()?;
+        // How far the step moves the two surface points.
+        let moved = (a.su * du + a.sv * dv)
+            .length()
+            .max((b.su * ds + b.sv * dt).length());
+        if moved <= tol * CONTACT_STEP {
+            if d.length() > tol / 16.0 || plane.abs() > tol / 16.0 {
+                return None;
+            }
+            let [tu, tv, _, _] = solve4(&j, &[0.0, 0.0, 1.0, 0.0]).ok()?;
+            return Some(Touching {
+                at: m,
+                uv,
+                d1: [(a.su, a.sv), (b.su, b.sv)],
+                along: Vec3::from((a.su * tu + a.sv * tv).normalized()?),
+            });
+        }
+        uv = [
+            Point2::new(uv[0].x + du, uv[0].y + dv),
+            Point2::new(uv[1].x + ds, uv[1].y + dt),
+        ];
+    }
+    None
+}
+
+/// The share of the tolerance a step of [`touching`] moves its points by when it has settled.
+const CONTACT_STEP: f64 = 1e-3;
+
+/// A surface's point, first partials, unit normal and the normal's partials.
+struct Turn {
+    p: Point3,
+    su: Vec3,
+    sv: Vec3,
+    n: Vec3,
+    nu: Vec3,
+    nv: Vec3,
+}
+
+/// `s` at `uv` to second order, or `None` where it has no normal there.
+fn turn(s: &Surface, uv: Point2) -> Option<Turn> {
+    let j = s.jet::<2>(uv, [Approach::Above; 2]);
+    let (su, sv) = (j.get(1, 0)?, j.get(0, 1)?);
+    let (suu, suv, svv) = (j.get(2, 0)?, j.get(1, 1)?, j.get(0, 2)?);
+    let c = su.cross(sv);
+    let n = Vec3::from(c.normalized()?);
+    let size = c.length();
+    let of = |d: Vec3| (d - n * d.dot(n)) / size;
+    Some(Turn {
+        p: s.point(uv),
+        su,
+        sv,
+        n,
+        nu: of(suu.cross(sv) + su.cross(suv)),
+        nv: of(suv.cross(sv) + su.cross(svv)),
     })
 }
 
@@ -345,6 +491,7 @@ fn bezier3<const D: usize>(p: &[[f64; D]; 4], s: f64) -> [f64; D] {
 fn hermite_spans(
     curve: &NurbsCurve<3>,
     uv: [&NurbsCurve<2>; 2],
+    contact: Contact,
     surfaces: [&Surface; 2],
     tol: f64,
     budget: &mut Budget,
@@ -353,7 +500,7 @@ fn hermite_spans(
     let d = curve.domain();
     let (lo, hi) = (d.min(), d.max());
     let solved = |t: f64, side: Approach| {
-        ends_at(curve, uv, t, side).and_then(|e| onto(e, surfaces, tol, None))
+        ends_at(curve, uv, t, side).and_then(|e| onto(e, contact, surfaces, tol, None))
     };
     // An end of the branch at a tangent node (an end placed where the surfaces touch or
     // nearly do, or one whose span is within the tolerance, a piece inside the node's
@@ -365,7 +512,7 @@ fn hermite_spans(
     let at_chord = |e: &Ends3, side: Approach, from: &Ends3, to: &Ends3| {
         let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
         let c = v(to.space.at) - v(from.space.at);
-        ends_at(curve, uv, e.t, side).and_then(|f| onto(f, surfaces, tol, Some(c)))
+        ends_at(curve, uv, e.t, side).and_then(|f| onto(f, contact, surfaces, tol, Some(c)))
     };
     let Some(mut last) = solved(lo, Approach::Above) else {
         return Ok(None);

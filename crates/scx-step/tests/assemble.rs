@@ -201,3 +201,88 @@ fn a_closed_edge_on_a_spline_keeps_its_sense() {
         });
     }
 }
+
+/// The pin's `a_closed_edge_on_a_spline_that_runs_on_past_a_full_turn_is_the_turn_between_its_passes`
+/// (#17808): five quarter turns of the rational quadratic circle of radius 2 from (2, 0), a
+/// turn whose seam moved written as a spline that runs on past it, pass (0, 2) at 1 and at 5:
+/// a closed edge with its vertex there is the turn between, its middle at (0, -2); with its
+/// vertex at (2, 0), passed at 0 and 4, its middle is (-2, 0). Three quarters pass (0, 2)
+/// once and nine quarters three times: no loop there is the edge, and it is refused as an
+/// edge of no length, as on main.
+#[test]
+fn a_closed_edge_on_a_spline_that_runs_on_past_a_full_turn_is_the_turn_between_its_passes() {
+    use scx_nurbs::{KnotVector, NurbsCurve};
+    use scx_step::BuildError;
+    let quarters = |n: usize| {
+        let corners = [
+            [2.0, 0.0],
+            [2.0, 2.0],
+            [0.0, 2.0],
+            [-2.0, 2.0],
+            [-2.0, 0.0],
+            [-2.0, -2.0],
+            [0.0, -2.0],
+            [2.0, -2.0],
+        ];
+        let points: Vec<[f64; 3]> = (0..=2 * n)
+            .map(|i| corners[i % 8])
+            .map(|[x, y]| [x, y, 0.0])
+            .collect();
+        let weights = (0..points.len())
+            .map(|i| {
+                if i % 2 == 0 {
+                    1.0
+                } else {
+                    std::f64::consts::FRAC_1_SQRT_2
+                }
+            })
+            .collect();
+        let mut knots = vec![0.0; 3];
+        for k in 1..n {
+            knots.extend([k as f64; 2]);
+        }
+        knots.extend([n as f64; 3]);
+        let kv = KnotVector::new(2, knots).unwrap();
+        Curve::Nurbs(std::sync::Arc::new(
+            NurbsCurve::new(kv, points, Some(weights)).unwrap(),
+        ))
+    };
+    let edge = |curve: Curve, at: Point3| {
+        run(|doc, cx| {
+            let mut asm = Assembler::new(
+                doc,
+                SolidOrSheet::Sheet,
+                Uncertainty::Absent,
+                Vec::new(),
+                None,
+            );
+            let mut budget = cx.budget();
+            let v = asm.add_vertex(1, at).unwrap();
+            let spec = EdgeSpec {
+                entity: 10,
+                curve_entity: 11,
+                curve,
+                start: v,
+                end: v,
+                same_sense: true,
+            };
+            asm.add_edge(spec, &mut budget, cx.stop)
+                .map(|(e, sense)| (asm.edge_points(e)[0], sense))
+        })
+    };
+    for (at, middle) in [
+        (Point3::new(0.0, 2.0, 0.0), Point3::new(0.0, -2.0, 0.0)),
+        (Point3::new(2.0, 0.0, 0.0), Point3::new(-2.0, 0.0, 0.0)),
+    ] {
+        let (got, sense) = edge(quarters(5), at).unwrap();
+        assert!(got.distance(middle) < 1e-9, "{got:?} for {middle:?}");
+        assert_eq!(sense, Sense::Forward);
+    }
+    for n in [3, 9] {
+        let refused = edge(quarters(n), Point3::new(0.0, 2.0, 0.0));
+        assert!(
+            matches!(refused, Err(BuildError::Degenerate { edge: 10 })),
+            "{n} quarters: {refused:?}"
+        );
+    }
+}

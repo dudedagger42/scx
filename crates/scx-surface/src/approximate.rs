@@ -527,6 +527,71 @@ pub fn approximate_sampled<const D: usize>(
     search(&mut Sampled(source), aim, Limits::DEFAULT, budget, stop)
 }
 
+/// The certified distance of a given net from `source` at the same parameters, the net's
+/// domain the source's.
+pub(crate) struct NetBound {
+    /// The bound: within the aim where it could be proved so, else as tight as the branch and
+    /// bound comes.
+    pub(crate) bound: f64,
+    /// A point of the net is surely past the aim: a proof from below, past the rounding.
+    pub(crate) past: bool,
+}
+
+/// [`NetBound`] for `net`, whatever made it: the certificate [`approximate`] accepts its fit
+/// by, on each cell of the net's own knots, cut at the source's breaks.
+///
+/// # Errors
+///
+/// As [`approximate`]'s certificate: the net's enclosures, the budget and the stop flag.
+pub(crate) fn net_bound<const D: usize>(
+    source: &impl SurfaceFn<D>,
+    net: &NurbsSurface<D>,
+    within: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<NetBound, ApproximateError> {
+    /// A run of one parameter between knots, and the net's span it lies in.
+    type Run = ((f64, f64), usize);
+    let mut measure = Certified::new(source);
+    let spans = |axis| -> Result<Vec<Run>, ApproximateError> {
+        let k = net.knot_vector(axis);
+        let mut breaks: Vec<f64> = k.breakpoints().map(|(t, _)| t).collect();
+        breaks.dedup();
+        breaks
+            .windows(2)
+            .filter_map(|w| match w {
+                &[a, b] => Some((a, b)),
+                _ => None,
+            })
+            .map(|(a, b)| Ok(((a, b), k.span(a, Approach::Above)?)))
+            .collect()
+    };
+    let (us, vs) = (spans(ParamAxis::U)?, spans(ParamAxis::V)?);
+    let mut out = NetBound {
+        bound: 0.0,
+        past: false,
+    };
+    for &(u, i) in &us {
+        for &(v, j) in &vs {
+            stop.check()?;
+            let cell = Cell {
+                u,
+                v,
+                spans: [i, j],
+            };
+            let mut m = measure.cell(net, cell, within, budget, stop)?;
+            measure.tighten(net, cell, &mut m, within, Effort::Decide, budget, stop)?;
+            // A box is a cell's alone here: nothing is measured again.
+            measure.taken.clear();
+            out.bound = out.bound.max(m.bound.value());
+            if m.past {
+                return Ok(NetBound { past: true, ..out });
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The search's constants, as a value so the tests can lower the cap.
 #[derive(Debug, Clone, Copy)]
 struct Limits {

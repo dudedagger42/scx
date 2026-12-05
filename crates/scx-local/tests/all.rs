@@ -1,0 +1,30 @@
+// Written for solidcorex. Apache-2.0.
+//! All of this crate's integration tests as one test program: each file of `tests/` is a module
+//! here. `cargo xtask test-list` rewrites this list; `cargo xtask lint` fails on a file missing.
+
+mod blend;
+mod common;
+mod defeature;
+mod delete;
+mod delete_gaps;
+mod delete_reach;
+mod dome;
+mod draft;
+mod draft_roof;
+mod edge_edit;
+mod extend;
+mod fans;
+mod mate;
+mod move_faces;
+mod net_edit;
+mod outcome;
+mod project_trim;
+mod remove;
+mod replace;
+mod round_on_curved;
+mod round_walls;
+mod seam_step;
+mod src_c_local;
+mod subdivide;
+mod tp_kernel_untrim;
+mod untrim;

@@ -449,7 +449,8 @@ fn colour_number(id: u64, p: &[Param], index: usize) -> Result<f64> {
 /// `DRAUGHTING_MODEL` (a representation subtype a relationship may name), or a complex
 /// instance's `REPRESENTATION` record, else its first record named `…REPRESENTATION` with three
 /// parameters.
-fn representation_params(e: &Instance) -> Option<&[Param]> {
+#[must_use]
+pub fn representation_params(e: &Instance) -> Option<&[Param]> {
     if e.is_complex() {
         e.record("REPRESENTATION").or_else(|| {
             e.records()

@@ -459,6 +459,31 @@ fn an_edge_of_many_turns_has_a_pcurve_of_all_of_them() {
     }
 }
 
+/// A join asks first whether its curve turns further round the surface than a body's check
+/// follows (PF605j): a ring of seven turns on a cylinder does not, one of eight does (its
+/// eight samples are a whole period apart), and no curve on a plane does.
+#[test]
+fn a_curve_of_eight_turns_is_past_what_the_check_follows() {
+    use scx_num::units::Resolution;
+    let f = Frame::WORLD;
+    let r = 2.0;
+    let cyl = Surface::Cylinder(Cylinder::new(f, mm(r), FWD).unwrap());
+    let res = Resolution::new(mm(1e-5)).unwrap();
+    let c = ring(f, r, 5.0);
+    for (turns, past) in [(1.0, false), (7.0, false), (8.0, true), (20.0, true)] {
+        let got = scx_brep::turns_past_check(&cyl, &c, span(0.0, turns * TAU), res);
+        assert_eq!(got, past, "{turns} turns");
+    }
+    let plane = Surface::Plane(scx_surface::Plane::new(f));
+    let flat = ring(f, r, 0.0);
+    assert!(!scx_brep::turns_past_check(
+        &plane,
+        &flat,
+        span(0.0, 8.0 * TAU),
+        res
+    ));
+}
+
 /// A hole beside the seam of a cylinder wall lies in the wall's own turn: the inner loop is
 /// moved by whole periods to be nearest the outer loop, so every point of it is inside the
 /// outer loop's window in `u`, for a seam on either side of the hole and a turn of the whole

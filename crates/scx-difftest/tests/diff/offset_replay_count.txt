@@ -22,7 +22,7 @@ pin-on-cut-ball-cap-shell-in-3-closed truth=vol scx=truth pin=truth
 boss-touching-rim-r70-on-r600-shell-in-72-closed truth=vol scx=truth pin=truth
 cut-ball-cap-moves-out-10 truth=vol scx=truth pin=truth
 cut-ball-cap-moves-out-25-past-the-sphere truth=refuse scx=refused:PastSide pin=refused:OffsetRefused
-cone-side-broken-by-a-hole-shell-in-2-open-bottom truth=vol scx=truth pin=truth built sampled owed=TracedSpan
+cone-side-broken-by-a-hole-shell-in-2-open-bottom truth=vol scx=truth pin=truth
 slotted-frustum-lens-shell-in-1-closed truth=vol scx=truth pin=truth
 slotted-frustum-lens-shell-in-0.1-closed truth=vol scx=truth pin=truth
 frustum-on-ledge-shell-in-0.5-open-end-and-lid truth=vol scx=truth pin=truth built sampled owed=VertexGapCap

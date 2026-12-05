@@ -1,8 +1,8 @@
 // Written for solidcorex. Apache-2.0.
 //! FR5 (research 86 §4): section corners, judged against closed forms.
 //!
-//! The pin has no test rows for `section_corners` (its inventory row count is 0), so every
-//! test here is a truth: the exterior angles of a rectilinear outline (`convex - inside = 4`),
+//! The reach of a member's end past a box or round bars ports the pin's kernel tests
+//! (`query::section_corners`, #23490). The rest are truths: the exterior angles of a rectilinear outline (`convex - inside = 4`),
 //! the turning identity (`joint turns + arc sweeps = 2 pi` for a simple closed curve), the
 //! turn of a given kink (`-2 atan(h / half)`), and a line's passage through a box (slab
 //! arithmetic on a box with known sides, rotated and scaled).
@@ -16,12 +16,12 @@
 
 use core::f64::consts::{FRAC_PI_2, TAU};
 
-use scx_frames::corners::{CornersError, SectionBox, corners};
+use scx_frames::corners::{CornersError, RoundBar, SectionBox, corners, reach_through_rounds};
 use scx_num::fmath;
 use scx_num::frame::Sense;
 use scx_num::units::{Length, Resolution};
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::{Point3, Vec3};
+use scx_num::vector3d::{Point3, Vec3, sqrt};
 use scx_planar::{Region, Segment};
 
 fn res() -> Resolution {
@@ -535,4 +535,215 @@ fn a_box_and_a_direction_are_checked() {
         assert_eq!(e.kind(), scx_num::error::ErrorKind::Refused);
         assert!(!e.name().is_empty() && !e.to_string().is_empty());
     }
+}
+
+fn bar(a: (f64, f64, f64), b: (f64, f64, f64), radius: f64) -> RoundBar {
+    RoundBar {
+        a: Point3::new(a.0, a.1, a.2),
+        b: Point3::new(b.0, b.1, b.2),
+        radius,
+    }
+}
+
+/// The pin's `a_line_leaves_a_round_bar_at_its_far_side`: the bar of radius 10 about the X
+/// axis. From the axis straight up: out at 10; from 30 below at 45 degrees across it: out where
+/// it meets z = 10 on the far side, 40 sqrt 2 along. Along it and past it: none. A zero
+/// direction, a bad radius and a non-finite start or axis are refused.
+#[test]
+fn a_line_leaves_a_round_bar_at_its_far_side() {
+    let x = bar((0.0, 0.0, 0.0), (100.0, 0.0, 0.0), 10.0);
+    let up = x
+        .exit(Point3::new(5.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 2.0))
+        .unwrap();
+    assert!((up.unwrap() - 10.0).abs() < 1e-12, "{up:?}");
+    let across = x
+        .exit(Point3::new(0.0, 0.0, -30.0), Vec3::new(1.0, 0.0, 1.0))
+        .unwrap();
+    assert!(
+        (across.unwrap() - 40.0 * sqrt(2.0)).abs() < 1e-9,
+        "{across:?}"
+    );
+    assert_eq!(
+        x.exit(Point3::ORIGIN, Vec3::new(1.0, 0.0, 0.0)).unwrap(),
+        None
+    );
+    assert_eq!(
+        x.exit(Point3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 1.0, 0.0))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        x.exit(Point3::ORIGIN, Vec3::new(0.0, 0.0, 0.0)),
+        Err(CornersError::ZeroDirection)
+    );
+    let nan = bar((0.0, 0.0, 0.0), (100.0, 0.0, 0.0), f64::NAN);
+    assert!(matches!(
+        nan.exit(Point3::ORIGIN, Vec3::new(0.0, 0.0, 1.0)),
+        Err(CornersError::Radius { .. })
+    ));
+    assert_eq!(
+        x.exit(Point3::new(0.0, f64::NAN, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+        Err(CornersError::NotFinite)
+    );
+    let inf = bar((0.0, 0.0, 0.0), (f64::INFINITY, 0.0, 0.0), 10.0);
+    assert_eq!(
+        inf.exit(Point3::ORIGIN, Vec3::new(0.0, 0.0, 1.0)),
+        Err(CornersError::NotFinite)
+    );
+}
+
+/// The pin's `an_end_reaches_past_the_bars_it_lies_in_by_its_farthest_point`: an end on the X
+/// axis heading up, its section 10 across X and Y (z = -3 to 2 on a slant). The bar of radius
+/// 10 about the X axis is left where y^2 + z^2 = 100; along the slanted edge
+/// z = -0.5 + 0.5 y the exit is sqrt(100 - y^2) + 0.5 - 0.5 y, greatest at y = -sqrt 20:
+/// 5 sqrt 5 + 0.5, past the lowest corners' sqrt 75 + 3. The bar 100 off is not met.
+#[test]
+fn an_end_reaches_past_the_bars_it_lies_in_by_its_farthest_point() {
+    let end = Point3::new(50.0, 0.0, 0.0);
+    let rect = [
+        Point3::new(45.0, -5.0, -3.0),
+        Point3::new(55.0, -5.0, -3.0),
+        Point3::new(55.0, 5.0, 2.0),
+        Point3::new(45.0, 5.0, 2.0),
+    ];
+    let near_bar = bar((0.0, 0.0, 0.0), (100.0, 0.0, 0.0), 10.0);
+    let far_bar = bar((0.0, 100.0, 0.0), (100.0, 100.0, 0.0), 10.0);
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let reach = reach_through_rounds(end, up, &[rect], &[near_bar, far_bar], 1000.0).unwrap();
+    assert!((reach - (5.0 * sqrt(5.0) + 0.5)).abs() < 1e-9, "{reach}");
+    assert_eq!(
+        reach_through_rounds(end, up, &[rect], &[far_bar], 1000.0).unwrap(),
+        0.0
+    );
+    assert_eq!(
+        reach_through_rounds(end, up, &[rect], &[near_bar], 4.0).unwrap(),
+        4.0
+    );
+    assert_eq!(
+        reach_through_rounds(end, up, &[rect], &[near_bar], f64::NAN),
+        Err(CornersError::NotFinite)
+    );
+    assert!(matches!(
+        reach_through_rounds(end, up, &[rect], &[near_bar], -1.0),
+        Err(CornersError::Most { .. })
+    ));
+    assert_eq!(
+        reach_through_rounds(end, Vec3::new(0.0, 0.0, 0.0), &[rect], &[near_bar], 1.0),
+        Err(CornersError::ZeroDirection)
+    );
+    let bad = [rect[0], rect[1], rect[2], Point3::new(f64::NAN, 0.0, 0.0)];
+    assert_eq!(
+        reach_through_rounds(end, up, &[bad], &[near_bar], 1.0),
+        Err(CornersError::NotFinite)
+    );
+}
+
+/// The pin's `a_point_along_an_edge_can_leave_a_bar_later_than_every_corner`: the bar of
+/// radius 10 about the X axis, an end at the origin heading (1, 0, 1)/sqrt 2 and a section 10
+/// across along (1, 0, -1)/sqrt 2 and 4 along Y. The edge's middle leaves later than its ends;
+/// the reach matches a fine sweep of the whole rectangle and beats the corners'.
+#[test]
+fn a_point_along_an_edge_can_leave_a_bar_later_than_every_corner() {
+    let end = Point3::ORIGIN;
+    let r2 = core::f64::consts::FRAC_1_SQRT_2;
+    let (u, v) = (Vec3::new(r2, 0.0, -r2), Vec3::new(0.0, 1.0, 0.0));
+    let corner = |a: f64, b: f64| end + u * a + v * b;
+    let rect = [
+        corner(-5.0, -2.0),
+        corner(5.0, -2.0),
+        corner(5.0, 2.0),
+        corner(-5.0, 2.0),
+    ];
+    let x = bar((-100.0, 0.0, 0.0), (100.0, 0.0, 0.0), 10.0);
+    let toward = Vec3::new(r2, 0.0, r2);
+    let reach = reach_through_rounds(end, toward, &[rect], &[x], 1000.0).unwrap();
+    let exit = |p: Point3| x.exit(p, toward).unwrap().unwrap_or(0.0);
+    let corners = rect.iter().map(|p| exit(*p)).fold(0.0, f64::max);
+    let n = 400;
+    let mut swept = 0.0_f64;
+    for i in 0..=n {
+        for j in 0..=n {
+            let (a, b) = (
+                -5.0 + 10.0 * f64::from(i) / f64::from(n),
+                -2.0 + 4.0 * f64::from(j) / f64::from(n),
+            );
+            swept = swept.max(exit(corner(a, b)));
+        }
+    }
+    assert!(reach > corners + 0.1, "edge {reach} vs corners {corners}");
+    assert!(
+        reach >= swept - 1e-9 && reach - swept < 1e-3,
+        "{reach} vs swept {swept}"
+    );
+}
+
+/// The pin's `an_edge_whose_middle_leaves_a_bar_last_reaches_its_full_radius`: the bar of
+/// radius 10 about the line y = 0.5, z = 0, an end at the origin heading +Z and a section
+/// x in [-1, 1], y in [-9.4, 2.1]: the points at y = 0.5 leave at z = 10. Along the x = +-1
+/// edges the exit's turning point is a double root, whose discriminant rounds below 0.
+#[test]
+fn an_edge_whose_middle_leaves_a_bar_last_reaches_its_full_radius() {
+    let rect = [
+        Point3::new(-1.0, -9.4, 0.0),
+        Point3::new(1.0, -9.4, 0.0),
+        Point3::new(1.0, 2.1, 0.0),
+        Point3::new(-1.0, 2.1, 0.0),
+    ];
+    let x = bar((-100.0, 0.5, 0.0), (100.0, 0.5, 0.0), 10.0);
+    let reach = reach_through_rounds(
+        Point3::ORIGIN,
+        Vec3::new(0.0, 0.0, 1.0),
+        &[rect],
+        &[x],
+        1000.0,
+    )
+    .unwrap();
+    assert!((reach - 10.0).abs() < 1e-12, "{reach}");
+}
+
+/// The pin's `an_end_heading_into_a_box_corner_reaches_farthest_between_its_corners`: the box
+/// x < 10, y < 16 (along Z without end), an end at the origin heading (1, 1, 0)/sqrt 2 and a
+/// section 16 sqrt 2 across along (1, -1, 0) and 2 along Z. A point's exit is the nearer of
+/// (10 - x) sqrt 2 and (16 - y) sqrt 2: equal at (-3, 3), 13 sqrt 2, where the edge crosses
+/// y = x + 6. The corners leave at 8 sqrt 2 and 2 sqrt 2, the end at 10 sqrt 2. Along the box,
+/// nothing; a zero direction and a non-finite point are refused.
+#[test]
+fn an_end_heading_into_a_box_corner_reaches_farthest_between_its_corners() {
+    let end = Point3::ORIGIN;
+    let r2 = sqrt(2.0);
+    let rect = [
+        Point3::new(-100.0, -100.0, 0.0),
+        Point3::new(10.0, -100.0, 0.0),
+        Point3::new(10.0, 16.0, 0.0),
+        Point3::new(-100.0, 16.0, 0.0),
+    ];
+    let b = SectionBox::new(rect, res()).unwrap();
+    let section = [
+        Point3::new(-8.0, 8.0, -1.0),
+        Point3::new(8.0, -8.0, -1.0),
+        Point3::new(8.0, -8.0, 1.0),
+        Point3::new(-8.0, 8.0, 1.0),
+    ];
+    let toward = Vec3::new(1.0, 1.0, 0.0);
+    let reach = b.reach(end, toward, &[section]).unwrap().unwrap();
+    assert!((reach - 13.0 * r2).abs() < 1e-9, "{reach}");
+    let corners = section
+        .iter()
+        .filter_map(|p| b.passage(*p, toward).unwrap().exit())
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((corners - 8.0 * r2).abs() < 1e-9, "{corners}");
+    let alone = b.reach(end, toward, &[]).unwrap().unwrap();
+    assert!((alone - 10.0 * r2).abs() < 1e-9, "{alone}");
+    assert_eq!(
+        b.reach(end, Vec3::new(0.0, 0.0, 1.0), &[section]).unwrap(),
+        None
+    );
+    assert_eq!(
+        b.reach(end, Vec3::new(0.0, 0.0, 0.0), &[section]),
+        Err(CornersError::ZeroDirection)
+    );
+    let far = Point3::new(f64::INFINITY, 0.0, 0.0);
+    assert_eq!(b.reach(far, toward, &[]), Err(CornersError::NotFinite));
+    let bad = [section[0], section[1], section[2], far];
+    assert_eq!(b.reach(end, toward, &[bad]), Err(CornersError::NotFinite));
 }

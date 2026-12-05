@@ -5,7 +5,7 @@
 //! run; and the kept face turned back to its input seam where its rim allows.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-mod common;
+use crate::common;
 
 use core::f64::consts::PI;
 use scx_brep::op::PlainCx;
@@ -126,7 +126,9 @@ const DRUM: f64 = PI * 50.0 * 50.0 * 120.0;
 
 /// The hole's wall offset 2 into the drum: radius 5, its rim from 0.6 degrees before the
 /// drum's seam to 10.9 past it. Refused `ClosedTraced` before the step; now the drum less
-/// the radius-5 hole, and the drum keeps the turned seam (its rim crosses the input one).
+/// the radius-5 hole. The drum's seam is turned for the replacement and put back after,
+/// across the rim that crosses it (`scx_brep::seam::turn_back`, as the pin's `turn_seam`
+/// back): the drum's surface as it was, its seam cut in two by the hole.
 #[test]
 fn a_hole_offset_across_a_drum_s_seam() {
     let b = drum();
@@ -137,10 +139,14 @@ fn a_hole_offset_across_a_drum_s_seam() {
         Motion::Offset(mm(-2.0)),
         DRUM - hole(50.0, 5.0, 30.0),
     );
-    assert_ne!(
-        out.face(wall).unwrap().surface(),
-        b.face(wall).unwrap().surface()
-    );
+    let face = out.face(wall).unwrap();
+    assert_eq!(face.surface(), b.face(wall).unwrap().surface());
+    let uses: Vec<_> = face.record().loops.iter().flat_map(|l| &l.uses).collect();
+    let seam_uses = uses
+        .iter()
+        .filter(|u| uses.iter().filter(|w| w.edge == u.edge).count() == 2)
+        .count();
+    assert_eq!(seam_uses, 4);
 }
 
 /// Offset 1 out of the drum the rim shrinks away from the seam: the drum's seam is turned

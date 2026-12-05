@@ -167,8 +167,14 @@ fn two_pins_a_zone_apart_join_a_plate() {
                     // Open (PF605): the overlap a few units in its last places off a zone, in
                     // the turned pins one way round. One gap is measured several ways, each
                     // rounded its own way, and they disagree on which side of the zone it is.
+                    // The loops' writer reads an edge off a face past the zone, and its
+                    // certified distance straddles the zone: unproven, not a defect (PF1022).
                     let at_zone = k == 1 && !swap && d > 0.0 && (z - 1.0).abs() < 2e-11;
-                    if at_zone && made.as_ref().is_err_and(|e| e.starts_with("Defect(Loops")) {
+                    if at_zone
+                        && made
+                            .as_ref()
+                            .is_err_and(|e| e.starts_with("Unsupported(Pcurve"))
+                    {
                         open += 1;
                         continue;
                     }
@@ -181,4 +187,77 @@ fn two_pins_a_zone_apart_join_a_plate() {
     }
     assert!(fails.is_empty(), "{} {fails:#?}", fails.len());
     assert_eq!(open, 6, "the open rows");
+}
+
+/// PF605, PF740: two bosses side by side on a block, one higher by the gap. Up to one zone
+/// their tops join, and the joined top's edges up to a zone off its plane have no exact
+/// pcurve; its straight runs still lose the vertices the two bosses met at, as they do where
+/// every edge is on the plane. Over one zone both tops stay, with a riser.
+///
+/// The solid is measured unturned only: how much leaks from a joined top's volume depends on
+/// the turn (PF783).
+#[test]
+fn a_step_by_about_the_zone_keeps_no_vertex_inside_a_straight_run() {
+    let (mut fails, mut open, mut unproven, mut stray) = (Vec::new(), 0, 0, 0);
+    for (k, turn) in Turn::all().iter().enumerate() {
+        let slab = turn.block([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]);
+        let low = turn.block([-1.0, 0.0, 10.0], [2.0, 2.0, 2.0]);
+        for z in zones() {
+            let s = z * ZONE;
+            let high = turn.block([-1.0, -2.0, 10.0], [2.0, 2.0, 2.0 + s]);
+            for (order, first, then) in [("high first", &high, &low), ("low first", &low, &high)] {
+                for swap in [false, true] {
+                    let made = union(&slab, first, swap).and_then(|b| union(&b, then, swap));
+                    let case = format!("turn {k}, step {z} zones, {order}, swap {swap}");
+                    // Open (PF605): the step within 1e-9 of one zone, in the turned frame. The pin
+                    // builds the one it was asked, exactly one, with both tops.
+                    let at_zone = k == 1 && (z - 1.0).abs() < 1e-9;
+                    if at_zone && made.as_ref().is_err_and(|e| e.starts_with("Defect(Trace")) {
+                        open += 1;
+                        continue;
+                    }
+                    // A step 1e-10 under one zone: since PF990 the two tops' front edges run
+                    // along each other, and in two of the four orders one top's plane takes
+                    // the other's edge, its certified distance straddling the zone: unproven,
+                    // not a defect (PF1022).
+                    if at_zone
+                        && made
+                            .as_ref()
+                            .is_err_and(|e| e.starts_with("Unsupported(Pcurve"))
+                    {
+                        unproven += 1;
+                        continue;
+                    }
+                    let slack = match (k, z < 1.0 + 1e-9) {
+                        (_, false) => 0.0,
+                        (0, true) => 4.0 * s,
+                        (_, true) => f64::INFINITY,
+                    };
+                    if let Some(f) = fault(&made, 4016.0 + 4.0 * s, slack) {
+                        fails.push(format!("{case}: {f}"));
+                        continue;
+                    }
+                    let Ok(b) = made else { continue };
+                    let got = [b.faces().count(), b.edges().count(), b.vertices().count()];
+                    let (joined, apart) = ([11, 24, 16], [13, 30, 20]);
+                    // Nearer one zone than the heights' rounding, either is right.
+                    let ok = match z {
+                        z if (z - 1.0).abs() < 1e-9 => got == joined || got == apart,
+                        z if z < 1.0 => got == joined,
+                        _ => got == apart,
+                    };
+                    if !ok && at_zone && got == [12, 27, 18] {
+                        // Open (PF605) too: one top joined in part, one vertex left on its run.
+                        stray += 1;
+                    } else if !ok {
+                        fails.push(format!("{case}: {got:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{} {fails:#?}", fails.len());
+    assert_eq!(open, 24, "the open rows");
+    assert_eq!(unproven, 2, "the rows at the tie whose pcurve is unproven");
+    assert_eq!(stray, 2, "the rows at the tie with a vertex left");
 }

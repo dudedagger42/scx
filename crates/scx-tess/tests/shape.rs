@@ -34,7 +34,7 @@ use scx_tess::{
     MAX_MESH_MIN_ANGLE, MESH_MIN_ANGLE, Mesh, PlanStats, TessError, TessRefusal, TessSpec, plan,
     tessellate,
 };
-use scx_testkit::bodies::made::{Span, cylinder, extrude};
+use scx_testkit::bodies::made::{Span, cylinder, extrude, sphere};
 use scx_testkit::bodies::{Kind, generate};
 use scx_testkit::mesh as oracle;
 
@@ -115,7 +115,7 @@ fn sharpest(mesh: &Mesh) -> HashMap<FaceId, f64> {
     out
 }
 
-/// The distance from `q` to a plane or cylinder, in closed form.
+/// The distance from `q` to a plane, cylinder or sphere, in closed form.
 fn distance(surface: &Surface, q: Point3) -> f64 {
     let local = |f: &Frame| {
         let d = q - f.origin();
@@ -130,6 +130,10 @@ fn distance(surface: &Surface, q: Point3) -> f64 {
         Surface::Cylinder(s) => {
             let (x, y, _) = local(s.frame());
             (sqrt(x * x + y * y) - s.radius().mm()).abs()
+        }
+        Surface::Sphere(s) => {
+            let (x, y, z) = local(s.frame());
+            (sqrt(x * x + y * y + z * z) - s.radius().mm()).abs()
         }
         _ => panic!("no closed form"),
     }
@@ -188,7 +192,8 @@ fn closed_within(body: &Brep, mesh: &Mesh, chord: f64, fold_cos: f64) {
             .map(|u| u.face().id())
             .collect();
         faces.sort_unstable();
-        for w in line.points.windows(2) {
+        // A pole's edge is one point, on no triangle's side.
+        for w in line.points.windows(2).filter(|w| w[0] != w[1]) {
             let mut on = sides[&(w[0].min(w[1]), w[0].max(w[1]))].clone();
             on.sort_unstable();
             assert_eq!(on, faces, "segment {w:?} of {}", line.edge);
@@ -273,6 +278,32 @@ fn a_cylinder_holds_the_smallest_angle_and_the_chord() {
     let body = cylinder(&at(), mm(5.0), mm(20.0), &d).unwrap().body;
     for chord in [0.05, 0.005] {
         let (mesh, stats) = planned(&body, &shaped(chord, MESH_MIN_ANGLE));
+        assert!(stats.unshaped.is_empty(), "{chord}: {stats:?}");
+        for (f, a) in sharpest(&mesh) {
+            assert!(
+                a >= MESH_MIN_ANGLE * (1.0 - 1e-9),
+                "{chord} {f}: {} degrees",
+                a.to_degrees()
+            );
+        }
+        closed_within(&body, &mesh, chord, -0.99);
+        on_surfaces(&body, &mesh);
+    }
+}
+
+/// A sphere of radius 10, its poles included, at the pin's settings (chord 0.01, sides at most
+/// 2, 25 degrees): each pole is its cap's fan and the rest is shaped in space, so nothing is
+/// left sharper than asked, where the pin holds 20 degrees anywhere (the pin's
+/// `a_sphere_on_the_mesh_path_keeps_its_angle_at_its_poles`).
+#[test]
+fn a_sphere_keeps_its_angle_at_its_poles() {
+    let d = Document::default();
+    let body = sphere(&at(), mm(10.0), &d).unwrap().body;
+    for chord in [0.05, 0.01] {
+        let s = shaped(chord, MESH_MIN_ANGLE)
+            .with_edge_length(mm(2.0))
+            .unwrap();
+        let (mesh, stats) = planned(&body, &s);
         assert!(stats.unshaped.is_empty(), "{chord}: {stats:?}");
         for (f, a) in sharpest(&mesh) {
             assert!(

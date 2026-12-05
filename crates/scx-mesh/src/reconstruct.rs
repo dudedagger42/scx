@@ -4,11 +4,13 @@
 //!
 //! 1. [`crate::extrusion`]: the mesh as one prism of lines and arcs.
 //! 2. [`crate::parts`]: the mesh cut at its planar shoulders into prisms, joined.
-//! 3. [`crate::revolution`]: the mesh as one solid of revolution, its profile of lines and
+//! 3. [`crate::crossed`]: the mesh as the intersection of the extrusions of its matching end
+//!    caps along several axes, such as a block bored on two (the pin's `crossed`).
+//! 4. [`crate::revolution`]: the mesh as one solid of revolution, its profile of lines and
 //!    arcs turned into planes, cylinders, cones, spheres and tori (`ME6q`).
-//! 4. [`crate::mixed`]: the mesh cut along the rims of its planar faces' holes into
+//! 5. [`crate::mixed`]: the mesh cut along the rims of its planar faces' holes into
 //!    prisms and solids of revolution, joined by Booleans (ME-mix).
-//! 5. [`crate::faceted`]: planar faces through the mesh's own vertices.
+//! 6. [`crate::faceted`]: planar faces through the mesh's own vertices.
 //!
 //! A form that is not recognised (a typed reason) passes to the next, and its reason
 //! rides on the form that was; any error stops the whole. The fit is a request for the
@@ -26,6 +28,7 @@ use scx_make::Span;
 use scx_num::frame::Frame;
 use std::borrow::Cow;
 
+use crate::crossed::{NotCrossed, crossed_on};
 use crate::distance::{Fit, Proof};
 use crate::error::{MeshError, MeshRefusal};
 use crate::extrusion::{NotExtrusion, Recognised, extrusion_on};
@@ -87,6 +90,15 @@ pub enum Form {
         /// Why the whole was not one prism.
         extrusion: NotExtrusion,
     },
+    /// The intersection of extrusions along several axes, each of matching end caps.
+    Crossed {
+        /// How many extrusions were intersected.
+        axes: usize,
+        /// Why the whole was not one prism.
+        extrusion: NotExtrusion,
+        /// Why it was not shoulder parts.
+        parts: NotParts,
+    },
     /// One solid of revolution: planes, cylinders, cones, spheres and tori.
     Revolution {
         /// The profile's frame: the axis is its y axis through its origin, the profile
@@ -96,6 +108,8 @@ pub enum Form {
         extrusion: NotExtrusion,
         /// Why it was not shoulder parts.
         parts: NotParts,
+        /// Why it was not an intersection of extrusions.
+        crossed: NotCrossed,
     },
     /// Pieces cut along the holes of planar faces, each a prism or a solid of revolution,
     /// joined by Booleans.
@@ -106,6 +120,8 @@ pub enum Form {
         extrusion: NotExtrusion,
         /// Why it was not shoulder parts.
         parts: NotParts,
+        /// Why it was not an intersection of extrusions.
+        crossed: NotCrossed,
         /// Why it was not one solid of revolution.
         revolution: NotRevolution,
     },
@@ -115,6 +131,8 @@ pub enum Form {
         extrusion: NotExtrusion,
         /// Why it was not shoulder parts.
         parts: NotParts,
+        /// Why it was not an intersection of extrusions.
+        crossed: NotCrossed,
         /// Why it was not one solid of revolution.
         revolution: NotRevolution,
         /// Why it was not a mixed body.
@@ -184,6 +202,22 @@ pub fn reconstruct(mesh: &TriMesh, fit: Fit, cx: &mut Cx<'_>) -> Result<Reconstr
         }
         Recognised::NotRecognised { why } => why,
     };
+    let crossed = match crossed_on(mesh, fit, cx, &mut budget)? {
+        Recognised::Found(c) => {
+            let faces = sources(mesh, &c.body, deviation, &mut budget, cx.stop)?;
+            return Ok(Reconstructed {
+                body: c.body,
+                form: Form::Crossed {
+                    axes: c.axes,
+                    extrusion,
+                    parts,
+                },
+                faces,
+                proof: c.proof,
+            });
+        }
+        Recognised::NotRecognised { why } => why,
+    };
     let revolution = match revolution_on(mesh, fit, cx, &mut budget)? {
         Recognised::Found(v) => {
             let faces = sources(mesh, &v.made.body, deviation, &mut budget, cx.stop)?;
@@ -193,6 +227,7 @@ pub fn reconstruct(mesh: &TriMesh, fit: Fit, cx: &mut Cx<'_>) -> Result<Reconstr
                     frame: v.frame,
                     extrusion,
                     parts,
+                    crossed,
                 },
                 faces,
                 proof: v.proof,
@@ -209,6 +244,7 @@ pub fn reconstruct(mesh: &TriMesh, fit: Fit, cx: &mut Cx<'_>) -> Result<Reconstr
                     assembly: m.assembly,
                     extrusion,
                     parts,
+                    crossed,
                     revolution,
                 },
                 faces,
@@ -223,6 +259,7 @@ pub fn reconstruct(mesh: &TriMesh, fit: Fit, cx: &mut Cx<'_>) -> Result<Reconstr
         form: Form::Faceted {
             extrusion,
             parts,
+            crossed,
             revolution,
             mixed,
         },

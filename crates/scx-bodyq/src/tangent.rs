@@ -49,14 +49,22 @@ pub enum Tangency {
 /// surface's normal field (a closed form on analytic surfaces; no pcurve is read), signed
 /// to the faces' orientation across the edge, so a smooth edge's angle is 0 and a box edge's
 /// is pi / 2. A seam, or any edge with one analytic surface on both sides oriented alike,
-/// is `Tangent` with bound 0; a NURBS seam waits with every NURBS face.
+/// is `Tangent` with bound 0. A NURBS face, or a blend (its surface is its placed net), has
+/// no such field: its normal is read at its use's pcurve point on its NURBS form, the pin's
+/// route (the crate's `net_use` module), and a NURBS seam is decided like any other edge.
+///
+/// A circle about whose axis both faces' closed-form fields turn exactly (a round about a
+/// cylinder's or a plane's axis, its frames exactly orthonormal) has the same angle at
+/// every point, by symmetry: it is decided at one point, and a bracket there that
+/// straddles the angle is the `Undecided` answer.
 ///
 /// # Errors
 ///
 /// Refused for an edge the body does not have, a collapsed edge, an edge with fewer than
 /// two faces ([`OneSided`](crate::BodyqRefusal::OneSided)), or an angle not finite,
 /// negative or not below pi ([`Tolerance`](crate::BodyqRefusal::Tolerance)). Unsupported
-/// for more than two faces, or a NURBS face. Exhausted or cancelled by `budget` and `stop`.
+/// for more than two faces, or a face with neither a closed-form field nor a NURBS form
+/// read through a pcurve (a swept or offset face, a use with no pcurve). Exhausted or cancelled by `budget` and `stop`.
 pub fn tangent_all_along(
     body: &Brep,
     edge: EdgeId,
@@ -66,10 +74,15 @@ pub fn tangent_all_along(
 ) -> Result<Tangency, BodyqError> {
     let claim = angle_claim(max_angle)?;
     let e = Edge::of(body, edge)?;
-    let Faces::Two(f) = &e.faces else {
-        return Ok(Tangency::Tangent { bound: 0.0 });
+    let proof = match &e.faces {
+        Faces::Same => return Ok(Tangency::Tangent { bound: 0.0 }),
+        Faces::Two(f) => match claim.turned(&e, f, budget, stop)? {
+            Some(proof) => proof,
+            None => claim.along(&e, f, budget, stop)?,
+        },
+        Faces::Uses { sides, net } => claim.along_uses(&e, sides, *net, budget, stop)?,
     };
-    Ok(match claim.along(&e, f, budget, stop)? {
+    Ok(match proof {
         Proof::Holds(r) => Tangency::Tangent { bound: r.hi },
         Proof::Fails(at, angle) => Tangency::NotTangent { at, angle },
         Proof::Open(at, angle) => Tangency::Undecided { at, angle },

@@ -20,6 +20,7 @@
 
 mod blend;
 mod geometry;
+mod sweep;
 mod topology;
 
 use core::fmt;
@@ -29,6 +30,7 @@ use scx_num::error::ErrorKind;
 use super::{Brep, Curve, Surface};
 
 pub use blend::{BlendWhy, MAX_BLEND_DEPTH};
+pub use sweep::SweepWhy;
 
 /// The most items (records, points, knots, uses) a record from outside is taken to hold.
 pub const MAX_ITEMS: usize = 4_000_000;
@@ -203,7 +205,7 @@ pub enum StructureCause {
     FormNotNurbs,
     /// A form on a kind that has none.
     FormOnWrongKind,
-    /// A circle, ellipse, cylinder, cone, sphere, ball patch, torus, revolution or blend
+    /// A circle, ellipse, cylinder, cone, sphere, ball patch, torus, revolution, blend or sweep
     /// without its form: the label is only a name for the form.
     LabelWithoutForm,
     /// An interval with min not below max.
@@ -267,6 +269,8 @@ pub enum StructureCause {
         /// Why.
         why: BlendWhy,
     },
+    /// A sweep definition that is not well formed.
+    Sweep(SweepWhy),
 }
 
 impl StructureCause {
@@ -330,6 +334,7 @@ impl StructureCause {
             Self::PrimaryUse => "primary_use",
             Self::UseMismatch => "use_mismatch",
             Self::Blend { .. } => "blend",
+            Self::Sweep(_) => "sweep",
         }
     }
 }
@@ -403,6 +408,7 @@ impl fmt::Display for StructureCause {
             Self::PrimaryUse => f.write_str("an edge's first listed use is its first met"),
             Self::UseMismatch => f.write_str("each listed use is a use of the edge, once"),
             Self::Blend { field, why } => write!(f, "{field}: {why}"),
+            Self::Sweep(why) => write!(f, "sweep: {why}"),
         }
     }
 }

@@ -7,8 +7,10 @@
 //! |---|---|---|
 //! | plane | never a point | never |
 //! | cylinder, cone, sphere, torus | at the kind's pole `v` ([`Sphere::poles`], [`Cone::pole`], [`Torus::pole`]) exactly, or a circle about the axis whose diameter is at most `reach` | the sphere's meridian or the torus's tube when its diameter is at most `reach`; a cylinder's or cone's line never |
-//! | NURBS | [`NurbsSurface::collapse`] (certified on the control points) | the same |
+//! | NURBS | [`NurbsSurface::collapse_near`]: [`NurbsSurface::collapse`] (certified on the control points), a point a little past the knot range asked at the range with the reach less a certified bound on the move (the pin's `SurfaceEval::pole_within`) | the same |
 //! | procedural | its net's [`NurbsSurface::collapse`] at `reach` plus twice the net's bound | the same |
+//!
+//! [`NurbsSurface::collapse_near`]: scx_nurbs_surface::NurbsSurface::collapse_near
 //!
 //! The analytic poles are decided on the pole's `v` (exact) and otherwise on the circle's
 //! computed radius; a radius within its rounding of `reach / 2` may go either way, which only
@@ -29,11 +31,12 @@ impl Surface {
     /// # Errors
     ///
     /// [`SurfaceError::Collapse`] for a `uv` or `reach` that is not finite or a negative
-    /// `reach`; [`SurfaceError::Nurbs`] from [`NurbsSurface::collapse`] (a `uv` across the
-    /// knots' box, a line point that overflows); [`SurfaceError::OutsideDomain`] for a
-    /// procedural surface's `uv` past its net's knots.
+    /// `reach`; [`SurfaceError::Nurbs`] from [`NurbsSurface::collapse_near`] (a `uv` past the
+    /// knots' box by a shift not under `reach`, `CollapseCause::OffRange`; a line point that
+    /// overflows); [`SurfaceError::OutsideDomain`] for a procedural surface's `uv` past its
+    /// net's knots.
     ///
-    /// [`NurbsSurface::collapse`]: scx_nurbs_surface::NurbsSurface::collapse
+    /// [`NurbsSurface::collapse_near`]: scx_nurbs_surface::NurbsSurface::collapse_near
     pub fn collapse(&self, uv: Point2, reach: f64) -> Result<Collapse> {
         if !(reach.is_finite() && reach >= 0.0) {
             return Err(SurfaceError::Collapse(CollapseCause::Reach { reach }));
@@ -70,7 +73,7 @@ impl Surface {
                 2.0 * t.minor().mm() <= reach,
             ),
             Self::Nurbs(n) => n
-                .collapse([uv.x, uv.y], reach)
+                .collapse_near([uv.x, uv.y], reach)
                 .map_err(SurfaceError::Nurbs)?,
             Self::Procedural(p) => {
                 let at = scx_num::extent2d::Extent2d::from_bounds(uv.x, uv.y, uv.x, uv.y);

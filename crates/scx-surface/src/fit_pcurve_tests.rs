@@ -661,3 +661,54 @@ fn a_line_along_a_seam_keeps_to_one_copy() {
         }
     }
 }
+
+/// A curve that swings round a cylinder and back, `theta = a sin t` at height `cos t`: its
+/// angles span a band half a turn wide or more about any one line where `a` is a quarter turn
+/// or more, so its lift is made in pieces along the walk. Each is fitted on one
+/// copy of the angle throughout, and ends where it starts. Swings of under a quarter turn (one piece), most of a turn
+/// (the curve stays short of itself at the back) and over a turn and a half each way.
+#[test]
+fn a_curve_swinging_round_a_cylinder_and_back_fits_on_one_copy() {
+    let r = 2.0;
+    let wall = Surface::Cylinder(Cylinder::new(world(), mm(r), Sense::Forward).unwrap());
+    let (over, aim, stop) = (span(0.0, TAU), PcurveAim::within(1e-6), Stop::new());
+    for swing in [1.0, FRAC_PI_2, 2.5, 3.1, 10.0] {
+        let f = |t: f64| {
+            let (s, c) = fmath::sin_cos(swing * fmath::sin(t));
+            [r * c, r * s, fmath::cos(t)]
+        };
+        let edge = through(f, 0.0, TAU, 2400);
+        let got = spline_pcurve(
+            &edge,
+            &wall,
+            over,
+            aim,
+            res(1e-9),
+            &mut Budget::unlimited(),
+            &stop,
+        )
+        .unwrap_or_else(|e| panic!("swing {swing}: {e:?}"));
+        assert!(got.bound <= 1e-6, "swing {swing}: {}", got.bound);
+        let pc = got.curve();
+        let (to_edge, _) = sampled(&wall, &pc, &edge, |t| edge.point(t), over, 4000);
+        assert!(to_edge <= got.bound, "swing {swing}: {to_edge}");
+        // The image is the edge whatever whole turns `u` is off by; that it is one copy
+        // throughout shows in `u` itself, which is the angle's arc but for the chart's own
+        // pace inside each quarter (a few hundredths of a turn).
+        let period = match wall.domain().u {
+            scx_num::domain::ParamDomain::Periodic { period, .. } => period,
+            d => panic!("{d:?}"),
+        };
+        for i in 0..=4000 {
+            let t = TAU * f64::from(i) / 4000.0;
+            let turns = (pc.point(t).x - pc.point(0.0).x) / period;
+            let want = swing * fmath::sin(t) / TAU;
+            assert!(
+                (turns - want).abs() <= 0.05,
+                "swing {swing} at {t}: {turns} turns against {want}"
+            );
+        }
+        let (p, q) = (pc.point(0.0), pc.point(TAU));
+        assert!((p.x - q.x).abs() <= 1e-6, "swing {swing}: {p:?} {q:?}");
+    }
+}

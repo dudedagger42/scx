@@ -19,12 +19,13 @@
 //! (`fillet_exact::rational::plane_section`). Here it is the second trace of a chain whose
 //! first one failed, so a chain that traces on its edges keeps its net.
 
-use scx_brep::{Brep, EdgeId};
+use scx_brep::{Brep, EdgeId, FaceId};
 use scx_curve::{Curve, Ellipse};
-use scx_num::budget::Budget;
+use scx_num::budget::{Budget, Stop};
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
+use scx_num::vector3d::Point3;
 use scx_surface::Surface;
 use scx_surface::blend::{Size, Support};
 
@@ -86,6 +87,112 @@ pub(super) fn conic(
         .map(Curve::Ellipse)
 }
 
+/// The ball of `run` at its edge's end `i` (0 its start), with the station's bound, where
+/// both its rails reach the join there; `None` where either does not.
+pub(super) fn end_ball(
+    body: &Brep,
+    run: &Run,
+    i: usize,
+    budget: &mut Budget,
+) -> Result<Option<(Point3, f64)>, TraceError> {
+    let [a, b] = run.ends().map(|e| e.get(i).copied());
+    if !(matches!(a, Some(TraceEnd::Join { .. })) && matches!(b, Some(TraceEnd::Join { .. }))) {
+        return Ok(None);
+    }
+    let (_, ts) = curve_of(body, run.edge())?;
+    let t = if i == 0 { ts[0] } else { ts[1] };
+    let blend = run.blend();
+    budget.charge(1)?;
+    blend
+        .station_from(t, blend.supports().each_ref().map(|s| s.rail().point(t)))
+        .map(|s| Some((s.centre(), s.bound())))
+        .map_err(|cause| TraceError::Station {
+            edge: run.edge(),
+            cause,
+        })
+}
+
+/// Where `run`'s rail leaves its face across the smooth seam onto the face of `next`, the
+/// link it joins at its edge's end `i` (`j` that end of `next`'s edge): the crossing's
+/// certified spine parameter ([`crate::leave::leave`]) and the ball there (rows `PF1006`,
+/// `PF1017`). The pin's Join (`join::rolled_sides`, solidcore-blend
+/// `fillet_corner/topology/join.rs`; `fillet_geom/p2.rs` at a Join whose mate lies on the face
+/// a rail rolled onto) takes the seam at the joint out of the edges between the two blends
+/// where one blend's rail rolls over it onto the face the other blend runs on: nothing stands
+/// between them there, so they meet in one section, the rolled rail's ball, however far from
+/// the vertex the crossing is. The links meet at the crossing's section, and no roll-on piece
+/// (row `BL47b`) is built between them. `None` where one rail does not end at the join and the
+/// other cross there, the rails' faces are not one shared and one across the seam, no edge at
+/// the joint's vertex lies between the crossed face and `next`'s, `next` does not reach its
+/// join in both rails, or the rail's crossing is not read or is not that seam's.
+pub(super) fn crossing_ball(
+    body: &Brep,
+    run: &Run,
+    i: usize,
+    next: &Run,
+    j: usize,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<(f64, Point3)>, TraceError> {
+    let joined = |e: Option<&TraceEnd>| matches!(e, Some(TraceEnd::Join { .. }));
+    let ends = run.ends().map(|e| e.get(i).copied());
+    let (k, bracket) = match ends {
+        [Some(TraceEnd::Boundary { bracket }), b] if joined(b.as_ref()) => (0, bracket),
+        [a, Some(TraceEnd::Boundary { bracket })] if joined(a.as_ref()) => (1, bracket),
+        _ => return Ok(None),
+    };
+    if !next.ends().iter().all(|e| joined(e.get(j))) {
+        return Ok(None);
+    }
+    let (faces, theirs) = (run.faces(), next.faces());
+    let (Some(&off), Some(&kept)) = (faces.get(k), faces.get(1 - k)) else {
+        return Ok(None);
+    };
+    if theirs.contains(&off) || !theirs.contains(&kept) {
+        return Ok(None);
+    }
+    let Some(across) = (0..2).find(|&m| theirs.get(m).is_some_and(|f| !faces.contains(f))) else {
+        return Ok(None);
+    };
+    let Some(&onto) = theirs.get(across) else {
+        return Ok(None);
+    };
+    // the seam the rail rolls over is an edge at the joint between the crossed face and
+    // `next`'s face across (the pin's `rolled_sides`), read before the certified crossing is
+    // (its cost)
+    let edge = body
+        .edge(run.edge())
+        .ok_or_else(|| TraceError::NoEdge { edge: run.edge() })?;
+    let vertex = if i == 0 { edge.start() } else { edge.end() };
+    let seam =
+        |faces: Vec<FaceId>| faces.len() == 2 && faces.contains(&off) && faces.contains(&onto);
+    if !vertex
+        .edges()
+        .any(|e| seam(e.fins().map(|f| f.face).collect()))
+    {
+        return Ok(None);
+    }
+    let l = match crate::leave::leave(body, run, k, i, bracket, true, budget, stop) {
+        Ok(l) => l,
+        // no crossing read there: the leaves read it as their own ([`crate::leave::leaves_read`])
+        Err(TraceError::NoCrossing { .. } | TraceError::Grazing { .. }) => return Ok(None),
+        Err(cause) => return Err(cause),
+    };
+    if !l.smooth() || l.onto() != onto {
+        return Ok(None);
+    }
+    let [a, b] = l.t();
+    let t = 0.5 * (a + b);
+    let blend = run.blend();
+    blend
+        .station_from(t, blend.supports().each_ref().map(|s| s.rail().point(t)))
+        .map(|st| Some((t, st.centre())))
+        .map_err(|cause| TraceError::Station {
+            edge: run.edge(),
+            cause,
+        })
+}
+
 /// Whether the runs of `chain` meet at each join both of whose runs reach it in one ball, its
 /// centres within `tol` and the stations' bounds: runs on their own spines need not.
 pub(super) fn joined(
@@ -95,24 +202,6 @@ pub(super) fn joined(
     tol: f64,
     budget: &mut Budget,
 ) -> Result<bool, TraceError> {
-    // the run's ball at its end `i`, where both its rails reach the join there
-    let ball = |run: &Run, i: usize, budget: &mut Budget| -> Result<_, TraceError> {
-        let [a, b] = run.ends().map(|e| e.get(i).copied());
-        if !(matches!(a, Some(TraceEnd::Join { .. })) && matches!(b, Some(TraceEnd::Join { .. }))) {
-            return Ok(None);
-        }
-        let (_, ts) = curve_of(body, run.edge())?;
-        let t = if i == 0 { ts[0] } else { ts[1] };
-        let blend = run.blend();
-        budget.charge(1)?;
-        blend
-            .station_from(t, blend.supports().each_ref().map(|s| s.rail().point(t)))
-            .map(|s| Some((s.centre(), s.bound())))
-            .map_err(|cause| TraceError::Station {
-                edge: run.edge(),
-                cause,
-            })
-    };
     let ahead = |k: usize| {
         chain
             .links()
@@ -126,8 +215,8 @@ pub(super) fn joined(
             continue;
         };
         let (Some((p, ep)), Some((q, eq))) = (
-            ball(a, ahead(k), budget)?,
-            ball(b, 1 - ahead(next), budget)?,
+            end_ball(body, a, ahead(k), budget)?,
+            end_ball(body, b, 1 - ahead(next), budget)?,
         ) else {
             continue;
         };

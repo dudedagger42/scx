@@ -67,7 +67,27 @@ impl<const D: usize> CompatibleCurves<D> {
 
 /// `curve` with its knots `a + (k - c) / (d - c) (b - a)` for its domain `[c, d]`, the end
 /// knots exactly `a` and `b`; the curve itself when its domain is `[a, b]` already.
-fn map_domain<const D: usize>(
+/// Where [`CompatibleCurves::from_curves`] takes the parameter `t` of a curve on the domain
+/// `from` when it maps that curve onto the first curve's domain `onto`: the affine map, with
+/// the ends exact and an interior parameter kept inside (its rounding must not carry it onto
+/// or past an end). A curve already on `onto` keeps every parameter.
+#[must_use]
+pub fn mapped_parameter(t: f64, from: [f64; 2], onto: [f64; 2]) -> f64 {
+    let ([c, d], [a, b]) = (from, onto);
+    if (c, d) == (a, b) {
+        t
+    } else if t == c {
+        a
+    } else if t == d {
+        b
+    } else if c < t && t < d {
+        (a + (t - c) / (d - c) * (b - a)).clamp(a, b)
+    } else {
+        a + (t - c) / (d - c) * (b - a)
+    }
+}
+
+pub(crate) fn map_domain<const D: usize>(
     curve: &NurbsCurve<D>,
     a: f64,
     b: f64,
@@ -79,18 +99,7 @@ fn map_domain<const D: usize>(
     let knots = curve
         .knots()
         .iter()
-        .map(|&k| {
-            if k == c {
-                a
-            } else if k == d {
-                b
-            } else if c < k && k < d {
-                // Rounding must not carry an interior knot onto or past an end.
-                (a + (k - c) / (d - c) * (b - a)).clamp(a, b)
-            } else {
-                a + (k - c) / (d - c) * (b - a)
-            }
-        })
+        .map(|&k| mapped_parameter(k, [c, d], [a, b]))
         .collect();
     let knots = KnotVector::new(curve.degree(), knots)?;
     let weights = curve.weights().map(<[f64]>::to_vec);

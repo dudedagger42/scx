@@ -21,11 +21,13 @@ pub(crate) fn check_increasing(t: &[f64]) -> Result<(), FitError> {
 /// conditions (0 for a point alone, 1 for a tangent, ...; [`End::order`](super::End::order)).
 ///
 /// The curve has `n + 1 + start_order + end_order` control points. The interior knots are the
-/// averages of `degree` consecutive entries of the parameters with the first repeated
-/// `start_order` more times and the last `end_order` more: for no derivative condition
-/// `U[j + p] = (t[j] + ... + t[j + p - 1]) / p` (eq. 9.8), and for one at each end the
-/// book's eq. for end derivatives, which this reproduces. Every system with distinct
-/// parameters then satisfies the Schoenberg-Whitney condition.
+/// averages of windows of `degree` consecutive parameters, the windows starting at
+/// `i = 1 - start_order` and ending at `i = n - degree + end_order`, each clipped to the
+/// parameters there are: `U[p + 1 + (i - 1 + start_order)]` is the mean of
+/// `t[max(0, i)..=min(n, i + p - 1)]` (the pin's `crv_fit::p2::knots_high_end_derivs`). For no
+/// derivative condition no window is clipped, `U[j + p] = (t[j] + ... + t[j + p - 1]) / p`
+/// (eq. 9.8), and for one at each end each clipped window still holds `p` parameters (the
+/// book's eq. for end derivatives); for two or more an end window holds fewer.
 ///
 /// Errors when the parameters do not increase, when there are too few control points for the
 /// degree, and when an end's order is not below the degree.
@@ -57,14 +59,16 @@ pub fn averaging(
             needed: degree.saturating_add(1),
         });
     }
-    let site = |i: usize| -> f64 {
-        let k = i.saturating_sub(start_order).min(n);
-        t.get(k).copied().unwrap_or(last)
-    };
     let mut knots = vec![first; degree + 1];
+    // The window of knot `j` starts at `i = j - start_order` (the pin's `i` from `1 - k`), in
+    // the parameters from `max(0, i)` to `min(n, i + p - 1)`; `j >= 1` and the orders below
+    // the degree keep it within them and not empty.
     for j in 1..=r - degree {
-        let sum: f64 = (j..j + degree).map(site).sum();
-        knots.push(sum / degree as f64);
+        let from = j.saturating_sub(start_order);
+        let to = (j + degree - 1).saturating_sub(start_order).min(n);
+        let window = t.iter().skip(from).take((to + 1).saturating_sub(from));
+        let (sum, count) = window.fold((0.0, 0_usize), |(s, c), &x| (s + x, c + 1));
+        knots.push(sum / count as f64);
     }
     knots.extend(core::iter::repeat_n(last, degree + 1));
     Ok(KnotVector::new(degree, knots)?)

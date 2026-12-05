@@ -421,7 +421,8 @@ fn a_round_ending_at_a_shallow_crease_ends_on_the_plane_through_it() {
     // round's own face: the top's rail crosses its plane about 50 past the vertex, off the
     // flat bottom's edges. The round ends instead on the plane through the vertex that holds
     // the crease and is otherwise square to the edge, where the rising bottom's rail reaches
-    // its face's end on the crease (row PT7b). Truth is the corpus case's closed form: the
+    // its face's end on the crease: the vertex is smooth to the pin's tangency, and the cap
+    // holds the crease (the pin's `end_cap`). Truth is the corpus case's closed form: the
     // block 467.508936903, less the corner's spandrel between that plane and the far end
     // face, 7.560028058.
     let doc = Document::default();

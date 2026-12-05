@@ -19,12 +19,12 @@ use std::f64::consts::PI;
 use std::fmt::Write as _;
 
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
-use scx_brep::{Document, EdgeShape, UseGeom};
+use scx_brep::{Document, EdgeShape, PcurveWriteError, UseGeom};
 use scx_check::Class;
 use scx_curve::Curve;
 use scx_mass::{RelAccuracy, area, volume};
 use scx_num::budget::{Budget, Stop};
-use scx_num::cert::{Basis, Claim};
+use scx_num::cert::{Basis, Claim, Owed};
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
@@ -36,7 +36,7 @@ use scx_step::{
     BuildError, Built, GapKind, Note, ReadOptions, SolidOrSheet, Waits, build, build_closing_gaps,
     import, read,
 };
-use scx_surface::{Cylinder, Surface};
+use scx_surface::{Cylinder, Sphere, Surface};
 
 type V = [f64; 3];
 
@@ -474,6 +474,64 @@ fn a_cube_in_each_style_is_six_faces_twelve_edges_eight_vertices() {
     }
 }
 
+/// A cube whose top face lies on an `OFFSET_SURFACE` of a flat bicubic B-spline sheet 2 below
+/// it, its normal up (the pin's #25462, issue #15527: such a face was left out and the part
+/// came in open): the face is built on the offset's certified net, noted as a recognition
+/// within the file's uncertainty, and the cube closes with its volume.
+#[test]
+fn a_face_on_an_offset_of_a_spline_is_built() {
+    let mut w = W::default();
+    let faces = box_faces(
+        &mut w,
+        [0.0; 3],
+        [10.0, 20.0, 30.0],
+        BoxStyle::default(),
+        &mut |_, _| Vec::new(),
+    );
+    let top = faces[5];
+    // The sheet over x in [-5, 15], y in [-5, 25] at z = 28: rows along x, so S_u x S_v is +z.
+    let rows: Vec<String> = (0..4)
+        .map(|i| {
+            let ids: Vec<u64> = (0..4)
+                .map(|j| w.pt([-5.0 + 20.0 * i as f64 / 3.0, -5.0 + 10.0 * j as f64, 28.0]))
+                .collect();
+            format!("({})", list(&ids))
+        })
+        .collect();
+    let sheet = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',3,3,({}),.UNSPECIFIED.,.F.,.F.,.F.,(4,4),(4,4),(0.,1.),(0.,1.),.UNSPECIFIED.)",
+        rows.join(",")
+    ));
+    let off = w.add(format!("OFFSET_SURFACE('',#{sheet},2.,.F.)"));
+    let line =
+        w.s.lines()
+            .find(|l| l.starts_with(&format!("#{top}=")))
+            .unwrap()
+            .to_string();
+    let (head, plane) = line.trim_end_matches(",.T.);").rsplit_once(',').unwrap();
+    assert!(plane.starts_with('#'), "{line}");
+    w.s = w.s.replace(&line, &format!("{head},#{off},.T.);"));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{shell})"));
+    let s = built(&w.file(&[solid]));
+    assert_eq!(counts(&s), [2, 2, 6, 12, 8]);
+    assert_eq!(s.findings.class, Class::Solid);
+    let on_net = s
+        .body
+        .faces()
+        .filter(|f| matches!(f.surface(), Surface::Nurbs(_)))
+        .count();
+    assert_eq!(on_net, 1);
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| matches!(n, Note::Recognized { face, deviation } if *face == top && *deviation <= 1e-7)),
+        "{:?}",
+        s.notes
+    );
+    near(vol(&s), 6000.0);
+}
+
 /// The pin turned these without saying which entity; the build keeps the loops and the
 /// vertices and names each entity it turned.
 #[test]
@@ -517,20 +575,10 @@ fn two_vertices_at_one_point_are_not_joined() {
             ..Default::default()
         }))
         .unwrap_err();
-        // At one point the loops do not join and the records do not finish; a vertex 1 mm
-        // off its line leaves the line edge off the face's loop, a pcurve the closed forms
-        // do not give.
-        let refused = match off {
-            0.0 => matches!(e, BuildError::Unfinished(_)),
-            _ => matches!(
-                e,
-                BuildError::Pending {
-                    waits: Waits::PcurveFit,
-                    ..
-                }
-            ),
-        };
-        assert!(refused, "{off}: {e:?}");
+        // The loops do not join and the records do not finish, as the pin refuses a loop
+        // that is not connected. A vertex 1 mm off also leaves its line 1 mm off a face,
+        // past the largest tolerance a record takes, but the pin reads the loop first.
+        assert!(matches!(e, BuildError::Unfinished(_)), "{off}: {e:?}");
     }
 }
 
@@ -1254,8 +1302,10 @@ fn a_cylinder_written_as_a_bspline_is_built_as_the_cylinder() {
 
 /// A B-spline moved off the cylinder past the stated uncertainty is built as its own net
 /// (SP5; the net itself is checked in geom.rs's unit tests), never the cylinder. Its edges,
-/// the cylinder's circles, then lie off it past the zone: no fit of an off-surface edge is
-/// certified yet, so the build waits for the fitter by name (74 §67) rather than run it.
+/// the cylinder's whole circles, then lie off the net (a radian of the cylinder) by up to its
+/// diameter. They are fitted, as the pin fits them; the fit fails (the circle's uv jumps), and
+/// the build waits for the fitter by name. Were the fit to pass, the edges' gap and their run
+/// past the patch would refuse the body, as they refuse it in the pin.
 #[test]
 fn a_bspline_beyond_coincidence_with_a_cylinder_is_its_net_not_the_cylinder() {
     // The control point moved 0.05 mm against a stated uncertainty of 1e-7.
@@ -1276,6 +1326,79 @@ fn a_bspline_beyond_coincidence_with_a_cylinder_is_its_net_not_the_cylinder() {
     let b = built(&ex);
     assert_eq!(b.recognized.len(), 1);
     assert!(b.recognized[0].deviation.mm() <= 1e-7);
+}
+
+/// An elliptic tube (semi-axes 7.5 along x and 5 along y about (1, 2), z from 0 to 10) whose
+/// side is the exact rational B-spline of that elliptic cylinder, closed round its axis, and
+/// bounded by its two rim ellipses with no seam edge (the pin's #22870 family; PF121's
+/// `spline_axis_in`): the read joins the rims along the spline's own iso line, and the solid is
+/// `pi a b h`. The top rim's vertex is on the bottom's line, or opposite it, when the top rim is
+/// split where the seam meets it.
+#[test]
+fn a_closed_spline_band_with_no_seam_edge_gets_its_iso_line_as_seam() {
+    let (a, bb, h) = (7.5, 5.0, 10.0);
+    let f = Frame::new(
+        Point3::new(1.0, 2.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let round = Surface::Cylinder(Cylinder::new(f, Length::from_mm(bb), Sense::Forward).unwrap());
+    let turn = round.domain().u.period().unwrap();
+    let n = round
+        .to_nurbs(&Extent2d::from_bounds(0.0, 0.0, turn, h).unwrap())
+        .unwrap();
+    for top_opposite in [false, true] {
+        let mut w = W::default();
+        let surface = stretched_rational(&mut w, &n, a / bb);
+        let rim = |w: &mut W, z: f64, x: f64| {
+            let v = w.vertex([1.0 + a * x, 2.0, z]);
+            let ax = w.axis([1.0, 2.0, z], [0.0, 0.0, 1.0], [x, 0.0, 0.0]);
+            let e = w.add(format!("ELLIPSE('',#{ax},{},{})", real(a), real(bb)));
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{e},.T.)"))
+        };
+        let eb = rim(&mut w, 0.0, 1.0);
+        let et = rim(&mut w, h, if top_opposite { -1.0 } else { 1.0 });
+        let (ob, ot) = (w.oe(eb, true), w.oe(et, false));
+        let bounds = [w.bound(&[ob], true, true), w.bound(&[ot], false, true)];
+        let wall = w.face(&bounds, surface, true);
+        let ob = w.oe(eb, false);
+        let bottom_bound = w.bound(&[ob], true, true);
+        let bottom_plane = w.plane([1.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let bottom = w.face(&[bottom_bound], bottom_plane, false);
+        let ot = w.oe(et, true);
+        let top_bound = w.bound(&[ot], true, true);
+        let top_plane = w.plane([1.0, 2.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top = w.face(&[top_bound], top_plane, true);
+        let shell = closed_shell(&mut w, &[bottom, wall, top]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        let s = built(&w.file(&[solid]));
+        assert!(s.recognized.is_empty(), "{:?}", s.recognized);
+        assert!(s.raised.is_empty(), "{:?}", s.raised);
+        assert_eq!(s.faces.len(), 3);
+        // The rims, plus the top's second piece where it is split.
+        let pieces = if top_opposite { 3 } else { 2 };
+        assert_eq!(s.edges.len(), pieces, "{top_opposite}");
+        // The seam is the spline's iso line, the one NURBS curve.
+        let seams: Vec<_> = s
+            .body
+            .edges()
+            .filter(|e| {
+                matches!(
+                    e.shape(),
+                    EdgeShape::Curve {
+                        curve: Curve::Nurbs(_),
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(seams.len(), 1, "{top_opposite}");
+        // Placed from the sampled feet: the seam owes the placement's proof.
+        let owed = seams[0].accuracy().and_then(|r| r.basis.owed());
+        assert_eq!(owed, Some(Owed::SeamWinding), "{top_opposite}");
+        near(vol(&s), PI * a * bb * h);
+    }
 }
 
 /// SP5 (74 §67): the cylinder of `cylinder` (radius 5 about (1, 2), 0 to 10 high) with each
@@ -1787,7 +1910,8 @@ fn a_sheet_with_small_edge_gaps_is_sewn_by_close_gaps() {
 
 /// The cube whose first edge starts at a twin of its first corner: as written the loops
 /// through it do not close. Within the allowance the option joins the twin to its corner;
-/// 1 mm off it does not.
+/// 1 mm off it does not, and that face's loop does not close in uv (the pin refuses the body
+/// too: its loop is not connected).
 #[test]
 fn a_vertex_written_twice_is_joined_by_close_gaps_within_the_allowance() {
     let close = ReadOptions::default().closing_gaps();
@@ -1813,9 +1937,199 @@ fn a_vertex_written_twice_is_joined_by_close_gaps_within_the_allowance() {
     assert!(
         matches!(
             on.unbuilt[0].why,
-            BuildError::Stitch(_) | BuildError::Pending { .. } | BuildError::Unfinished(_)
+            BuildError::Pcurve {
+                cause: PcurveWriteError::LoopOpen { .. },
+                ..
+            }
         ),
         "{:?}",
         on.unbuilt
     );
+}
+
+/// `n` written as a `RATIONAL_B_SPLINE_SURFACE`, its control points stretched by `sx` along x
+/// about x = 1 (an affine image of a rational B-spline is the rational B-spline of its
+/// points, so the surface is exactly the stretched one).
+fn stretched_rational(w: &mut W, n: &scx_nurbs_surface::NurbsSurface<3>, sx: f64) -> u64 {
+    let (rows, cols) = (n.points().nrows(), n.points().ncols());
+    let mut rows_of_points = Vec::new();
+    let mut rows_of_weights = Vec::new();
+    for i in 0..rows {
+        let mut pts = Vec::new();
+        let mut ws = Vec::new();
+        for j in 0..cols {
+            let mut p = n.points().points()[i * cols + j];
+            p[0] = 1.0 + (p[0] - 1.0) * sx;
+            pts.push(format!("#{}", w.pt(p)));
+            ws.push(real(n.weights().unwrap().points()[i * cols + j]));
+        }
+        rows_of_points.push(format!("({})", pts.join(",")));
+        rows_of_weights.push(format!("({})", ws.join(",")));
+    }
+    let knots = |ax: ParamAxis| {
+        let kv = n.knot_vector(ax);
+        let (k, m): (Vec<f64>, Vec<usize>) = kv.breakpoints().unzip();
+        let k: Vec<_> = k.into_iter().map(real).collect();
+        let m: Vec<_> = m.iter().map(usize::to_string).collect();
+        (kv.degree(), m.join(","), k.join(","))
+    };
+    let (ud, um, uk) = knots(ParamAxis::U);
+    let (vd, vm, vk) = knots(ParamAxis::V);
+    w.add(format!(
+        "(BOUNDED_SURFACE()B_SPLINE_SURFACE({ud},{vd},({}),.UNSPECIFIED.,.F.,.F.,.F.)\
+         B_SPLINE_SURFACE_WITH_KNOTS(({um}),({vm}),({uk}),({vk}),.UNSPECIFIED.)\
+         GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        rows_of_points.join(","),
+        rows_of_weights.join(",")
+    ))
+}
+
+/// The upper half of an ellipsoid (semi-axes 7.5 along x, 5 along y and z about (1, 2, 0))
+/// whose dome is the exact rational B-spline of the stretched half sphere, closed round its
+/// axis with its top row one point, bounded by its rim ellipse alone: no seam edge and no
+/// `VERTEX_LOOP` at the top (the pin's `spline_axis_in` pole). The read runs a seam from the
+/// rim's vertex up the spline's iso line to the pole, and the solid is `2/3 pi a b c`.
+#[test]
+fn a_closed_spline_dome_with_no_seam_edge_gets_a_seam_to_its_pole() {
+    let (a, r) = (7.5, 5.0);
+    let f = Frame::new(
+        Point3::new(1.0, 2.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let ball = Surface::Sphere(Sphere::new(f, Length::from_mm(r), Sense::Forward).unwrap());
+    // u a turn, v from the equator (0.5) to the north pole (1).
+    let n = ball
+        .to_nurbs(&Extent2d::from_bounds(0.0, 0.5, 1.0, 1.0).unwrap())
+        .unwrap();
+    let mut w = W::default();
+    let dome = stretched_rational(&mut w, &n, a / r);
+    let v = w.vertex([1.0 + a, 2.0, 0.0]);
+    let ax = w.axis([1.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let e = w.add(format!("ELLIPSE('',#{ax},{},{})", real(a), real(r)));
+    let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{e},.T.)"));
+    let o = w.oe(rim, true);
+    let bound = w.bound(&[o], true, true);
+    let top = w.face(&[bound], dome, true);
+    let o = w.oe(rim, false);
+    let bound = w.bound(&[o], true, true);
+    let plane = w.plane([1.0, 2.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let base = w.face(&[bound], plane, false);
+    let shell = closed_shell(&mut w, &[base, top]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let s = built(&w.file(&[solid]));
+    assert!(s.recognized.is_empty(), "{:?}", s.recognized);
+    assert!(s.raised.is_empty(), "{:?}", s.raised);
+    let seams: Vec<_> = s
+        .body
+        .edges()
+        .filter(|e| {
+            matches!(
+                e.shape(),
+                EdgeShape::Curve {
+                    curve: Curve::Nurbs(_),
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(seams.len(), 1);
+    // Placed from the sampled feet: the seam owes the placement's proof.
+    let owed = seams[0].accuracy().and_then(|r| r.basis.owed());
+    assert_eq!(owed, Some(Owed::SeamWinding));
+    near(vol(&s), 2.0 / 3.0 * PI * a * r * r);
+}
+
+/// A patch of the elliptic tube of [`stretched_rational`] (semi-axes 7.5 along x and 5 along
+/// y about (1, 2)), written as its exact rational B-spline over the angles `0..turn` (a turn
+/// for the closed tube, half a turn for an open half), between the angles `t0` and `t1` and
+/// the heights 2 and 8: two arcs of its ellipses and two of its straight lines, alone as a
+/// sheet.
+fn elliptic_patch(turn: f64, t0: f64, t1: f64) -> Exchange {
+    let (a, bb) = (7.5, 5.0);
+    let f = Frame::new(
+        Point3::new(1.0, 2.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let round = Surface::Cylinder(Cylinder::new(f, Length::from_mm(bb), Sense::Forward).unwrap());
+    let whole = round.domain().u.period().unwrap();
+    let n = round
+        .to_nurbs(&Extent2d::from_bounds(0.0, 0.0, whole * turn, 10.0).unwrap())
+        .unwrap();
+    let mut w = W::default();
+    let surface = stretched_rational(&mut w, &n, a / bb);
+    let at = |t: f64, z: f64| [1.0 + a * fmath::cos(t), 2.0 + bb * fmath::sin(t), z];
+    let [p00, p10, p11, p01] = [at(t0, 2.0), at(t1, 2.0), at(t1, 8.0), at(t0, 8.0)];
+    let [v00, v10, v11, v01] = [p00, p10, p11, p01].map(|p| w.vertex(p));
+    let arc = |w: &mut W, z: f64, s: u64, e: u64| {
+        let ax = w.axis([1.0, 2.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let el = w.add(format!("ELLIPSE('',#{ax},{},{})", real(a), real(bb)));
+        w.add(format!("EDGE_CURVE('',#{s},#{e},#{el},.T.)"))
+    };
+    let bottom = arc(&mut w, 2.0, v00, v10);
+    let top = arc(&mut w, 8.0, v01, v11);
+    let right = w.line_edge((v10, p10), (v11, p11), true);
+    let left = w.line_edge((v00, p00), (v01, p01), true);
+    let oes = [
+        w.oe(bottom, true),
+        w.oe(right, true),
+        w.oe(top, false),
+        w.oe(left, false),
+    ];
+    let bx = w.bound(&oes, true, true);
+    let face = w.face(&[bx], surface, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let item = w.add(format!("SHELL_BASED_SURFACE_MODEL('patch',(#{shell}))"));
+    w.file(&[item])
+}
+
+/// The pin's `reseam` (`reseamed`, `gap_middle_of`): a face lying across a closed spline's
+/// seam with no seam edge. The pin moves the patch's start into the widest gap its boundary
+/// leaves; scx lifts the loop across the period as it is, so the face is built on the patch
+/// as written, with the area of the same patch lying away from the seam (the ellipse's
+/// mirror image across its minor axis).
+#[test]
+fn a_patch_across_a_closed_splines_seam_is_built_as_one_away_from_it() {
+    let across = built(&elliptic_patch(1.0, -PI / 6.0, PI / 6.0));
+    let away = built(&elliptic_patch(1.0, 5.0 * PI / 6.0, 7.0 * PI / 6.0));
+    assert_eq!(across.faces.len(), 1);
+    let (x, y) = (sheet_area(&across), sheet_area(&away));
+    assert!((x - y).abs() < 1e-9 * y, "{x} against {y}");
+}
+
+/// The pin's `extend` (`extended`, `MAX_EXTENSION`): a face whose edges run a little past
+/// its spline patch's knot range (the open half tube, the face from just before its start, or
+/// to just past its end) is built on the patch continued by its end pieces, with a note,
+/// and has the area of the same patch on the closed tube, which reaches it. Past five percent
+/// of the end span (a quarter turn) the patch is not continued and the face is refused, as
+/// the pin's record refuses a pcurve past the knot range.
+#[test]
+fn a_spline_patch_short_of_its_edges_is_continued_to_them() {
+    for (t0, t1) in [(-0.001, 0.4), (-0.05, 0.4), (PI - 0.4, PI + 0.01)] {
+        let s = built(&elliptic_patch(0.5, t0, t1));
+        let truth = sheet_area(&built(&elliptic_patch(1.0, t0, t1)));
+        let x = sheet_area(&s);
+        assert!(
+            (x - truth).abs() < 1e-9 * truth,
+            "{t0} {t1}: {x} against {truth}"
+        );
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| matches!(n, Note::PatchContinued { .. })),
+            "{t0} {t1}: {:?}",
+            s.notes
+        );
+    }
+    let on = built(&elliptic_patch(0.5, 0.0, 0.4));
+    assert!(
+        !on.notes
+            .iter()
+            .any(|n| matches!(n, Note::PatchContinued { .. }))
+    );
+    let past = try_built(&elliptic_patch(0.5, -0.1, 0.4)).unwrap_err();
+    assert!(matches!(past, BuildError::PastPatch { .. }), "{past:?}");
 }

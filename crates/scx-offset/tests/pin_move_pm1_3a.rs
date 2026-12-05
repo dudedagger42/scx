@@ -27,8 +27,12 @@ use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape, FaceId};
 use scx_check::{Class, Scope};
+use scx_curve::Curve;
+use scx_make::PatchSide;
+use scx_make::loft::loft_sheet;
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
+use scx_num::extent1d::Extent1d;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
@@ -259,29 +263,28 @@ fn bezier_ring(cvs: &[[f64; 2]; 16]) -> Vec<[f64; 2]> {
 /// #23056: the ruled loft of [`WIDE`] at y = 0 and [`NARROW`] at y = 60, one closed face
 /// with a seam, thickened 3 to its outside.
 fn thickened_closed_loft() -> Brep {
-    use scx_nurbs::KnotVector;
-    use scx_nurbs_surface::{Net, NurbsSurface};
-    let (a, b) = (bezier_ring(&WIDE), bezier_ring(&NARROW));
-    let mut points = Vec::new();
-    for (p, q) in a.iter().zip(&b) {
-        points.push([p[0], 0.0, p[1]]);
-        points.push([q[0], 60.0, q[1]]);
-    }
+    use scx_nurbs::{KnotVector, NurbsCurve};
     let mut knots = vec![0.0; 4];
     for i in 1..16 {
         knots.extend([f64::from(i); 3]);
     }
     knots.extend([16.0; 4]);
-    let surface = NurbsSurface::new(
-        KnotVector::new(3, knots).unwrap(),
-        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
-        Net::new(a.len(), 2, points).unwrap(),
-        None,
+    let knots = KnotVector::new(3, knots).unwrap();
+    let section = |cvs, y| {
+        let points = bezier_ring(cvs).iter().map(|p| [p[0], y, p[1]]).collect();
+        let curve = NurbsCurve::new(knots.clone(), points, None).unwrap();
+        let on = Extent1d::new(0.0, 16.0).unwrap();
+        vec![PatchSide::new(Curve::Nurbs(curve.into()), on)]
+    };
+    let sections = [section(&WIDE, 0.0), section(&NARROW, 60.0)];
+    let sheet = loft_sheet(
+        &sections,
+        1,
+        [scx_make::loft::Leave::default(); 2],
+        &mut PlainCx::new().cx(&Document::default()),
     )
-    .unwrap();
-    let sheet = scx_make::nurbs_sheet(surface, None, &mut PlainCx::new().cx(&Document::default()))
-        .unwrap()
-        .body;
+    .unwrap()
+    .body;
     // outside: a point above the loft's top, beyond its wall
     let how = Thicken::Toward {
         point: Point3::new(0.0, 30.0, 100.0),
@@ -438,7 +441,7 @@ fn rounded(case: &str, b: &Brep, edges: Vec<EdgeId>, r: f64) -> Brep {
 /// four slanted edges rounded 4, its top loop 2, shelled 1.5 inwards open at the bottom.
 /// The pin's analytic volume (its case's method, converged to 3e-10): 8884.295533.
 #[test]
-#[ignore = "Open: the top loop round misses its end vertex (Finish UseEndOffVertex), research 80 PM1-3ac"]
+#[ignore = "Open: the part builds now; the shell refuses Unsupported(Blend { why: Chain }): every face is asked, so the top loop round meets the slanted rounds as a chain whose rounds are asked themselves (scx-offset blends.rs). No round collapses at this wall, so the collapsed-face drop does not apply. research 80 PM1-3ac"]
 fn a_drafted_box_with_rounded_edges_shells_open_at_its_bottom() {
     let t = 10.0 * scx_num::fmath::tan(1.0_f64.to_radians());
     let corners: Vec<Point3> = [(0.0, 0.0), (10.0, t)]

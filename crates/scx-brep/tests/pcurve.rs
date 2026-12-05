@@ -20,12 +20,13 @@ use core::f64::consts::{FRAC_PI_2, TAU};
 use std::sync::Arc;
 
 use scx_brep::{
-    Brep, Document, Draft, EdgeGeom, EdgeId, EdgeShape, FaceId, FaceRecord, Given,
+    Between, Brep, Document, Draft, EdgeGeom, EdgeId, EdgeShape, FaceId, FaceRecord, Given,
     PcurveWriteError, RegionId, ShellId, ShellRecord, UseGeom, UvSide, VertexId, VertexRecord,
+    between_samples, undecided,
 };
 use scx_curve::{Circle, Circle2, Curve, Curve2, Line};
 use scx_num::budget::{Budget, Stop};
-use scx_num::cert::{Basis, Recorded};
+use scx_num::cert::{Basis, Owed, Recorded};
 use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
@@ -38,7 +39,9 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
 use scx_ssi::analytic::{Intersection, section_by_plane};
-use scx_surface::{Closed, Cone, Cylinder, Plane, Sphere, Surface, pcurve_of};
+use scx_surface::{
+    Closed, Cone, Cylinder, Definition, Offset, Plane, Procedural, Sphere, Surface, pcurve_of,
+};
 use scx_testkit::bodies::{Kind, generate};
 use scx_testkit::topology::{dog_leg, jumps, passes_pole};
 
@@ -926,8 +929,9 @@ fn the_fitting_writer_fits_a_circle_on_a_nurbs_disk() {
 }
 
 /// A given pcurve with no bound (01 §2.1): one on its edge to rounding keeps none, one off it
-/// inside its edge's reach records its certified distance, and one past the reach is refused
-/// with the gap: no smaller figure is written for it.
+/// inside its edge's tube (the edge's reach and the face's zone, the pin's Edge test 13)
+/// records its certified distance, and one past the tube is refused with the gap: no smaller
+/// figure is written for it.
 #[test]
 fn a_given_pcurve_with_no_bound_records_its_distance() {
     let f = frames()[1];
@@ -969,6 +973,12 @@ fn a_given_pcurve_with_no_bound_records_its_distance() {
         assert!(matches!(r.basis, Basis::Certified(_)), "{off}: {r:?}");
         assert!(got >= off * (1.0 - 1e-6) && got <= zone, "{off}: {got}");
     }
+    // past the edge's own reach, inside its tube
+    let off = 1.5 * zone;
+    let r = written(&d, off).unwrap().unwrap();
+    let got = r.acc.length().mm();
+    assert!(matches!(r.basis, Basis::Certified(_)), "{r:?}");
+    assert!(off * (1.0 - 1e-6) <= got && got <= 2.0 * zone, "{got}");
     let off = 3.0 * zone;
     let got = written(&d, off).unwrap_err();
     assert!(
@@ -1286,5 +1296,257 @@ fn a_first_loop_wound_clockwise_is_refused() {
     assert_eq!(
         d.exact_face_loops(&plane, &[hole], &doc).unwrap_err(),
         PcurveWriteError::Reversed { lp: 0 }
+    );
+}
+
+/// A closed spline through `pts`, of degree `p` and clamped.
+fn spline(p: usize, pts: Vec<[f64; 3]>) -> Curve {
+    let n = pts.len();
+    let mut knots = vec![0.0; p];
+    knots.extend(
+        (0..=n - p).map(|k| {
+            f64::from(u32::try_from(k).unwrap()) / f64::from(u32::try_from(n - p).unwrap())
+        }),
+    );
+    knots.extend(vec![1.0; p]);
+    let knots = KnotVector::new(p, knots).unwrap();
+    Curve::Nurbs(Arc::new(NurbsCurve::new(knots, pts, None).unwrap()))
+}
+
+/// A spline on its surface at the nine samples its pcurve is checked at, and off it between
+/// them (research 91, row 1): inside the zone its use records the proved distance, past it
+/// the body is refused, and one that lies on the surface has no record.
+#[test]
+fn a_spline_off_its_surface_between_samples_is_recorded_or_refused() {
+    for f in frames() {
+        let plane = Surface::Plane(Plane::new(f));
+        let wall = Surface::Cylinder(Cylinder::new(f, mm(10.0), Sense::Forward).unwrap());
+        // 16 straight pieces, the odd corners `h` off the surface: a ring on the plane, a
+        // ruling of the wall run up and back
+        let ring = |h: f64| {
+            let at = |k: i32| {
+                let (s, c) = fmath::sin_cos(TAU * f64::from(k % 16) / 16.0);
+                let up = if k % 2 == 1 { h } else { 0.0 };
+                let p = f.origin() + *f.x() * c + f.z().cross(*f.x()) * s + *f.z() * up;
+                [p.x, p.y, p.z]
+            };
+            spline(1, (0..=16).map(at).collect())
+        };
+        let ruling = |h: f64| {
+            let at = |k: i32| {
+                let out = if k % 2 == 1 { h } else { 0.0 };
+                let p = f.origin() + *f.x() * (10.0 + out) + *f.z() * f64::from(k);
+                [p.x, p.y, p.z]
+            };
+            spline(1, (0..=16).map(at).collect())
+        };
+        let written = |s: &Surface, c: Curve| {
+            let (mut d, _) = solid();
+            let v = [0.0, 1.0].map(|t| vertex(&mut d, c.point(t)));
+            let v = if c.point(0.0) == c.point(1.0) {
+                [v[0]; 2]
+            } else {
+                v
+            };
+            let e = edge(&mut d, c, span(0.0, 1.0), v);
+            d.exact_loops(s, &[vec![(e, FWD), (e, REV)]], &doc())
+                .map(|recs| recs[0].uses[0].bound.clone())
+        };
+        for (s, at) in [(&plane, &ring as &dyn Fn(f64) -> Curve), (&wall, &ruling)] {
+            assert_eq!(written(s, at(0.0)), Ok(None), "{s:?}");
+            let r = written(s, at(3e-6)).unwrap().unwrap();
+            let got = r.acc.length().mm();
+            assert!(matches!(r.basis, Basis::Certified(_)), "{r:?}");
+            assert!((3e-6 * (1.0 - 1e-6)..3.01e-6).contains(&got), "{got}");
+            let off = written(s, at(1.0));
+            assert!(
+                matches!(off, Err(PcurveWriteError::PastReach { .. })),
+                "{off:?}"
+            );
+        }
+    }
+}
+
+/// A cubic's arc round a cylinder, 1.5e-6 off it in the middle, as a certified fit leaves one.
+/// The first search ends at once on a point past a thousandth of the zone and has bounded
+/// nothing yet; the distance is proved all the same.
+#[test]
+fn a_fitted_spline_near_its_surface_is_proved_there() {
+    let r = 10.0;
+    let wall = Surface::Cylinder(Cylinder::new(Frame::WORLD, mm(r), Sense::Forward).unwrap());
+    let zone = doc().resolution().zone();
+    let (a, over) = (0.45_f64, span(0.0, 1.0));
+    let k = 4.0 / 3.0 * fmath::tan(0.25 * a);
+    let (s, c) = fmath::sin_cos(a);
+    let arc = spline(
+        3,
+        vec![
+            [r, 0.0, 0.0],
+            [r, r * k, 1.0],
+            [r * (c + k * s), r * (s - k * c), 2.0],
+            [r * c, r * s, 3.0],
+        ],
+    );
+    // how far the cubic stands from the circle, at many points
+    let off = (0..=1000)
+        .map(|i| {
+            let p = arc.point(f64::from(i) / 1000.0);
+            (fmath::hypot(p.x, p.y) - r).abs()
+        })
+        .fold(0.0, f64::max);
+    assert!((1e-6..2e-6).contains(&off), "{off}");
+    let pc = pcurve_of(&arc, &wall, over, doc().resolution()).unwrap();
+    let got = between_samples(&wall, &pc, &arc, over, zone, zone);
+    let Between::Within(d) = got else {
+        panic!("{got:?}")
+    };
+    assert!((off..=zone.mm()).contains(&d.mm()), "{d:?}");
+}
+
+/// A spline that neither proof decides owes [`Owed::CurveOnSurface`]: a rosette of 400 waves
+/// on a plane whose pcurve is a hair from the curve's own projection, so its control points
+/// say nothing of it, and the search ends on its limit with no point off the plane.
+#[test]
+fn a_spline_no_proof_decides_between_the_samples_is_sampled() {
+    let plane = Plane::new(Frame::WORLD);
+    let n = 4000;
+    let pts: Vec<[f64; 3]> = (0..=n)
+        .map(|k| {
+            let a = TAU * f64::from(k % n) / f64::from(n);
+            let r = 1000.0 + 50.0 * fmath::sin_cos(400.0 * a).0;
+            let (s, c) = fmath::sin_cos(a);
+            [r * c, r * s, 0.0]
+        })
+        .collect();
+    let c = spline(3, pts);
+    let s = Surface::Plane(plane);
+    let pc = pcurve_of(&c, &s, span(0.0, 1.0), doc().resolution()).unwrap();
+    let zone = doc().resolution().zone();
+    let own = between_samples(&s, &pc, &c, span(0.0, 1.0), zone, zone);
+    assert_eq!(own, Between::Exact);
+    let Curve2::Nurbs(n) = &pc else {
+        panic!("{pc:?}")
+    };
+    let mut pts = n.points().to_vec();
+    pts[5][0] = pts[5][0].next_up();
+    let hair = NurbsCurve::new(KnotVector::new(3, n.knots().to_vec()).unwrap(), pts, None).unwrap();
+    let hair = Curve2::Nurbs(Arc::new(hair));
+    let got = between_samples(&s, &hair, &c, span(0.0, 1.0), zone, zone);
+    assert_eq!(got, Between::Undecided);
+    // its record
+    let r = undecided(zone).unwrap();
+    let basis = Basis::Sampled {
+        owed: Owed::CurveOnSurface,
+    };
+    assert_eq!((r.acc.length(), r.basis), (zone, basis));
+}
+
+/// A NURBS face is searched between the samples as an analytic one is: a spline on its side
+/// row, the side's line its pcurve, the odd corners of its 16 straight pieces `h` off the
+/// face. On it, it is exact; inside the zone, the distance is proved; past it, it is off.
+/// A circle, which the writer's own rule bounds, is not looked at.
+#[test]
+fn a_spline_on_a_nurbs_face_is_searched_between_the_samples() {
+    let lin = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let net = vec![
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [16.0, 0.0, 0.0],
+        [16.0, 1.0, 0.0],
+    ];
+    let patch = NurbsSurface::new(lin(), lin(), Net::new(2, 2, net).unwrap(), None).unwrap();
+    let s = Surface::Nurbs(Arc::new(patch));
+    let side =
+        Curve2::Line(scx_curve::Line2::new(Point2::new(0.0, 0.0), Vec2::new(1.0, 0.0)).unwrap());
+    let row = |h: f64| {
+        spline(
+            1,
+            (0..=16)
+                .map(|k| [f64::from(k), 0.0, if k % 2 == 1 { h } else { 0.0 }])
+                .collect(),
+        )
+    };
+    let (over, zone) = (span(0.0, 1.0), doc().resolution().zone());
+    assert_eq!(
+        between_samples(&s, &side, &row(0.0), over, zone, zone),
+        Between::Exact
+    );
+    let got = between_samples(&s, &side, &row(3e-6), over, zone, zone);
+    let Between::Within(d) = got else {
+        panic!("{got:?}")
+    };
+    assert!((3e-6 * (1.0 - 1e-6)..3.01e-6).contains(&d.mm()), "{d:?}");
+    let got = between_samples(&s, &side, &row(1.0), over, zone, zone);
+    assert!(matches!(got, Between::Off(_)), "{got:?}");
+    let circle = Curve::Circle(Circle::new(Frame::WORLD, mm(1.0), FWD).unwrap());
+    let got = between_samples(&s, &side, &circle, over, zone, zone);
+    assert_eq!(got, Between::NotHere);
+}
+
+/// A given pcurve on an offset held by its definition, whose net is known to within a bound
+/// past the width asked of a gap: the bracket is no narrower than that bound, so its upper end
+/// is recorded where it is inside the edge's tube (its reach and the face's zone), and refused
+/// where it is past it, though the gap itself is inside. No tube is stretched by the net's
+/// bound.
+#[test]
+fn a_pcurve_on_a_net_with_a_bound_is_held_to_the_reach() {
+    let f = frames()[1];
+    let (mut d, _) = solid();
+    let zone = doc().resolution().zone().mm();
+    // a plane 0.5 along its normal, its net moved along it by `off`, within the zone
+    let off = 0.3 * zone;
+    let lifted = |h: f64| {
+        f.transformed(&Affine::translation(f.z().as_vec() * h))
+            .unwrap()
+            .0
+    };
+    let net = Plane::new(lifted(0.5 + off))
+        .to_nurbs(&Extent2d::from_intervals(span(-2.0, 2.0), span(-2.0, 2.0)))
+        .unwrap();
+    let base = Surface::Plane(Plane::new(f));
+    let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+    let stated = 0.4 * zone;
+    let o = Offset::from_net(base, mm(0.5), net, stated, &mut budget, &stop).unwrap();
+    let bound = o.bound();
+    assert!(off <= bound && bound <= stated && 2.0 * bound > zone / 64.0);
+    let s = Surface::from(Procedural::new(Definition::Offset(o)).unwrap());
+    let ring = Curve::Circle(Circle::new(lifted(0.5), mm(1.0), FWD).unwrap());
+    let v = vertex(&mut d, ring.point(0.0));
+    let e = edge(&mut d, ring, span(0.0, TAU), [v, v]);
+    let written = |d: &Draft, out: f64| {
+        let circle = Circle2::new(Frame2::WORLD, mm(1.0 + out), FWD).unwrap();
+        let given = Given {
+            edge: e,
+            sense: FWD,
+            pcurve: Curve2::Circle(circle),
+            interval: span(0.0, TAU),
+            bound: None,
+        };
+        let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+        d.fitted_loops(&s, &[vec![(e, FWD)]], &[given], &doc(), &mut budget, &stop)
+            .map(|(recs, _)| recs[0].uses[0].bound.as_ref().map(|r| r.acc.length().mm()))
+    };
+    let reach = |d: &mut Draft, r: f64| {
+        d.edge_mut(e).unwrap().accuracy = Accuracy::new(mm(r)).map(|acc| {
+            let basis = Basis::Measured;
+            Arc::new(Recorded { acc, basis })
+        });
+    };
+    // on it: recorded, and no less than the gap
+    let got = written(&d, 1e-3 * zone).unwrap().unwrap();
+    assert!(got >= 1e-3 * zone && got <= zone, "{got}");
+    // a gap past the zone: its upper end just inside the tube, and just past it
+    let gap = 4.0 * zone;
+    reach(&mut d, 8.0 * zone);
+    let top = written(&d, gap).unwrap().unwrap();
+    assert!(gap < top && top <= gap + 2.0 * bound + zone / 32.0, "{top}");
+    reach(&mut d, (top - zone) * (1.0 + 1e-9));
+    assert_eq!(written(&d, gap), Ok(Some(top)));
+    reach(&mut d, (top - zone) * (1.0 - 1e-9));
+    let refused = written(&d, gap).unwrap_err();
+    assert!(
+        matches!(refused, PcurveWriteError::PastReach { edge, gap: g }
+            if edge == e && g.lower() <= gap && g.upper() > top * (1.0 - 1e-9)),
+        "{refused:?}"
     );
 }

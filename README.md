@@ -149,11 +149,11 @@ What scx cannot do yet, or does wrong, as of 2026-11-30:
   scx builds as unchanged bodies, and 2 km offsets. They are judged against a refusal
   only until the argument rulings are made (row OF12); this is a design question, not a
   wrong body.
-- **Slant-cut cylinder offset.** Growing a slant-cut cylinder by 1.5 or 2 makes a blend
-  face fold: its u-parametrisation reverses near the major end of the ellipse. scx now
-  refuses these two by name (`OffsetError::Fold`, row OF14a in
-  [04-decisions.md](docs/04-decisions.md)) instead of building wrong bodies; building them
-  needs blend stations that cannot fold, which is still to do.
+- **Slant-cut cylinder offset.** Growing a slant-cut cylinder by 1.5 or 2 passes the
+  rim's radius of curvature near the major end of the ellipse, so the rim's tube folds.
+  scx refuses a rim tube that folds by name before any blend is built
+  (`OffsetError::TubeFolds`, the pin's tube regularity check; row OF14a in
+  [04-decisions.md](docs/04-decisions.md)) instead of building a wrong body.
 - **NURBS operands in Booleans.** 98 of the 111 unsupported Boolean calls have a NURBS
   face. `scx-tess` also refuses NURBS faces for now, so scx cannot yet draw them.
 - **Blend coverage.** In the blend replay, the largest unsupported groups are unrolled

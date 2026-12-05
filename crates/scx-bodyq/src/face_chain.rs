@@ -11,10 +11,11 @@
 //!
 //! **An edge the proof cannot settle joins nothing and is named.** A bound that straddles the
 //! angle ([`Doubt::Straddles`]) and an edge between faces the proof does not read yet
-//! ([`Doubt::Unsupported`]: a NURBS face, or three faces at an edge) are listed in
-//! [`FaceChain::undecided`] once each. An edge that is not between faces (one fin, or collapsed)
-//! is not one the walk can cross and is not listed. The pin returned the kernel's refusal for a
-//! NURBS face and lost the whole chain; here the chain stops short of that edge and says so.
+//! ([`Doubt::Unsupported`]: a face with neither a closed-form field nor a NURBS form read
+//! through its pcurve, or three faces at an edge) are listed in [`FaceChain::undecided`] once
+//! each. An edge that is not between faces (one fin, or collapsed) is not one the walk can
+//! cross and is not listed. The pin returned the kernel's refusal for such a face and lost the
+//! whole chain; here the chain stops short of that edge and says so.
 //!
 //! **Deterministic.** A face's edges are visited in id order, each edge's faces in fin order,
 //! and each edge is decided once, whichever face reaches it first, under the one budget.

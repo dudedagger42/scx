@@ -8,7 +8,11 @@
 //! - a flat square with its own plane as every neighbour is [`n_sided`]'s patch bit for bit,
 //!   proved flat;
 //! - neighbours that do not meet tangent at the corners are left unproven, not passed;
-//! - a wrong count, a zero normal and a lead with nothing along the neighbour are refused.
+//! - a wrong count, a zero normal and a lead with nothing along the neighbour are refused;
+//! - sides lying on a sphere, a cone or a cylinder, each with that surface as its neighbour
+//!   ([`Neighbour::Sphere`], [`Neighbour::Cone`]; #2343's springs beside curved faces), give
+//!   a patch proved G1 to it along every side, the proof at least the angle sampled against
+//!   the closed-form normal; no G2 patch is made against them.
 
 #![allow(
     clippy::unwrap_used,
@@ -25,7 +29,7 @@ use scx_brep::{Brep, Document, FaceId};
 use scx_curve::{Circle, Curve, Line};
 use scx_make::{
     G1_ANGLE, Neighbour, PatchError, PatchRefusal, PatchSide, PatchUnsupported, Tangency,
-    TangentFaces, n_sided, n_sided_tangent,
+    TangentFaces, n_sided, n_sided_curvature, n_sided_tangent,
 };
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::{Frame, Sense};
@@ -148,6 +152,20 @@ fn theirs(nb: &Neighbour, q: Point3) -> Vec3 {
             let a = axis * (1.0 / axis.length());
             y - a * y.dot(a)
         }
+        Neighbour::Cone {
+            origin,
+            axis,
+            radius: _,
+            slope,
+        } => {
+            // the closed form: radial unit less the slope along the axis
+            let y = q - origin;
+            let h = y.dot(axis);
+            let radial = y - axis * h;
+            let radial = radial * (1.0 / radial.length());
+            radial - axis * slope
+        }
+        Neighbour::Sphere { centre } => q - centre,
         _ => panic!("a neighbour this test does not know"),
     }
 }
@@ -347,4 +365,174 @@ fn bad_neighbours_are_refused() {
     let e = tangent(&square, &[upright; 4]).err().unwrap();
     assert_eq!(e, PatchError::Unsupported(PatchUnsupported::Lead(0)));
     assert_eq!(e.name(), "patch_lead");
+}
+
+/// Every outer side proved G1 to its neighbour, the proof at least the angle sampled against
+/// its closed-form normal, the faces facing one way round, and every inner side proved.
+fn proved_g1(sides: &[PatchSide], neighbours: &[Neighbour], name: &str) {
+    let m = tangent(sides, neighbours).unwrap();
+    assert!(m.faces.is_g1(), "{name}");
+    let flipped = m.faces.outer[0].flipped;
+    for (k, o) in m.faces.outer.iter().enumerate() {
+        assert_eq!(o.flipped, flipped, "{name} side {k}");
+        let seen = sampled_outer(&m, neighbours, k, o.flipped);
+        assert!(
+            seen <= 1e-9,
+            "{name} side {k}: {seen} from the exact normal"
+        );
+        match o.tangency {
+            Tangency::Within { angle } => {
+                assert!(
+                    angle >= seen && angle <= G1_ANGLE,
+                    "{name} side {k}: {angle} {seen}"
+                );
+            }
+            Tangency::Unproven { sampled } => panic!("{name} side {k}: unproven {sampled}"),
+        }
+    }
+    for j in &m.faces.fill.joins {
+        assert!(
+            matches!(j.tangency, Tangency::Within { angle } if angle <= G1_ANGLE),
+            "{name}: {:?}",
+            j.tangency
+        );
+    }
+}
+
+/// The octant of the sphere of radius 5 about `(1, 2, 3)` between its three great quarter
+/// circles, each with the sphere as its neighbour: proved G1 to the sphere along all three.
+#[test]
+fn an_octant_of_a_sphere_is_g1_to_the_sphere() {
+    let c = p(1.0, 2.0, 3.0);
+    let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+    let sides = vec![
+        quarter(c, z, x, 5.0),
+        quarter(c, x, y, 5.0),
+        quarter(c, y, z, 5.0),
+    ];
+    proved_g1(&sides, &[Neighbour::Sphere { centre: c }; 3], "octant");
+}
+
+/// The great arc of the sphere about `c` from `c + a` to `c + b`, of one length.
+fn great_arc(c: Point3, a: Vec3, b: Vec3) -> PatchSide {
+    let r = a.length();
+    let angle = scx_num::fmath::atan2(a.cross(b).length(), a.dot(b));
+    let frame = Frame::new(c, a.cross(b), a).unwrap();
+    PatchSide::new(
+        Curve::Circle(Circle::new(frame, Length::from_mm(r), Sense::Forward).unwrap()),
+        Extent1d::new(0.0, angle).unwrap(),
+    )
+}
+
+/// A spherical triangle whose corners are not square (60 and 90 degrees between great arcs
+/// of radius 4): the twist at each outer corner turns along the normal, and every side is
+/// still G1 to the sphere.
+#[test]
+fn a_spherical_triangle_with_oblique_corners_is_g1_to_the_sphere() {
+    let c = p(-2.0, 1.0, 0.5);
+    let s = 4.0 / 3.0_f64.sqrt();
+    let (a, b, d) = (v(4.0, 0.0, 0.0), v(0.0, 4.0, 0.0), v(s, s, s));
+    let sides = vec![great_arc(c, a, b), great_arc(c, b, d), great_arc(c, d, a)];
+    proved_g1(&sides, &[Neighbour::Sphere { centre: c }; 3], "triangle");
+}
+
+/// A quarter of a cone (radius 3 at its base, slope `k`, 4 high) between its base arc, a
+/// generator, its top arc and the other generator, each with the cone as its neighbour:
+/// proved G1 to it along all four. `k = 0` is a cylinder face, its sides running round it
+/// and along it.
+#[test]
+fn a_quarter_of_a_cone_or_a_cylinder_is_g1_to_it() {
+    let o = p(-1.0, 0.5, 2.0);
+    let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+    for k in [0.0, 0.5, -0.25] {
+        let (r0, h) = (3.0, 4.0);
+        let r1 = r0 + k * h;
+        let top = o + z * h;
+        let sides = vec![
+            quarter(o, z, x, r0),
+            line(o + y * r0, top + y * r1),
+            quarter(top, z * -1.0, y, r1),
+            line(top + x * r1, o + x * r0),
+        ];
+        let cone = Neighbour::Cone {
+            origin: o,
+            axis: z,
+            radius: r0,
+            slope: k,
+        };
+        proved_g1(&sides, &[cone; 4], &format!("slope {k}"));
+    }
+}
+
+/// A cone's axis that is not a unit vector, or a size that is not finite, is refused; a G2
+/// patch against a sphere or a cone is not made, before any work.
+#[test]
+fn curved_neighbours_out_of_their_terms_are_refused() {
+    let c = p(0.0, 0.0, 0.0);
+    let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+    let sides = vec![
+        quarter(c, z, x, 5.0),
+        quarter(c, x, y, 5.0),
+        quarter(c, y, z, 5.0),
+    ];
+    let sphere = Neighbour::Sphere { centre: c };
+    let mut long = [sphere; 3];
+    long[1] = Neighbour::Cone {
+        origin: c,
+        axis: v(0.0, 0.0, 2.0),
+        radius: 1.0,
+        slope: 0.0,
+    };
+    let e = tangent(&sides, &long).err().unwrap();
+    assert_eq!(e, PatchError::Refused(PatchRefusal::Neighbour(1)));
+    long[1] = Neighbour::Cone {
+        origin: c,
+        axis: z,
+        radius: f64::INFINITY,
+        slope: 0.0,
+    };
+    let e = tangent(&sides, &long).err().unwrap();
+    assert_eq!(e, PatchError::Refused(PatchRefusal::Neighbour(1)));
+    let e = n_sided_curvature(&sides, &[sphere; 3], &mut PlainCx::new().cx(&doc()))
+        .err()
+        .unwrap();
+    assert_eq!(
+        e,
+        PatchError::Unsupported(PatchUnsupported::CurvedNeighbour(0))
+    );
+    assert_eq!(e.name(), "patch_curved_neighbour");
+}
+
+/// A side beside a cone that runs to its apex, where the cone has no normal, is refused before
+/// any patch is made; the same triangle stopped short of the apex is built G1.
+#[test]
+fn a_side_at_a_cones_apex_is_refused() {
+    let o = p(-1.0, 0.5, 2.0);
+    let (x, y, z) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+    let (r0, h, k) = (3.0, 4.0, -0.75);
+    let cone = Neighbour::Cone {
+        origin: o,
+        axis: z,
+        radius: r0,
+        slope: k,
+    };
+    // the apex, where `r0 + k h` is zero
+    let apex = o + z * h;
+    let sides = vec![
+        quarter(o, z, x, r0),
+        line(o + y * r0, apex),
+        line(apex, o + x * r0),
+    ];
+    let e = tangent(&sides, &[cone; 3]).err().unwrap();
+    assert_eq!(e, PatchError::Unsupported(PatchUnsupported::ConeApex(1)));
+    assert_eq!(e.name(), "patch_cone_apex");
+    // stopped at half the height, a quarter of the cone is built
+    let (top, r1) = (o + z * (0.5 * h), r0 + k * 0.5 * h);
+    let sides = vec![
+        quarter(o, z, x, r0),
+        line(o + y * r0, top + y * r1),
+        quarter(top, z * -1.0, y, r1),
+        line(top + x * r1, o + x * r0),
+    ];
+    proved_g1(&sides, &[cone; 4], "short of the apex");
 }

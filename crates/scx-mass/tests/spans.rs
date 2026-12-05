@@ -65,9 +65,9 @@ fn greville(knots: &[f64], lo: f64, hi: f64) -> (Vec<f64>, Vec<f64>) {
     (xi, int)
 }
 
-/// The seed-0 block with its top bumped over `n` spans in `u` and four in `v`, and the
-/// volume the bump adds.
-fn long_top(n: usize) -> (Brep, f64) {
+/// The seed-0 block with its top bumped over `nu` spans in `u` and `nv` in `v`, and the volume
+/// the bump adds.
+fn long_top([nu, nv]: [usize; 2]) -> (Brep, f64) {
     let doc = Document::default();
     let found = generate(Kind::Block, 0, 1).unwrap().draft;
     let found = found.finish(&doc).map_err(|u| u.cause).unwrap().0;
@@ -91,8 +91,8 @@ fn long_top(n: usize) -> (Brep, f64) {
         .normalized()
         .unwrap();
     let nrm: Vec3 = normal.into();
-    let (ku, kv) = (knots(n), knots(4));
-    let (cu, cv) = (coefficients(n + 2, 0.0), coefficients(6, 0.5));
+    let (ku, kv) = (knots(nu), knots(nv));
+    let (cu, cv) = (coefficients(nu + 2, 0.0), coefficients(nv + 2, 0.5));
     let (xu, iu) = greville(&ku, uv.x_min(), uv.x_max());
     let (xv, iv) = greville(&kv, uv.y_min(), uv.y_max());
     let mut pts = Vec::new();
@@ -115,7 +115,7 @@ fn long_top(n: usize) -> (Brep, f64) {
     (b, sign * added)
 }
 
-fn measured(n: usize) -> (f64, f64, u64) {
+fn measured(n: [usize; 2]) -> (f64, f64, u64) {
     let (b, added) = long_top(n);
     let mut budget = Budget::unlimited();
     let v = volume(
@@ -131,21 +131,27 @@ fn measured(n: usize) -> (f64, f64, u64) {
 
 #[test]
 fn a_long_faces_volume_holds_and_its_cost_grows_with_its_spans() {
-    let mut rows = Vec::new();
-    for n in [4, 16, 64] {
-        let (got, want, used) = measured(n);
+    // Long in `u`; and long in `v`, where each face of these is taken in bands.
+    for (in_v, sizes) in [(false, [4, 16, 64]), (true, [16, 64, 256])] {
+        let long = |n| if in_v { [4, n] } else { [n, 4] };
+        let mut rows = Vec::new();
+        for n in sizes {
+            let (got, want, used) = measured(long(n));
+            assert!(
+                (got - want).abs() <= 1e-9 * want,
+                "{:?} spans: {got} against {want}",
+                long(n)
+            );
+            rows.push((n, used));
+        }
+        let slope =
+            |a: (usize, u64), b: (usize, u64)| (b.1 as f64 - a.1 as f64) / (b.0 - a.0) as f64;
+        let (s1, s2) = (slope(rows[0], rows[1]), slope(rows[1], rows[2]));
         assert!(
-            (got - want).abs() <= 1e-9 * want,
-            "{n} spans: {got} against {want}"
+            s2 <= 1.25 * s1,
+            "a span costs {s1} between the first two of {rows:?} and {s2} after: not linear"
         );
-        rows.push((n, used));
     }
-    let slope = |a: (usize, u64), b: (usize, u64)| (b.1 as f64 - a.1 as f64) / (b.0 - a.0) as f64;
-    let (s1, s2) = (slope(rows[0], rows[1]), slope(rows[1], rows[2]));
-    assert!(
-        s2 <= 1.25 * s1,
-        "a span costs {s1} up to 16 spans and {s2} from 16 to 64: the cost is not linear"
-    );
 }
 
 /// A body of thousands of faces (a modelled thread is like that; the pin's

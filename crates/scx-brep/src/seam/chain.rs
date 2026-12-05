@@ -271,14 +271,8 @@ pub(super) fn join_inner(draft: &mut Draft, inner: &[VertexId], doc: Document) -
             draft.remove_vertex(v);
             continue;
         }
-        let backup = draft.clone();
-        let Ok((join, faces)) = draft.join_edges_at_rewriting(v) else {
-            continue;
-        };
-        if faces.iter().all(|&f| draft.write_pcurves(f, &doc).is_ok()) {
+        if let Ok(join) = draft.join_edges_at_anew(v, &doc) {
             joins.push(join);
-        } else {
-            *draft = backup;
         }
     }
     joins

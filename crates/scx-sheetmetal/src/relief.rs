@@ -210,7 +210,7 @@ pub(crate) fn outline_end(
     thickness: Length,
     rule: BendRule,
     frame: &JointFrame,
-    outlines: (&[Seg], &[Seg]),
+    outlines: (Option<&Outline>, Option<&Outline>),
     (from, to): (f64, f64),
     budget: &mut Budget,
 ) -> Result<(Vec<Seg>, Option<FitBound>), JointRefusal> {
@@ -293,26 +293,27 @@ enum Carried {
     Astray,
 }
 
-/// The placed outline `segs` from where it crosses its tangent line at `at` along the joint on
-/// to the sharp, carried into the zone by `map` (the `side` panel's). The outline is walked from
+/// The panel `outline`, or the hole of it the crossing lies on ([`walk_region`]), from where it
+/// crosses its tangent line at `at` along the joint on to the sharp, carried into the zone by
+/// `map` (the `side` panel's); [`Carried::Off`] for no panel. The loop is walked from
 /// the crossing the way that runs into the band between the tangent line and the sharp, up to
 /// where it first meets either line again ([`first_meeting`]). A stretch square across the joint
 /// stays a line; any other is carried by cubic pieces ([`follow`]).
 fn carried(
-    segs: &[Seg],
+    outline: Option<&Outline>,
     frame: &JointFrame,
     map: &BendMap,
     side: Side,
     at: f64,
     budget: &mut Budget,
 ) -> Result<Carried, JointRefusal> {
-    if segs.is_empty() {
+    let Some(outline) = outline else {
         return Ok(Carried::Off);
-    }
+    };
     let (tangent, way) = map.side(side);
     let sharp = tangent + way * map.setback();
-    let walk = match walk_from(
-        segs,
+    let walk = match walk_region(
+        outline,
         frame.at(at, tangent),
         |q: Point2| (frame.read(q).1 - tangent) * way,
         budget,
@@ -367,6 +368,25 @@ enum Walk {
     Along,
     /// The loop from there, round to where it started.
     Round(Vec<Seg>),
+}
+
+/// The loop of `outline` that `from` lies on, its outer loop or one of its holes, walked from
+/// there as [`walk_from`] walks it: a bend on a hole's edge ends on the hole's loop, beside a
+/// slit run out from the hole's corner for one (#24071, #11903). [`Walk::NotOn`] where `from`
+/// lies on none.
+fn walk_region(
+    outline: &Outline,
+    from: Point2,
+    into: impl Fn(Point2) -> f64,
+    budget: &mut Budget,
+) -> Result<Walk, JointRefusal> {
+    for segs in outline.loops() {
+        let walk = walk_from(segs, from, &into, budget)?;
+        if !matches!(walk, Walk::NotOn) {
+            return Ok(walk);
+        }
+    }
+    Ok(Walk::NotOn)
 }
 
 /// The loop `segs` walked from its point at `from` the way `into` grows (the way into a band),
@@ -486,53 +506,100 @@ fn follow(
     ))
 }
 
-/// How far along the joint a panel's side at a bend's end reaches inside its band, the band
-/// running from `line` to `line + depth` across the joint: the side is the placed outline `segs`
-/// from where it crosses its tangent line (`line`) at `at` along the joint, walked on through
-/// the band until it first meets either of its lines again ([`first_meeting`]), and its reach is
-/// its furthest point the way `way` (−1 past the zone's start, 1 past its end), never short of
-/// `at`, read off the points that hold each segment ([`extremes`]). `None` where the crossing is
-/// not on the outline.
+/// Where along the joint a panel's side at a bend's end bounds its band, the band running from
+/// `line` to `line + depth` across the joint: on `line` and on `line + depth`. The side is the
+/// loop of the panel's `outline` or of one of its holes (a bend on a hole's edge beside a slit,
+/// [`walk_region`]) from where it crosses its tangent line (`line`) at `at` along the joint,
+/// walked on through the band until it first meets either of its lines again
+/// ([`first_meeting`]). A side that runs straight across the band, out through its far line (a
+/// slanted slit or a slanted edge), bounds it where it crosses each line: the band's end follows
+/// it, so that a slit's far side, which a square end there would cross, keeps its band (#11903).
+/// A straight side split at vertices of its loop is one side there ([`straight_start`]). Any
+/// other side bounds it square across at its reach, its furthest point the way `way` (−1 past
+/// the zone's start, 1 past its end), never short of `at`, read off the points that hold each
+/// segment ([`extremes`]). `None` where the crossing is on no loop of the panel.
 ///
 /// # Errors
 /// [`JointRefusal::CrossingsUnresolved`] where a crossing search reaches its limit.
 pub(crate) fn side_reach(
-    segs: &[Seg],
+    outline: &Outline,
     frame: &JointFrame,
     (line, depth): (f64, f64),
     at: f64,
     way: f64,
     budget: &mut Budget,
-) -> Result<Option<f64>, JointRefusal> {
-    if segs.is_empty() {
-        return Ok(None);
-    }
+) -> Result<Option<(f64, f64)>, JointRefusal> {
     let sign = depth.signum();
-    let walk = match walk_from(
-        segs,
+    let walk = match walk_region(
+        outline,
         frame.at(at, line),
         |q: Point2| (frame.read(q).1 - line) * sign,
         budget,
     )? {
-        Walk::Round(walk) => walk,
+        Walk::Round(walk) => straight_start(walk),
         Walk::Along => Vec::new(),
         Walk::NotOn => return Ok(None),
     };
     let mut reach = 0.0_f64;
-    for s in walk {
-        let exit = first_meeting(&s, frame, &[line, line + depth], budget)?.map(|(t, _)| t);
-        let inside = match exit {
-            Some(t) => part(&s, 0.0, t),
+    for (k, s) in walk.iter().enumerate() {
+        let met = first_meeting(s, frame, &[line, line + depth], budget)?;
+        // Straight across: its first segment, a line, leaves through the far line or ends on it.
+        if let (0, Seg::Line { end, .. }) = (k, s) {
+            let ends_on_far = (frame.read(*end).1 - (line + depth)).abs() <= EDGE_TOL;
+            match met {
+                Some((t, 1)) => return Ok(Some((at, frame.read(s.point_at(t)).0))),
+                None if ends_on_far => return Ok(Some((at, frame.read(*end).0))),
+                _ => {}
+            }
+        }
+        let inside = match met {
+            Some((t, _)) => part(s, 0.0, t),
             None => Some(s.clone()),
         };
         for q in inside.iter().flat_map(|i| extremes(i, &[*frame.along()])) {
             reach = reach.max((frame.read(q).0 - at) * way);
         }
-        if exit.is_some() {
+        if met.is_some() {
             break;
         }
     }
-    Ok(Some(at + way * reach))
+    let x = at + way * reach;
+    Ok(Some((x, x)))
+}
+
+/// `walk` with the lines it starts with read as one where they run on in line, each from where
+/// the last ended to a point further along their line, within [`EDGE_TOL`] of it: a straight
+/// side split at vertices of its loop (an edge of the part split there) is one side.
+fn straight_start(walk: Vec<Seg>) -> Vec<Seg> {
+    let Some(&Seg::Line {
+        start,
+        end: first_end,
+    }) = walk.first()
+    else {
+        return walk;
+    };
+    let mut end = first_end;
+    let mut k = 1;
+    while let Some(&Seg::Line { start: p, end: q }) = walk.get(k) {
+        let Some(dir) = (end - start).normalized() else {
+            break;
+        };
+        let dir = *dir;
+        if p.distance(end) > EDGE_TOL
+            || cross(dir, q - start).abs() > EDGE_TOL
+            || (q - end).dot(dir) <= EDGE_TOL
+        {
+            break;
+        }
+        end = q;
+        k += 1;
+    }
+    if k == 1 {
+        return walk;
+    }
+    core::iter::once(Seg::Line { start, end })
+        .chain(walk.into_iter().skip(k))
+        .collect()
 }
 
 /// An obround bend relief's outline: the slot `s0`…`s1` along the joint and `l0`…`l1` across

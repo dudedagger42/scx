@@ -85,12 +85,42 @@
 //! first: a valley refuses the intersection, so its caller need not solve the pairs around
 //! it.
 //!
+//! # Flat contacts
+//!
+//! A flat valley (no entry of the form excludes 0) may still be an isolated touch of order
+//! above 2 (`h ~ w^4`, row PF1072). It is answered as a [`CriticalKind::Touch`] when three
+//! things are proved ([`Survey::confined`]):
+//!
+//! 1. **A shallow box.** The box around the point whose sides reach at most `sqrt(tol size)`
+//!    in space (a touch's reach, `size` the larger piece's) is clipped to the pair, and the
+//!    height `k . (S_A - S_B)` over it is bounded by the mean value form from the point. At
+//!    a contact of order 4 the partials along `k` are of order 3 in the distance, so the
+//!    bound stays near the point's gap. It must be within the coincidence.
+//! 2. **No critical point outside it.** The critical system is solved over the pair outside
+//!    the box (eight slabs at most) within [`CONFINE`] boxes, and finds no root and no
+//!    undecided box: away from the point the equations leave rounding behind.
+//! 3. **No edge meets the other piece.** The pair's edges hold no seed.
+//!
+//! Both pieces are graphs across `k`. A loop of the pair then surrounds an extremum of the
+//! height, a critical point, so one in the box, and bounds a lens no deeper than the box's
+//! bound: the touch of a thin lens, as a definite form's is. An arc of the pair would end on
+//! an edge, and there is none. A contact the box does not isolate (a line or ring of it, a
+//! flat saddle whose curves leave the pair) keeps the refusal.
+//!
 //! # Apart before the solve
 //!
 //! Two offset nets a constant distance apart, or two faces leaving a smooth edge together,
 //! have nearly parallel tangent planes over whole pieces: their slabs across the normals
 //! overlap, and the critical system has no isolated roots there, so the solve sweeps the
-//! pair box by box to the resolution (row `PF81`). So the solve of a pair no valley was
+//! pair box by box to the resolution (row `PF81`).
+//!
+//! Two NURBS faces that leave a straight edge together smoothly are apart, a strip's width from
+//! the edge, by little more than the coincidence, and only along the one direction square to the
+//! edge within the common tangent plane there. [`Candidates::apart_square`] tries the directions
+//! square to the pieces' sides first, with the ranges of the pieces' own control points (row
+//! `PF965`). Faces that leave a bent edge have no one such direction and go on (row `PF945`).
+//!
+//! So the solve of a pair no valley was
 //! found in first runs on its own budget of [`TRIAL`] boxes; a pair with isolated critical
 //! points (every crossing pair) finishes inside it and is answered as before. One that does
 //! not is halved at most [`APART_NODES`] times, each part dropped once [`Candidates::apart`]
@@ -260,6 +290,19 @@ impl Seed {
         (meets(&self.enclosure[0], &o.enclosure[0]) && meets(&self.enclosure[1], &o.enclosure[1]))
             || within_tol(self.point, o.point, tol)
     }
+
+    /// A point found on the side of a patch by other means than the survey's solve (row
+    /// PF693, the pin's boundary start points), as a seed: its enclosures are the point's
+    /// parameters alone.
+    pub(super) fn found(point: Point3, uv: [Point2; 2], site: Site) -> Self {
+        let at = |p: Point2| [Ivl::from(p.x), Ivl::from(p.y)];
+        Self {
+            point,
+            uv,
+            site,
+            enclosure: uv.map(at),
+        }
+    }
 }
 
 /// Where a seed was found.
@@ -274,6 +317,9 @@ pub enum Site {
     },
     /// On the ray from a critical point, along the first surface's `u`.
     Ray,
+    /// Inside both pieces of a pair the survey left undecided, by the pin's local solve from
+    /// their middles ([`interior::start`](super::interior::start)).
+    Interior,
 }
 
 /// An edge of a piece, in seed order.
@@ -318,6 +364,11 @@ impl<'s> Survey<'s> {
         &self.found
     }
 
+    /// The same, to drop pairs from ([`Candidates::leave_found`]).
+    pub(super) const fn candidates_mut(&mut self) -> &mut Candidates<'s> {
+        &mut self.found
+    }
+
     /// Every candidate pair examined, in order, with seeds and critical points that an
     /// earlier plan already holds removed (module docs).
     ///
@@ -325,10 +376,44 @@ impl<'s> Survey<'s> {
     ///
     /// As [`Survey::examine`].
     pub fn plans(&self, budget: &mut Budget, stop: &Stop) -> Result<Vec<Plan>, SsiError> {
+        self.planned(None, budget, stop)
+    }
+
+    /// [`Survey::plans`], with each pair whose examination refuses [`SsiError::Unresolved`]
+    /// set aside whole, in order, instead of refusing the survey (row PF1053 step 2: the pin
+    /// searches such pairs from their middles, [`interior`](super::interior)).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Survey::plans`] but [`SsiError::Unresolved`] from a pair.
+    pub fn plans_beside(
+        &self,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<(Vec<Plan>, Vec<PiecePair>), SsiError> {
+        let mut aside = Vec::new();
+        let plans = self.planned(Some(&mut aside), budget, stop)?;
+        Ok((plans, aside))
+    }
+
+    /// The plans, with the undecided pairs in `aside` when it is given.
+    fn planned(
+        &self,
+        mut aside: Option<&mut Vec<PiecePair>>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Vec<Plan>, SsiError> {
         let tol = self.found.tolerance();
         let mut out: Vec<Plan> = Vec::new();
         for &pair in self.found.pairs() {
-            for mut plan in self.examine(pair, budget, stop)? {
+            let plans = match (self.examine(pair, budget, stop), aside.as_deref_mut()) {
+                (Err(SsiError::Unresolved { .. }), Some(a)) => {
+                    a.push(pair);
+                    continue;
+                }
+                (r, _) => r?,
+            };
+            for mut plan in plans {
                 plan.seeds.retain(|s| {
                     !out.iter()
                         .any(|p| p.seeds.iter().any(|o| o.same_as(s, tol)))
@@ -367,26 +452,27 @@ impl<'s> Survey<'s> {
         let [sa, sb] = self.surfaces;
         let mut out = Vec::new();
         for p in self.found.pairs() {
-            let (Some(pa), Some(pb)) = (Patch::new(sa, &p.a.uv), Patch::new(sb, &p.b.uv)) else {
+            let Some((pa, pb, [ca, cb], false)) = cones([sa, sb], p) else {
                 continue;
             };
-            let (Some(ja), Some(jb)) = (
-                pa.jet(ivl_u(&p.a.uv), ivl_v(&p.a.uv)),
-                pb.jet(ivl_u(&p.b.uv), ivl_v(&p.b.uv)),
-            ) else {
-                continue;
-            };
-            let (Some(ca), Some(cb)) = (Cone::of(ja.normal()), Cone::of(jb.normal())) else {
-                continue;
-            };
-            if ca.apart_from(&cb) {
-                continue;
-            }
-            if let Some(c) = self.valley(p, &pa, &pb, [&ca, &cb], budget, stop)? {
+            if let Some(c) = self.valley(p, &pa, &pb, [&ca, &cb], budget, stop)?
+                && matches!(c.kind, CriticalKind::Valley { .. })
+            {
                 out.push(c);
             }
         }
         Ok(out)
+    }
+
+    /// The candidate pairs where the two normals may be parallel: those whose normal cones
+    /// are not apart, or are not bounded. The tangent curve pass seeds from their middles
+    /// (the pin's node pairs passed over for parallel normals).
+    pub(super) fn parallel_pairs(&self) -> impl Iterator<Item = &PiecePair> {
+        let [sa, sb] = self.surfaces;
+        self.found
+            .pairs()
+            .iter()
+            .filter(move |p| cones([sa, sb], p).is_none_or(|(.., apart)| !apart))
     }
 
     /// The plans of `pair`: one, or one per descendant where the pair must be halved (a
@@ -716,6 +802,11 @@ impl<'s> Survey<'s> {
         if ca.apart_from(&cb) {
             return Ok(Ok(Some(Loops::NoCritical { across })));
         }
+        // Pieces either side of a straight shared side (module docs, "Apart before the solve").
+        budget.charge(1)?;
+        if self.found.apart_square(p) {
+            return Ok(Ok(None));
+        }
         if let Some(c) = self.valley(p, pa, pb, [&ca, &cb], budget, stop)? {
             return Ok(Ok(Some(Loops::Critical {
                 across,
@@ -857,22 +948,103 @@ impl<'s> Survey<'s> {
             return Ok(None);
         }
         let flat = ![q11, q12, q22].into_iter().any(excludes_zero);
+        // A flat valley whose critical points lie in a box within a touch's reach is a touch
+        // (module docs, "Flat contacts", row PF1072).
+        let confined = if flat {
+            let size = p.a.bbox.max_length().max(p.b.bbox.max_length());
+            let lens = Lens {
+                sys: &sys,
+                start,
+                x,
+                at: (a, b),
+                reach: (self.found.tolerance() * size).sqrt(),
+            };
+            self.confined(p, pa, pb, &lens, budget, stop)?
+        } else {
+            None
+        };
         let (pf_at, ps_at) = (a.mid(), b.mid());
         let (uv_f, uv_s) = (Point2::new(x0, x1), Point2::new(x2, x3));
+        let (kind, depth, box4, lens) = match confined {
+            Some((u, depth)) => (CriticalKind::Touch, depth, u, true),
+            None => (CriticalKind::Valley { flat }, gap.hi, around, false),
+        };
+        let [b0, b1, b2, b3] = box4;
         let (uv, enclosure) = if swap {
             ([uv_s, uv_f], [b2, b3, b0, b1])
         } else {
-            ([uv_f, uv_s], around)
+            ([uv_f, uv_s], box4)
         };
         Ok(Some(Critical {
             point: pf_at + (ps_at - pf_at) * 0.5,
             uv,
-            gap: Length::from_mm(round_up(gap.hi)),
-            kind: CriticalKind::Valley { flat },
+            gap: Length::from_mm(round_up(depth)),
+            kind,
             ray: Vec::new(),
             enclosure,
-            lens: false,
+            lens,
         }))
+    }
+
+    /// The box around a flat valley that holds every critical point of the pair, with the
+    /// lens depth it bounds (module docs, "Flat contacts"); `None` where the box's depth
+    /// exceeds the coincidence, a critical point lies outside it or is undecided there, or an
+    /// edge of the pair meets the other piece.
+    ///
+    /// # Errors
+    ///
+    /// [`SsiError::Budget`] and [`SsiError::Stopped`]: the shell's solves (at most
+    /// [`CONFINE`] boxes) and the edges' are charged.
+    fn confined(
+        &self,
+        p: &PiecePair,
+        pa: &Patch<'_>,
+        pb: &Patch<'_>,
+        lens: &Lens<'_, '_>,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<([Ivl; 4], f64)>, SsiError> {
+        let Some((u, depth)) = lens.depth() else {
+            return Ok(None);
+        };
+        if depth > self.found.tolerance() {
+            return Ok(None);
+        }
+        // The edges first: a curve of contacts that leaves the pair meets them, and their
+        // solves are one dimension fewer than the shell's.
+        match self.edges(p, pa, pb, budget, stop) {
+            Ok(seeds) if seeds.is_empty() => {}
+            Ok(_) | Err(SsiError::Unresolved { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let floor = self.found.floor();
+        // One budget of CONFINE boxes for the whole shell; a caller's below it is the limit,
+        // so running out there is the caller's.
+        let mut shell_budget = Budget::new(CONFINE.min(budget.remaining()));
+        let capped = shell_budget.limit() == CONFINE;
+        let mut decided = true;
+        for slab in shell(&lens.start, &u) {
+            match solve::roots(lens.sys, slab, floor, &mut shell_budget, stop) {
+                Ok(r) if r.is_empty() => {}
+                Ok(_) | Err(SsiError::Unresolved { .. }) => {
+                    decided = false;
+                    break;
+                }
+                Err(SsiError::Budget(_)) if capped => {
+                    decided = false;
+                    break;
+                }
+                Err(e) => {
+                    budget.charge(shell_budget.used())?;
+                    return Err(e);
+                }
+            }
+        }
+        budget.charge(shell_budget.used())?;
+        if !decided {
+            return Ok(None);
+        }
+        Ok(Some((u, depth)))
     }
 
     /// The seeds on the pieces' edges, in order (module docs).
@@ -1090,6 +1262,12 @@ const APART_NODES: usize = 64;
 /// resolution (thousands to hundreds of thousands).
 const TRIAL: u64 = 256;
 
+/// The most boxes the critical solve outside a flat valley's box may take (module docs, "Flat
+/// contacts"): past it the valley's refusal stands. An isolated contact of order 4 in a pair of
+/// Bézier pieces takes about 6000; a line of such contacts sweeps along the line to the
+/// resolution, which no box isolates, and would take the caller's whole budget.
+const CONFINE: u64 = 1 << 14;
+
 /// Steps in a row that may fail to halve the residual before [`descend`] stops.
 const PATIENCE: usize = 3;
 
@@ -1187,8 +1365,96 @@ fn within_tol(a: Point3, b: Point3, tol: f64) -> bool {
     d.norm().hi <= tol
 }
 
+/// A flat valley's critical system and point, for the box around it ([`Survey::confined`]).
+struct Lens<'a, 's> {
+    sys: &'a Crit<'s>,
+    /// The pair's box in `[u, v, s, t]`.
+    start: [Ivl; 4],
+    /// The valley's point.
+    x: [f64; 4],
+    /// The two surfaces' jets there.
+    at: (Jet, Jet),
+    /// A touch's reach: the square root of the coincidence times the pieces' size.
+    reach: f64,
+}
+
+impl Lens<'_, '_> {
+    /// The box around the point, each side at most the reach in space, clipped to the pair,
+    /// and the bound on the height `k . (S_A - S_B)` over it (`k = e1 x e2`) by the mean value
+    /// form from the point: at a critical point in it the surfaces differ along `k` alone, so
+    /// this bounds the gap there, the depth of any lens in the pair.
+    fn depth(&self) -> Option<([Ivl; 4], f64)> {
+        let (a, b) = &self.at;
+        let lens = [a.su.norm(), a.sv.norm(), b.su.norm(), b.sv.norm()];
+        let mut u = self.start;
+        for ((ui, &xi), len) in u.iter_mut().zip(&self.x).zip(lens) {
+            let r = 0.5 * self.reach / len.hi;
+            if !(r.is_finite() && r > 0.0) {
+                return None;
+            }
+            *ui = Ivl::new((xi - r).max(ui.lo), (xi + r).min(ui.hi));
+        }
+        let k = lift(self.sys.e1).cross(lift(self.sys.e2));
+        let (ja, jb) = self.sys.jets(&u)?;
+        let (ca, cb) = self.sys.jets(&self.x.map(Ivl::from))?;
+        let mut h = dot(k, ca.p - cb.p).mag();
+        for ((d, ui), &xi) in [ja.su, ja.sv, jb.su, jb.sv]
+            .into_iter()
+            .zip(&u)
+            .zip(&self.x)
+        {
+            let r = Ivl::new(ui.lo - xi, ui.hi - xi).mag();
+            h = round_up(h + round_up(dot(k, d).mag() * r));
+        }
+        h.is_finite().then_some((u, h))
+    }
+}
+
+/// The boxes of `start` outside `u` (`u` within it): for each coordinate in turn, the parts
+/// below and above `u`'s range, over `u`'s ranges in the coordinates before it and `start`'s in
+/// those after.
+fn shell(start: &[Ivl; 4], u: &[Ivl; 4]) -> Vec<[Ivl; 4]> {
+    let mut out = Vec::new();
+    for d in 0..4 {
+        let (Some(s), Some(w)) = (start.get(d), u.get(d)) else {
+            continue;
+        };
+        for part in [Ivl::new(s.lo, w.lo), Ivl::new(w.hi, s.hi)] {
+            if part.hi <= part.lo {
+                continue;
+            }
+            let mut b = *start;
+            for (i, bi) in b.iter_mut().enumerate() {
+                if i < d {
+                    if let Some(&ui) = u.get(i) {
+                        *bi = ui;
+                    }
+                } else if i == d {
+                    *bi = part;
+                }
+            }
+            out.push(b);
+        }
+    }
+    out
+}
+
 fn excludes_zero(x: Ivl) -> bool {
     x.lo > 0.0 || x.hi < 0.0
+}
+
+/// The patches of `p`, their normal cones, and whether the cones are apart (the normals are
+/// nowhere parallel): `None` where a patch, its jet or a cone is not bounded.
+fn cones<'s>(
+    [sa, sb]: [&'s Surface; 2],
+    p: &PiecePair,
+) -> Option<(Patch<'s>, Patch<'s>, [Cone; 2], bool)> {
+    let (pa, pb) = (Patch::new(sa, &p.a.uv)?, Patch::new(sb, &p.b.uv)?);
+    let ja = pa.jet(ivl_u(&p.a.uv), ivl_v(&p.a.uv))?;
+    let jb = pb.jet(ivl_u(&p.b.uv), ivl_v(&p.b.uv))?;
+    let (ca, cb) = (Cone::of(ja.normal())?, Cone::of(jb.normal())?);
+    let apart = ca.apart_from(&cb);
+    Some((pa, pb, [ca, cb], apart))
 }
 
 fn ivl_u(e: &Extent2d) -> Ivl {

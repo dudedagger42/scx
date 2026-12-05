@@ -11,8 +11,8 @@
 //!   ([`OnChart`]), each periodic coordinate unwrapped along the curve as [`pcurve_of`]
 //!   does (a dense walk, each step halved while it turns an eighth of a period) and lifted
 //!   by the straight line through the middle of the band the walk spans. A band half a
-//!   period wide or more is refused ([`PcurveFitError::WideBand`]); a curve meeting the
-//!   axis inside the interval is [`PcurveFitError::CrossesPole`] (the caller splits there).
+//!   period wide or more (a curve that swings round and back) is cut into pieces of the walk,
+//!   each with its own line, until each is narrower; a curve meeting the axis inside the interval is [`PcurveFitError::CrossesPole`] (the caller splits there).
 //!   An end on the axis (a sphere's pole, a cone's apex) takes the angle's limit along the
 //!   curve there, the azimuth of the curve's tangent leaving the axis into the interval.
 //! - **The fit**: FT3's halving search ([`fit_within_by`]) samples that source in uv and
@@ -21,11 +21,11 @@
 //!   the fit: the curve's knots of low continuity and, on a NURBS face, where the curve
 //!   crosses the face's knot lines of low continuity or its seam. Each piece is fitted on
 //!   its own and the pieces joined, C0 at each kink (`fit_by_pieces`).
-//! - **The acceptance**: every span of every fit is certified by [`pcurve_edge_gap`] (each
-//!   piece inside one polynomial piece of everything first bounded in closed form), the
-//!   distance in 3-D between the surface's point at the fit and the edge's point at the
-//!   same parameter, to the aim. A fit is returned only when every span is within it
-//!   ([`Ended::Within`]); otherwise [`PcurveFitError::Missed`] holds the last fit made.
+//! - **The acceptance**: every span of every fit is certified by [`pcurve_edge_gap`] (in
+//!   closed form on a NURBS face), the distance in 3-D between the surface's point at the
+//!   fit and the edge's point at the same parameter, to the aim. A fit is returned only when
+//!   every span is within it ([`Ended::Within`]); otherwise [`PcurveFitError::Missed`] holds
+//!   the last fit made.
 //!
 //! The gap is in 3-D, not in uv: a pcurve's error in uv near a pole moves the surface's
 //! point by next to nothing, and on a cylinder of radius `r` an error in `u` moves it by
@@ -72,7 +72,7 @@ use scx_nurbs::{Approach, NurbsCurve};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 
 use crate::common::Axes;
-use crate::gap::{Aim, Bracket, GapError, Short, curve_surface_gap, fitted_pcurve_gap};
+use crate::gap::{Aim, Bracket, GapError, Short, curve_surface_gap, pcurve_edge_gap};
 use crate::nurbs_invert::{invert, local_foot};
 use crate::pcurve::{DENSE, PcurveError, axis_crossing, coord, in_window, pcurve_of, step};
 use crate::{Surface, SurfaceError};
@@ -190,8 +190,8 @@ pub enum PcurveFitError {
         /// What failed.
         reason: &'static str,
     },
-    /// The curve's lifted angle spans a band half a period wide or more about the line
-    /// between its ends, so the lift nearest that line is not the curve's own.
+    /// The walk along the curve gave no angle to lift it by: no line through it is within a
+    /// quarter period of it, however short the piece. A finite walk always has one.
     WideBand,
     /// The curve ends on the surface's axis at `at` along it, so the angle there has no
     /// limit.
@@ -278,7 +278,7 @@ impl core::fmt::Display for PcurveFitError {
             Self::ProceduralFace => f.write_str("pcurve fit on a procedural face is not built"),
             Self::Jumps { at } => write!(f, "curve's uv on the NURBS face jumps at {at}"),
             Self::Defect { reason } => write!(f, "pcurve fit failed inside: {reason}"),
-            Self::WideBand => f.write_str("curve's angle spans half a period or more"),
+            Self::WideBand => f.write_str("curve's angle has no line near it"),
             Self::PoleTangent { at } => write!(f, "curve leaves the axis along it at {at}"),
             Self::NotFinite { at } => write!(f, "curve or its uv is not finite at {at}"),
             Self::Fit(e) => write!(f, "pcurve fit: {e}"),
@@ -716,7 +716,9 @@ fn off_surface(
 /// The uv a fit follows: the curve through the chart ([`OnChart`]), the angle at an end on
 /// the axis taken as its limit there.
 struct UvSource {
-    on_chart: OnChart,
+    /// The pieces the chart's lift is made over, end to end in order ([`lifts`]): one, but
+    /// for a curve whose angle wanders half a period or more.
+    on_chart: Vec<OnChart>,
     over: Extent1d,
     breaks: Vec<f64>,
     /// The lifted uv at the start and at the end where that end is on the axis: the angle's
@@ -805,29 +807,16 @@ impl UvSource {
             walk.push((hi, at));
         }
         let end = walk.last().map_or(start, |w| w.1);
-        let mut reference = [start, end];
-        for (k, p) in periods.iter().enumerate() {
-            let Some(p) = *p else { continue };
-            let (a, b) = (coord(start, k), coord(end, k));
-            let (low, high) = walk
-                .iter()
-                .fold((0.0_f64, 0.0_f64), |(low, high), &(t, at)| {
-                    let d = coord(at, k) - (a + (b - a) * ((t - lo) / (hi - lo)));
-                    (low.min(d), high.max(d))
-                });
-            let band = high - low;
-            if band.is_nan() || band >= 0.5 * p {
-                return Err(PcurveFitError::WideBand);
-            }
-            let mid = 0.5 * (low + high);
-            for r in &mut reference {
-                if let Some(c) = r.get_mut(k) {
-                    *c += mid;
-                }
-            }
-        }
-        let [r0, r1] = reference.map(|r| Point2::new(r[0], r[1]));
-        let on_chart = OnChart::new(curve.clone(), chart, over, [r0, r1])
+        let mut pieces = Vec::new();
+        lifts(&walk, periods, &mut pieces)?;
+        let (r0, r1) = match (pieces.first(), pieces.last()) {
+            (Some((_, [r0, _])), Some((_, [_, r1]))) => (*r0, *r1),
+            _ => return Err(PcurveFitError::NotFinite { at: lo }),
+        };
+        let on_chart = pieces
+            .into_iter()
+            .map(|(over, reference)| OnChart::new(curve.clone(), chart, over, reference))
+            .collect::<Result<Vec<_>, _>>()
             .map_err(|_| PcurveFitError::NotFinite { at: lo })?;
         // The limits, lifted as the chart lifts the rest: nearest the reference line.
         let lift = |at: [f64; 2], r: Point2| {
@@ -838,7 +827,7 @@ impl UvSource {
             on_axis[0].then(|| lift(start, r0)),
             on_axis[1].then(|| lift(end, r1)),
         ];
-        let breaks = match curve {
+        let mut breaks: Vec<f64> = match curve {
             Curve::Nurbs(n) => n
                 .knots()
                 .iter()
@@ -847,6 +836,10 @@ impl UvSource {
                 .collect(),
             _ => Vec::new(),
         };
+        if on_chart.len() > 1 {
+            breaks.extend(on_chart.iter().skip(1).map(|c| c.over().min()));
+            breaks.sort_unstable_by(f64::total_cmp);
+        }
         Ok(Self {
             on_chart,
             over,
@@ -880,10 +873,66 @@ impl CurveFn<2> for UvSource {
         if let Some(uv) = end(0).or_else(|| end(1)) {
             [T::lift(uv.x), T::lift(uv.y)]
         } else {
-            let p = self.on_chart.point_over(t);
-            [p.x, p.y]
+            // The piece `t` starts in; the last holds its own end.
+            let i = self.on_chart.partition_point(|c| c.over().max() <= a);
+            match self.on_chart.get(i).or_else(|| self.on_chart.last()) {
+                Some(piece) => {
+                    let p = piece.point_over(t);
+                    [p.x, p.y]
+                }
+                None => [T::lift(f64::NAN); 2],
+            }
         }
     }
+}
+
+/// The pieces of `walk` (the curve's unwrapped uv along it) the chart's lift is made over,
+/// each with the straight line through the middle of the band the walk spans there. The
+/// lift is the copy nearest the line, so a band is to be under half a period: one that is
+/// not (a curve that swings most of the way round and back) is cut at the walk's middle step. All the lines follow one walk, so the pieces' uv meet.
+///
+/// # Errors
+///
+/// [`PcurveFitError::WideBand`] where the walk is not finite.
+fn lifts(
+    walk: &[(f64, [f64; 2])],
+    periods: [Option<f64>; 2],
+    out: &mut Vec<(Extent1d, [Point2; 2])>,
+) -> Result<(), PcurveFitError> {
+    let (Some(&(lo, start)), Some(&(hi, end))) = (walk.first(), walk.last()) else {
+        return Err(PcurveFitError::WideBand);
+    };
+    let mut reference = [start, end];
+    for (k, p) in periods.iter().enumerate() {
+        let Some(p) = *p else { continue };
+        let (a, b) = (coord(start, k), coord(end, k));
+        let (low, high) = walk
+            .iter()
+            .fold((0.0_f64, 0.0_f64), |(low, high), &(t, at)| {
+                let d = coord(at, k) - (a + (b - a) * ((t - lo) / (hi - lo)));
+                (low.min(d), high.max(d))
+            });
+        let band = high - low;
+        if band.is_nan() || band >= 0.5 * p {
+            let mid = walk.len() / 2;
+            return match (walk.get(..=mid), walk.get(mid..)) {
+                (Some(head), Some(tail)) if walk.len() > 2 => {
+                    lifts(head, periods, out)?;
+                    lifts(tail, periods, out)
+                }
+                _ => Err(PcurveFitError::WideBand),
+            };
+        }
+        let mid = 0.5 * (low + high);
+        for r in &mut reference {
+            if let Some(c) = r.get_mut(k) {
+                *c += mid;
+            }
+        }
+    }
+    let over = Extent1d::new(lo, hi).ok_or(PcurveFitError::NotFinite { at: lo })?;
+    out.push((over, reference.map(|r| Point2::new(r[0], r[1]))));
+    Ok(())
 }
 
 /// The halvings the walk takes between two samples of a NURBS face's inverse whose uv jump
@@ -1460,8 +1509,7 @@ impl SpanCertificate<2> for EdgeGap<'_> {
                 continue;
             };
             *slot =
-                match fitted_pcurve_gap(self.surface, &pcurve, self.curve, span, aim, budget, stop)
-                {
+                match pcurve_edge_gap(self.surface, &pcurve, self.curve, span, aim, budget, stop) {
                     Ok(b) => Certified {
                         bound: b.upper(),
                         lower: b.lower(),

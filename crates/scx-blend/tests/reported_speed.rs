@@ -31,7 +31,7 @@
 //! test's slot case without its body). #8990's tube is swept round an arch; the stand-in's
 //! tube is straight, so its junctions are circles with a closed form.
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(

@@ -209,7 +209,7 @@ fn sewn(body: &Brep, want: Want, gap: Option<f64>, cx: &mut Cx<'_>) -> Result<Se
     })
 }
 
-fn find(parent: &mut [usize], mut i: usize) -> usize {
+pub(crate) fn find(parent: &mut [usize], mut i: usize) -> usize {
     while let Some(&p) = parent.get(i) {
         if p == i {
             break;

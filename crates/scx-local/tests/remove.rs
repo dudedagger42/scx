@@ -6,11 +6,15 @@
 //! - the open edges are exactly the removed faces' boundary with the faces left;
 //! - the faces left keep their surfaces, loops and edge ids; the sheet passes the check as
 //!   class `Sheet`;
-//! - every face, none, an unknown face and another document's body are typed refusals.
+//! - every face, none, an unknown face and another document's body are typed refusals;
+//! - the regions a removed face parted are one (the pin's `DeleteFace` nesting): a solid
+//!   opened joins the outside, a wall between two solid cells goes and they are one solid, a
+//!   solid no removed face bounds stays; shells split into their pieces, and a wire kept
+//!   joins them.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-mod common;
+use crate::common;
 
 use scx_brep::op::PlainCx;
 use std::collections::BTreeSet;
@@ -18,7 +22,7 @@ use std::collections::BTreeSet;
 use common::{class, doc, mm, one_area, plain, rel, total_area, with_cx};
 use scx_brep::{Brep, EdgeId, FaceId};
 use scx_check::Class;
-use scx_local::{LocalCause, LocalError, LocalRefusal, remove_faces};
+use scx_local::{LocalCause, LocalError, LocalRefusal, remove_faces, remove_faces_keeping};
 use scx_make::{block, cylinder};
 use scx_num::units::Resolution;
 
@@ -205,4 +209,183 @@ fn bad_asks_are_refused() {
         LocalError::Refused(LocalRefusal::OtherDocument)
     );
     let _ = LocalCause::WireOrVertex;
+}
+
+fn block_at(lo: [f64; 3], size: [f64; 3]) -> Brep {
+    let f = scx_num::frame::Frame::new(
+        scx_num::vector3d::Point3::new(lo[0], lo[1], lo[2]),
+        scx_num::vector3d::Vec3::new(0.0, 0.0, 1.0),
+        scx_num::vector3d::Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    block(&f, size.map(mm), &mut PlainCx::new().cx(&doc()))
+        .unwrap()
+        .body
+}
+
+fn coord(p: scx_num::vector3d::Point3, axis: usize) -> f64 {
+    [p.x, p.y, p.z][axis]
+}
+
+/// The face of `b` whose corners lie in the plane `axis = at`.
+fn face_on(b: &Brep, axis: usize, at: f64) -> FaceId {
+    let on: Vec<FaceId> = b
+        .faces()
+        .filter(|f| {
+            f.loops()
+                .flat_map(scx_brep::Loop::uses)
+                .all(|u| (coord(u.start().point(), axis) - at).abs() < 1e-9)
+        })
+        .map(scx_brep::Face::id)
+        .collect();
+    assert_eq!(on.len(), 1, "faces on {axis} = {at}: {on:?}");
+    on[0]
+}
+
+fn solid_regions(b: &Brep) -> usize {
+    b.regions().filter(|r| r.is_solid()).count()
+}
+
+fn volume_of(b: &Brep) -> f64 {
+    scx_mass::volume(
+        b,
+        scx_mass::RelAccuracy::new(1e-12).unwrap(),
+        &mut scx_brep::op::Scratch::new(),
+        &mut scx_num::budget::Budget::unlimited(),
+        &scx_num::budget::Stop::new(),
+    )
+    .unwrap()
+    .value
+}
+
+#[test]
+fn four_sides_away_leave_two_sheets_or_one_kept_wire() {
+    // The pin's `delete_faces_batch_splits_shell_into_disconnected_components` and
+    // `..._keep_wires_preserves_requested_wire_edge`: the top and bottom are two shells of
+    // the outside, their four uprights gone; one upright kept as a wire joins them in one.
+    let (b, f) = cube();
+    let r = with_cx(|cx| remove_faces(&b, &f.sides, cx)).unwrap();
+    let out = &r.done.body;
+    assert_eq!(out.faces().len(), 2);
+    assert_eq!(out.edges().len(), 8);
+    assert_eq!(out.vertices().len(), 8);
+    assert_eq!(out.regions().count(), 1);
+    assert_eq!(out.shells().count(), 2);
+    assert_eq!(class(out), Class::Sheet);
+
+    let upright = b
+        .edges()
+        .find(|e| e.fins().all(|fin| f.sides.contains(&fin.face)))
+        .unwrap()
+        .id();
+    let r = with_cx(|cx| remove_faces_keeping(&b, &f.sides, &[upright], cx)).unwrap();
+    let out = &r.done.body;
+    assert_eq!(out.edges().len(), 9);
+    assert_eq!(out.shells().count(), 1);
+    let shell = out.shells().next().unwrap();
+    assert_eq!(shell.record().wires, vec![upright]);
+    assert_eq!(out.edge(upright).unwrap().fins().len(), 0);
+    let ghost = EdgeId::from_raw(999);
+    assert_eq!(
+        with_cx(|cx| remove_faces_keeping(&b, &f.sides, &[ghost], cx)).unwrap_err(),
+        LocalError::Refused(LocalRefusal::NoEdge(ghost))
+    );
+}
+
+#[test]
+fn a_hollow_box_opened_keeps_its_cavity_as_a_closed_sheet() {
+    // The 20 cube less the 10 cube at (5, 5, 5): the outside, the solid and the cavity.
+    let hollow = with_cx(|cx| {
+        scx_boolean::boolean(
+            &block_at([0.0; 3], [20.0; 3]),
+            &block_at([5.0; 3], [10.0; 3]),
+            scx_boolean::BooleanOp::Subtract,
+            cx,
+        )
+        .unwrap()
+        .body
+    });
+    assert_eq!(hollow.regions().count(), 3);
+    let outer = face_on(&hollow, 0, 20.0);
+    let inner = face_on(&hollow, 0, 15.0);
+    // One outer face away: the solid joins the outside, and so does the cavity, which is
+    // now parted from it by faces alone.
+    let r = with_cx(|cx| remove_faces(&hollow, &[outer], cx)).unwrap();
+    let out = &r.done.body;
+    assert_eq!(out.faces().len(), 11);
+    assert_eq!(out.regions().count(), 1);
+    assert_eq!(out.shells().count(), 2);
+    assert_eq!(class(out), Class::Sheet);
+    assert!(rel(total_area(out), 5.0 * 400.0 + 6.0 * 100.0) < 1e-12);
+    // The pin's `delete_faces_batch_merges_multiple_regions_in_one_batch`: an outer and a
+    // cavity face away, one region and two open shells.
+    let r = with_cx(|cx| remove_faces(&hollow, &[outer, inner], cx)).unwrap();
+    let out = &r.done.body;
+    assert_eq!(out.faces().len(), 10);
+    assert_eq!(out.regions().count(), 1);
+    assert_eq!(out.shells().count(), 2);
+    assert_eq!(r.open.len(), 8);
+}
+
+#[test]
+fn a_wall_between_two_solid_cells_goes_and_the_cells_are_one() {
+    // The cellular merge of the 10 cubes at x = 0 and x = 5: three solid cells, walls at
+    // x = 5 and x = 10.
+    let (a, b) = (
+        block_at([0.0; 3], [10.0; 3]),
+        block_at([5.0, 0.0, 0.0], [10.0; 3]),
+    );
+    let cells = with_cx(|cx| {
+        scx_boolean::merge(&[&a, &b], cx)
+            .unwrap()
+            .select(
+                &scx_boolean::Rule::with(scx_boolean::BooleanOp::Union, scx_boolean::Faces::Walls),
+                cx,
+            )
+            .unwrap()
+            .body
+    });
+    assert_eq!(solid_regions(&cells), 3);
+    let (w5, w10) = (face_on(&cells, 0, 5.0), face_on(&cells, 0, 10.0));
+    let r = with_cx(|cx| remove_faces(&cells, &[w5], cx)).unwrap();
+    assert_eq!(solid_regions(&r.done.body), 2);
+    // The wall's four edges stay, each between the faces on the two cells' sides.
+    assert_eq!(r.open, boundary(&cells, &[w5]));
+    assert_eq!(r.open.len(), 4);
+    let r = with_cx(|cx| remove_faces(&cells, &[w10, w5], cx)).unwrap();
+    let one = &r.done.body;
+    assert_eq!(solid_regions(one), 1);
+    assert_eq!(class(one), Class::Solid);
+    assert!(rel(volume_of(one), 1500.0) < 1e-12);
+    assert!(rel(total_area(one), 800.0) < 1e-12);
+}
+
+#[test]
+fn a_solid_no_removed_face_bounds_stays() {
+    // Two cubes apart, united: opening one leaves the other a solid.
+    let two = with_cx(|cx| {
+        scx_boolean::boolean(
+            &block_at([0.0; 3], [10.0; 3]),
+            &block_at([20.0, 0.0, 0.0], [10.0; 3]),
+            scx_boolean::BooleanOp::Union,
+            cx,
+        )
+        .unwrap()
+        .body
+    });
+    assert_eq!(solid_regions(&two), 2);
+    let top = two
+        .faces()
+        .find(|f| {
+            f.loops()
+                .flat_map(scx_brep::Loop::uses)
+                .all(|u| u.start().point().z > 9.0 && u.start().point().x < 11.0)
+        })
+        .unwrap()
+        .id();
+    let r = with_cx(|cx| remove_faces(&two, &[top], cx)).unwrap();
+    let out = &r.done.body;
+    assert_eq!(solid_regions(out), 1);
+    assert_eq!(class(out), Class::Mixed);
+    assert!(rel(volume_of(out), 1000.0) < 1e-12);
 }

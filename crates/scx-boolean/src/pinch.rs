@@ -19,7 +19,8 @@
 //!   one piece of space. A sector between a material and a void shell is a defect.
 //! - **Nesting.** Each shell gets its region from its volume's sign (read off a supporting
 //!   plane or its connected set of faces where they settle it, else measured) and the
-//!   shells that enclose it: a positive material shell bounds its own solid region, a
+//!   shells that enclose it: a positive material shell bounds a solid region of its own (a
+//!   new one where another positive shell has its region), a
 //!   negative one (a cavity's wall) goes to the region of the innermost positive material
 //!   shell holding it; a positive void shell (inside a cavity) bounds a new void region, a
 //!   negative one (round a lump) goes to the innermost positive void shell's region holding
@@ -51,7 +52,6 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
 use scx_surface::Surface;
 
-use crate::classify::inner_uv;
 use crate::error::{BooleanDefect, BooleanError, BooleanUnsupported};
 
 /// Two faces leaving an edge closer than this, in radians, leave it in one direction.
@@ -71,7 +71,7 @@ const fn non_manifold(at: Entity) -> BooleanError {
 /// Lists the fins of `edge` (three or more) counter-clockwise about its direction. An odd
 /// count is a defect unless `free` (a lamina or a sheet may end at the edge); `zone` is the
 /// body's resolution, how far a lift may stand from the edge where none is recorded.
-pub(crate) fn order_fins(
+pub fn order_fins(
     draft: &mut Draft,
     edge: EdgeId,
     free: bool,
@@ -354,8 +354,8 @@ enum Goes {
     Stays,
     /// To the region of this shell.
     With(ShellId),
-    /// To a new void region (a cavity's void).
-    NewVoid,
+    /// To a new region, solid or void.
+    New { solid: bool },
     /// To the outside.
     Outside,
 }
@@ -444,10 +444,20 @@ pub(crate) fn nest(
     }
     let mut tests = Tests::default();
     let mut goes: Vec<(ShellId, Goes)> = Vec::with_capacity(placed.len());
+    // The solid regions with a skin: a shell reused from an operand's cavity can be the skin of
+    // a second lump in the operand's region (PF940).
+    let mut skinned: BTreeSet<RegionId> = BTreeSet::new();
     for p in &placed {
         let g = match (p.material, p.sign) {
-            (true, Sign::Positive) => Goes::Stays,
-            (false, Sign::Positive) => Goes::NewVoid,
+            (true, Sign::Positive) => {
+                let region = draft.shell(p.shell).ok_or_else(defect)?.record().region;
+                if skinned.insert(region) {
+                    Goes::Stays
+                } else {
+                    Goes::New { solid: true }
+                }
+            }
+            (false, Sign::Positive) => Goes::New { solid: false },
             // A cavity's wall: some positive material shell holds it.
             (true, _) => match p.holders(&placed, true).as_slice() {
                 [] => match p.holders_loose(&placed).as_slice() {
@@ -477,16 +487,16 @@ pub(crate) fn nest(
         };
         goes.push((p.shell, g));
     }
-    // New void regions first, so the shells they hold can follow them.
+    // New regions first, so the shells they hold can follow them.
     for &(s, g) in &goes {
-        if let Goes::NewVoid = g {
-            let r = draft.add_region(false).map_err(|_| defect())?;
+        if let Goes::New { solid } = g {
+            let r = draft.add_region(solid).map_err(|_| defect())?;
             draft.shell_mut(s).ok_or_else(defect)?.region = r;
         }
     }
     for &(s, g) in &goes {
         let r = match g {
-            Goes::Stays | Goes::NewVoid => continue,
+            Goes::Stays | Goes::New { .. } => continue,
             Goes::Outside => RegionId::OUTSIDE,
             Goes::With(h) => draft.shell(h).ok_or_else(defect)?.record().region,
         };
@@ -955,7 +965,7 @@ impl Tests {
             .and_then(|s| s.faces().next())
             .ok_or_else(defect)?;
         let view = draft.face(face.id()).ok_or_else(defect)?;
-        let q: Point3 = view.surface().point(inner_uv(view).ok_or_else(defect)?);
+        let q: Point3 = view.surface().point(view.inner_uv().ok_or_else(defect)?);
         let mut held = Vec::new();
         for c in cands {
             stop.check()?;

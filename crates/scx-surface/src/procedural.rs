@@ -93,6 +93,7 @@ pub(crate) mod base;
 mod blend;
 mod draft;
 pub(crate) mod dual;
+mod fold;
 mod in_volume;
 mod offset;
 mod path;
@@ -104,11 +105,11 @@ use base::{Depth, Top};
 pub use blend::BlendSurface;
 pub use draft::{DraftWall, MAX_DRAFT_PIECES};
 pub use in_volume::InVolume;
-pub use offset::{Fold, MAX_FOLD_PIECES, Offset, OffsetProof};
+pub use offset::{Fold, MAX_FOLD_PIECES, MAX_SUPPORT_SPANS, Offset, OffsetProof};
 pub use path::PathMotion;
 pub use revolved::{
     MAX_PIECES as MAX_REVOLVED_PIECES, PLANE as REVOLVED_PLANE, RECOGNISED as REVOLVED_RECOGNISED,
-    RevolvedError, RevolvedOffset, offset_revolved, revolution_axis,
+    RevolvedError, RevolvedOffset, collapses_everywhere, offset_revolved, revolution_axis,
 };
 pub use screw::{RadialLaw, Screw};
 
@@ -191,6 +192,19 @@ pub enum ProceduralError {
         /// Why the search stopped.
         ended: Ended,
     },
+    /// A net given for an offset is not within the bound stated with it: somewhere over the
+    /// box it is surely farther from the offset. `Refused`.
+    NotAsStated {
+        /// The bound stated, in the model's units.
+        stated: f64,
+        /// The certified bound when the check stopped, past it.
+        bound: f64,
+    },
+    /// A net given for an offset covers more than its base's domain. `Refused`.
+    PastBase {
+        /// The direction.
+        axis: ParamAxis,
+    },
     /// An offset folds over its box: at `at` (the base's uv) a factor `1 - k d` of the
     /// offset's area element is not proved positive even as a point ([`Offset`]). `Refused`.
     SelfIntersecting {
@@ -243,6 +257,8 @@ impl ProceduralError {
             | Self::ZeroPitch
             | Self::Corner { .. }
             | Self::EndScale { .. }
+            | Self::NotAsStated { .. }
+            | Self::PastBase { .. }
             | Self::SelfIntersecting { .. }
             | Self::NoNormal { .. } => ErrorKind::Refused,
             Self::TooFine { .. } | Self::NotWithin { .. } => ErrorKind::Exhausted,
@@ -269,6 +285,8 @@ impl ProceduralError {
             Self::Inexact { .. } => "procedural_not_exact",
             Self::Fit(_) => "procedural_fit",
             Self::NotWithin { .. } => "procedural_not_within",
+            Self::NotAsStated { .. } => "procedural_not_as_stated",
+            Self::PastBase { .. } => "procedural_past_base",
             Self::SelfIntersecting { .. } => "procedural_self_intersecting",
             Self::NoNormal { .. } => "procedural_no_normal",
             Self::Nested { .. } => "procedural_nested",
@@ -314,6 +332,16 @@ impl fmt::Display for ProceduralError {
                 f,
                 "the in-volume surface's fit stopped ({ended}) at {bound}, past its aim"
             ),
+            Self::NotAsStated { stated, bound } => write!(
+                f,
+                "the offset's net is stated to be within {stated} of it and is not (proved within {bound})"
+            ),
+            Self::PastBase { axis } => {
+                write!(
+                    f,
+                    "the offset's net runs past its base's domain along {axis}"
+                )
+            }
             Self::SelfIntersecting { at, radius } => write!(
                 f,
                 "the offset folds at ({}, {}), where the radius of curvature is {radius}",
@@ -914,6 +942,51 @@ impl Extrusion {
 
     fn at<T: Ring>(&self, v: T, g: Point3<T>) -> Point3<T> {
         g + self.along.map(T::lift) * v
+    }
+
+    /// The same extrusion with its generator's seam moved to its parameter `t`: the
+    /// generator closed and smooth across its ends, cut at `t` and joined the other way
+    /// round ([`NurbsSurface::seam_moved`] on the extrusion's own net, whose `u` lines are the
+    /// generator's), over the shifted range (the pin's `surface::spline_seam::spline_seam_at`,
+    /// its extrusion arm). The point set is the same.
+    ///
+    /// # Errors
+    ///
+    /// [`ProceduralError::Generator`] (`Unsupported`) for a line or conic generator, whose
+    /// seam is not moved here; [`ProceduralError::Net`] over the move's refusal
+    /// ([`NurbsSurfaceError::NotClosed`], [`NurbsSurfaceError::SeamCrease`],
+    /// [`NurbsSurfaceError::Edit`] for a `t` not strictly inside the range).
+    pub fn seam_moved(&self, t: f64) -> Result<Self, ProceduralError> {
+        let Shape::Nurbs(g) = &self.profile.shape else {
+            return Err(ProceduralError::Generator {
+                kind: "line or conic",
+            });
+        };
+        // The generator's net and the same moved by `along`: degree 1 across.
+        let rows = g.points().len();
+        let mut pts = Vec::with_capacity(2 * rows);
+        for p in g.points() {
+            let p = Point3::from_array(*p);
+            pts.extend([p.to_array(), (p + self.along).to_array()]);
+        }
+        let w = g
+            .weights()
+            .map(|w| Net::new(rows, 2, w.iter().flat_map(|&x| [x, x]).collect()))
+            .transpose()
+            .map_err(ProceduralError::Net)?;
+        let across = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).map_err(|cause| {
+            ProceduralError::Net(NurbsSurfaceError::Edit {
+                axis: ParamAxis::V,
+                cause,
+            })
+        })?;
+        let net = Net::new(rows, 2, pts).map_err(ProceduralError::Net)?;
+        let moved = NurbsSurface::new(g.knot_vector().clone(), across, net, w)
+            .and_then(|s| s.seam_moved(ParamAxis::U, t))
+            .and_then(|s| s.iso(ParamAxis::V, 0.0))
+            .map_err(ProceduralError::Net)?;
+        let range = moved.domain();
+        Self::new(&Curve::Nurbs(Arc::new(moved)), range, self.along, self.v)
     }
 }
 

@@ -39,7 +39,9 @@
 use scx_brep::{Brep, EdgeId, EdgeShape, FaceId, FaceSide, VertexId};
 use scx_curve::{Curve, CurveError, Inversion};
 use scx_num::budget::{Budget, Exhausted, Stop};
+use scx_num::consts::PARALLEL_ANGLE_RAD;
 use scx_num::extent3d::Extent3d;
+use scx_num::fmath;
 use scx_num::interval::Ivl;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
@@ -47,6 +49,13 @@ use scx_surface::Surface;
 use scx_surface::blend::Support;
 
 use crate::{Leave, Plan, Run, TraceEnd, TraceError};
+
+mod over_end;
+mod past_side;
+
+pub(crate) use over_end::fit as over_end_fit;
+pub(crate) use past_side::fit as past_side_fit;
+pub(crate) use past_side::overflow as overflow_fit;
 
 /// The samples of the scan for the crossing's sign change.
 const SCAN: usize = 32;
@@ -123,10 +132,34 @@ fn shape(
             .find(|l| l.rail() == j && l.end() == end)
             .map(Leave::onto)
     };
-    match corner.others() {
+    // a support's own seam that ends at the vertex, running on from the end face's edge on
+    // that support, is in the end (the pin's seam side, #2843): the rail ends on the seam
+    // ([`crossing`]) and the end face is the other side's
+    let seams: Vec<(FaceId, EdgeId)> = supports
+        .iter()
+        .filter_map(|&s| own_seam(body, s, v).map(|x| (s, x.id())))
+        .collect();
+    let others: Vec<EdgeId> = corner
+        .others()
+        .iter()
+        .copied()
+        .filter(|x| !seams.iter().any(|(_, y)| y == x))
+        .collect();
+    let others = match &others[..] {
+        [_, _] => others,
+        _ => corner.others().to_vec(),
+    };
+    match &others[..] {
         [a, b] => {
             let ((sa, f), (sb, g)) = (off(faces(*a)?)?, off(faces(*b)?)?);
             if f != g || sa == sb {
+                return None;
+            }
+            if !seams.iter().all(|&(s, seam)| {
+                [(sa, *a), (sb, *b)]
+                    .iter()
+                    .any(|&(t, x)| t == s && runs_on(body, x, seam, v))
+            }) {
                 return None;
             }
             let mut ran_out = false;
@@ -134,6 +167,13 @@ fn shape(
                 match (left_onto(j), ends.get(end)?) {
                     (Some(onto), _) if onto == f => {}
                     (None, TraceEnd::RunsOut { .. }) => ran_out = true,
+                    (None, TraceEnd::Boundary { .. })
+                        if supports
+                            .get(j)
+                            .is_some_and(|&s| past_real_edge(body, v, s, f)) =>
+                    {
+                        ran_out = true;
+                    }
                     _ => return None,
                 }
             }
@@ -188,6 +228,60 @@ fn shape(
         }
         _ => None,
     }
+}
+
+/// Whether the side edge at the end's vertex `v` between support `s` and end face `f` ends
+/// at its far end on a real edge of `s`: an edge between `s` and a face that is neither `s`
+/// nor `f`. A rail on `s` stopped at its face's boundary there ran past the side edge's far
+/// end across that edge, which the pin does not continue (a real edge between two faces is a
+/// corner, the fork's 63c7962): the End of mixed convexity whose rail overflows its side
+/// edge, refused naming its fit ([`overflow_fit`], row PF1095).
+fn past_real_edge(body: &Brep, v: VertexId, s: FaceId, f: FaceId) -> bool {
+    let Some(edge) = body.vertex(v).and_then(|w| {
+        let mut sides = w.edges().filter(|x| {
+            let fs: Vec<FaceId> = x.fins().map(|fin| fin.face).collect();
+            matches!(fs[..], [p, q] if (p == s && q == f) || (p == f && q == s))
+        });
+        let x = sides.next()?;
+        sides.next().is_none().then_some(x)
+    }) else {
+        return false;
+    };
+    let far = match [edge.start().id(), edge.end().id()] {
+        [a, b] if a == v && b != v => b,
+        [a, b] if b == v && a != v => a,
+        _ => return false,
+    };
+    body.vertex(far).is_some_and(|w| {
+        w.edges().any(|y| {
+            let fs: Vec<FaceId> = y.fins().map(|fin| fin.face).collect();
+            matches!(fs[..], [p, q] if (p == s && q != s && q != f) || (q == s && p != s && p != f))
+        })
+    })
+}
+
+/// Whether rail `k` of the run of `e` at its end at `v`, on end face `f`, stopped on its
+/// face's boundary without leaving it, on a real edge past its side edge's far end
+/// ([`past_real_edge`], row PF1095): the topology and the trace's end only, no geometry read.
+pub(crate) fn overflows_real_edge(
+    body: &Brep,
+    plan: &Plan,
+    v: VertexId,
+    e: EdgeId,
+    k: usize,
+    f: FaceId,
+) -> bool {
+    let (Some((run, leaves)), Some(end)) = (run_of(plan, e), end_at(body, e, v)) else {
+        return false;
+    };
+    matches!(
+        run.ends().get(k).and_then(|ends| ends.get(end)),
+        Some(TraceEnd::Boundary { .. })
+    ) && !leaves.iter().any(|l| l.rail() == k && l.end() == end)
+        && run
+            .faces()
+            .get(k)
+            .is_some_and(|&s| past_real_edge(body, v, s, f))
 }
 
 /// Why a run-out rail's end is not found.
@@ -290,7 +384,7 @@ pub(crate) fn crossing(
         }
         lo = (t, g);
     }
-    let touches = hi.is_none();
+    let mut touches = hi.is_none();
     let t = match hi {
         Some((b, gb)) => {
             if gb == 0.0 {
@@ -301,9 +395,20 @@ pub(crate) fn crossing(
         }
         // row PT10b: a side that falls to a least value inside the scan and rises again is a
         // rail that touches the edge there (the run-out ends tangent to it): the least is the
-        // end, kept as a crossing is, where its point is on the edge to the reach
+        // end, kept as a crossing is, where its point is on the edge to the reach. A least of
+        // the other side is a rail that crosses the edge and back between two samples, nearly
+        // tangent (#2358, a radius just under the one whose rail touches the rim): its end is
+        // the first crossing, from the sample before
         None if (1..SCAN).contains(&near.0) => {
-            least([at(near.0 - 1), at(near.0 + 1)], side, budget)?
+            let (positive, from) = (lo.1 > 0.0, at(near.0 - 1));
+            let m = least([from, at(near.0 + 1)], positive, side, budget)?;
+            match side(m, budget)? {
+                Some(g) if g != 0.0 && (g > 0.0) != positive => {
+                    touches = false;
+                    bisect(positive, [from, m], side, budget)?
+                }
+                _ => m,
+            }
         }
         None => return Err(Missed::NoCrossing),
     };
@@ -324,18 +429,15 @@ pub(crate) fn crossing(
         Ok(Inversion::Inside(foot))
             if matches!(curve, Curve::Nurbs(_)) && foot.at == near && foot.distance > 0.0 =>
         {
-            return past_vertex(
+            return beyond(
                 body,
-                s,
-                f,
-                curve,
-                near,
-                [start, reached],
+                (s, support, f, v),
+                (curve, [near, far]),
+                ([start, reached], t),
                 reach,
                 budget,
                 stop,
-            )
-            .map(|t| (t, true));
+            );
         }
         Ok(Inversion::Inside(f)) => (f.distance, None),
         // past the end nearer the point (by distance: a periodic curve's parameter wraps)
@@ -345,18 +447,15 @@ pub(crate) fn crossing(
             if df < dn {
                 (df, Some(foot.distance))
             } else if matches!(curve, Curve::Nurbs(_)) {
-                return past_vertex(
+                return beyond(
                     body,
-                    s,
-                    f,
-                    curve,
-                    near,
-                    [start, reached],
+                    (s, support, f, v),
+                    (curve, [near, far]),
+                    ([start, reached], t),
                     reach,
                     budget,
                     stop,
-                )
-                .map(|t| (t, true));
+                );
             } else {
                 (foot.distance, None)
             }
@@ -402,16 +501,19 @@ fn bisect(
     Ok(0.5 * (a + b))
 }
 
-/// Where `|g|` is least in `[a, b]`, by golden section over [`HALVINGS`] steps (`|g|` falls
-/// then rises there: the scan's least sample is inside it).
+/// Where `g`, on the side `positive` at `a` and `b`, comes least far onto that side in
+/// `[a, b]`, by golden section over [`HALVINGS`] steps (it falls then rises there: the scan's
+/// least sample is inside it). Past the edge, it is where `g` runs farthest onto the other.
 fn least(
     [mut a, mut b]: [f64; 2],
+    positive: bool,
     mut g: impl FnMut(f64, &mut Budget) -> Result<Option<f64>, Missed>,
     budget: &mut Budget,
 ) -> Result<f64, Missed> {
     const R: f64 = 0.618_033_988_749_894_8;
+    let sign = if positive { 1.0 } else { -1.0 };
     let mut size = |t: f64, budget: &mut Budget| -> Result<f64, Missed> {
-        Ok(g(t, budget)?.ok_or(Missed::NoCrossing)?.abs())
+        Ok(sign * g(t, budget)?.ok_or(Missed::NoCrossing)?)
     };
     let (mut c, mut d) = (b - R * (b - a), a + R * (b - a));
     let (mut gc, mut gd) = (size(c, budget)?, size(d, budget)?);
@@ -456,31 +558,194 @@ fn on_surface(
     Err(Missed::NoCrossing)
 }
 
-/// The crossing of a rail that runs past vertex end `near` of a bounded side-edge curve,
-/// which has no continuation of its own: the rail's crossing with the end face `f`'s
-/// surface, the side edge continued past the vertex as where its faces meet (row `TB16`;
-/// the pin's `RailXExtendedEdgeuse`, `fillet_executive/session.rs`), within `reach` of
-/// the vertex.
+/// Whether rail `k` of `run` crosses end face `f`'s surface, continued past the face, over
+/// `[a, b]` of its trace: the pin's search for the rail's end on that surface
+/// (`rail_crossing_nearest`), whose failure is the corner's vertices failing.
+pub(crate) fn meets_end_surface(
+    run: &Run,
+    k: usize,
+    body: &Brep,
+    f: FaceId,
+    [a, b]: [f64; 2],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, Missed> {
+    let (Some(s), Some(face)) = (run.blend().supports().get(k), body.face(f)) else {
+        return Ok(false);
+    };
+    match on_surface(s, face.surface(), [a, b], budget, stop) {
+        Ok(_) => Ok(true),
+        Err(Missed::NoCrossing) => Ok(false),
+        Err(m) => Err(m),
+    }
+}
+
+/// The end of a rail `s` (on face `support`) that runs past the vertex `v` along its edge on
+/// the end face `f` (`curve`, its vertex end at `near`), crossed at `t` of the scan `span`.
+/// Where the support's own seam ends at `v` (a closed face whose seam runs on from the
+/// vertex, as the end face's edge does: the pin's seam side, #2843, the end face picked from
+/// the side edge that is not the seam) the rail crosses the seam there, and ends on it where
+/// the end face's surface, continued past the face, holds that point to the reach (the pin's
+/// end face extended over the seam, `finish_nx1_end`); a point off either refuses. Else
+/// [`past_vertex`]'s crossing of the end face's surface.
+#[allow(clippy::too_many_arguments)]
+fn beyond(
+    body: &Brep,
+    (s, support, f, v): (&Support, FaceId, FaceId, VertexId),
+    (curve, [near, far]): (&Curve, [f64; 2]),
+    (span, t): ([f64; 2], f64),
+    reach: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(f64, bool), Missed> {
+    let Some(seam) = own_seam(body, support, v) else {
+        return past_vertex(body, s, f, curve, [near, far], span, reach, budget, stop)
+            .map(|t| (t, true));
+    };
+    let EdgeShape::Curve { curve, interval } = seam.shape() else {
+        return Err(Missed::NoCrossing);
+    };
+    let p = s.surface().point(s.rail().point(t));
+    let on = match curve.invert_within(p, Some(interval), budget, stop) {
+        Ok(Inversion::Inside(foot)) => foot.distance,
+        Err(CurveError::Exhausted(x)) => return Err(Missed::Exhausted(x)),
+        Err(CurveError::Stopped) => return Err(Missed::Stopped),
+        Ok(Inversion::Outside(_)) | Err(_) => return Err(Missed::NoCrossing),
+    };
+    let fs = body.face(f).ok_or(Missed::NoCrossing)?.surface();
+    let off = match fs.invert(p, None, None, budget, stop) {
+        Ok(i) => (p - i.into_foot().point).length(),
+        Err(scx_surface::SurfaceError::Exhausted(x)) => return Err(Missed::Exhausted(x)),
+        Err(scx_surface::SurfaceError::Stopped) => return Err(Missed::Stopped),
+        Err(_) => return Err(Missed::NoCrossing),
+    };
+    // past the end face, on its surface continued: the rib is cut on it there (row TB16)
+    if on <= reach && off <= reach {
+        Ok((t, true))
+    } else {
+        Err(Missed::NoCrossing)
+    }
+}
+
+/// The seam in the run-out end of `e` at `v` ([`end_face`]'s, the pin's seam side, #2843): a
+/// support's own seam ending at `v`, which re-ends where its rail crosses it. `None` where the
+/// end is no run-out end or no seam is in it.
+pub(crate) fn seam_in_end(body: &Brep, plan: &Plan, v: VertexId, e: EdgeId) -> Option<EdgeId> {
+    end_face(body, plan, v, e)?;
+    let (run, _) = run_of(plan, e)?;
+    run.faces()
+        .iter()
+        .find_map(|&s| own_seam(body, s, v).map(scx_brep::Edge::id))
+}
+
+/// Whether edge `x` runs on into edge `y` at their common vertex `v`: they leave `v`
+/// opposite ways, within the kernel's angle (`PARALLEL_ANGLE_RAD`, the pin's
+/// `SM_ANG_TOL_RAD`).
+fn runs_on(body: &Brep, x: EdgeId, y: EdgeId, v: VertexId) -> bool {
+    match (leaving(body, x, v), leaving(body, y, v)) {
+        (Some(a), Some(b)) => a.dot(b) <= -fmath::cos(PARALLEL_ANGLE_RAD),
+        _ => false,
+    }
+}
+
+/// The edge at `v` whose two fins are both on `face`: the face's own seam ending there.
+pub(crate) fn own_seam(body: &Brep, face: FaceId, v: VertexId) -> Option<scx_brep::Edge<'_>> {
+    let mut seams = body.vertex(v)?.edges().filter(|x| {
+        let mut fins = x.fins();
+        matches!((fins.next(), fins.next(), fins.next()), (Some(a), Some(b), None) if a.face == face && b.face == face)
+    });
+    let seam = seams.next()?;
+    seams.next().is_none().then_some(seam)
+}
+
+/// The crossing of a rail that runs past vertex end `near` of a bounded side-edge curve
+/// (its other end `far`), which has no continuation of its own: the rail's crossing with
+/// the end face `f`'s surface, the side edge continued past the vertex as where its faces
+/// meet (row `TB16`; the pin's `RailXExtendedEdgeuse`, `fillet_executive/session.rs`), the
+/// one of the scan `span` nearest the vertex (the pin's `calc_rail_int_end_surface`, by
+/// `rail_crossing_nearest`). It is kept within `reach` of the vertex, or past the vertex,
+/// ahead of it along the edge's way out (row PF541: a rail far off a sharp edge crosses
+/// the end face's surface as far off the vertex, and Insert continues the side edge to it,
+/// `extend_past`). A crossing behind the vertex is on the edge's own side, no continuation
+/// of it, and a straight edge's is its line's, left to the exact routes: both refused as no
+/// crossing, as before.
 #[allow(clippy::too_many_arguments)]
 fn past_vertex(
     body: &Brep,
     s: &Support,
     f: FaceId,
     curve: &Curve,
-    near: f64,
+    [near, far]: [f64; 2],
     span: [f64; 2],
     reach: f64,
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<f64, Missed> {
     let fs = body.face(f).ok_or(Missed::NoCrossing)?.surface();
-    let t = on_surface(s, fs, span, budget, stop)?;
-    let q = s.surface().point(s.rail().point(t));
-    if (q - curve.point(near)).length() <= reach {
+    let vertex = curve.point(near);
+    let t = nearest_on_surface(s, fs, span, vertex, budget, stop)?;
+    let off = s.surface().point(s.rail().point(t)) - vertex;
+    if off.length() <= reach {
+        return Ok(t);
+    }
+    // a straight side edge written as a spline (scx's own guard, not the pin's): its faces
+    // continued meet along its line, which the exact route builds where they are planes
+    // written as splines, blended as planes after the run-out (row PF835); the marched
+    // continuation, sampled, is kept for a curved edge, which has no exact route
+    if curve.as_line().is_some() {
+        return Err(Missed::NoCrossing);
+    }
+    // the edge's way out at the vertex: its tangent there, turned away from its far end
+    let (side, sign) = if far > near {
+        (Approach::Above, -1.0)
+    } else {
+        (Approach::Below, 1.0)
+    };
+    let Some(tau) = curve.tangent_dir(near, side) else {
+        return Err(Missed::NoCrossing);
+    };
+    if sign * off.dot(Vec3::from(tau)) > reach {
         Ok(t)
     } else {
         Err(Missed::NoCrossing)
     }
+}
+
+/// The parameter in `[a, b]` where support `s`'s rail crosses the surface `fs` nearest
+/// `vertex`: every sign change of the scan ([`on_surface`]'s) bisected, the nearest kept.
+fn nearest_on_surface(
+    s: &Support,
+    fs: &Surface,
+    [a, b]: [f64; 2],
+    vertex: Point3,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<f64, Missed> {
+    let side = |t: f64, budget: &mut Budget| side_of_surface(s, fs, t, budget, stop);
+    let at = |i: usize| a + (b - a) * (i as f64 / SCAN as f64);
+    let off = |t: f64| (s.surface().point(s.rail().point(t)) - vertex).length();
+    let mut best: Option<(f64, f64)> = None;
+    let mut keep = |t: f64| {
+        let d = off(t);
+        if best.is_none_or(|(_, e)| d < e) {
+            best = Some((t, d));
+        }
+    };
+    let mut lo = (a, side(a, budget)?.ok_or(Missed::NoCrossing)?);
+    if lo.1 == 0.0 {
+        keep(a);
+    }
+    for i in 1..=SCAN {
+        let t = at(i);
+        let g = side(t, budget)?.ok_or(Missed::NoCrossing)?;
+        if g == 0.0 {
+            keep(t);
+        } else if lo.1 != 0.0 && (g > 0.0) != (lo.1 > 0.0) {
+            keep(bisect(lo.1 > 0.0, [lo.0, t], side, budget)?);
+        }
+        lo = (t, g);
+    }
+    best.map(|(t, _)| t).ok_or(Missed::NoCrossing)
 }
 
 /// The signed side of support `s`'s rail point at `t` from the surface `fs`: along `fs`'s
@@ -536,6 +801,14 @@ fn side(
 /// The most times a run is traced on past an open end ([`run_on`]).
 pub(crate) const RUN_ON: usize = 3;
 
+/// How far past an open end a rail may run on along an edge it leaves along (row `PF936`), of
+/// the traced edge's parameter range: as far as the pin extends a blend's surface past its ends
+/// to find where a rail ends (half of it, then all of it: `fillet_geom/p2.rs`).
+const REACH: f64 = 1.0;
+
+/// How far off [`bends_to`]'s estimate is taken to be, of itself.
+const SLACK: f64 = 0.1;
+
 /// Row `PT10b`: where the trace of `run` must run on to past each open end (`joins` none,
 /// the edge's ends at spine parameters `tv`) for a rail that ran out there to cross its
 /// support's other edge at the vertex. A rail whose signed side `g` ([`side`]) from that
@@ -543,7 +816,12 @@ pub(crate) const RUN_ON: usize = 3;
 /// owed the crossing further on, where the line through the two sides puts it (`t*`) no
 /// further past where the rail stopped than the rail ran past the vertex. The trace then
 /// runs on twice its step to `t*`, and at least as far again as it ran past the vertex (a side
-/// that levels off is doubled out over the rounds). Only at a vertex whose two other edges
+/// that levels off is doubled out over the rounds). Where the line puts it further (a rail
+/// that leaves the vertex along its edge, the tangent continuation of the run's, and bends to
+/// it like a parabola: row `PF936`),
+/// [`bends_to`] says how far, at most [`REACH`] of the edge's range past the vertex, and a
+/// trace already run on that far (`on`, the rounds before) is not run on again. How far is an
+/// estimate only: the crossing is found on the traced rail. Only at a vertex whose two other edges
 /// each run between a support and one end face ([`end_face`]'s corner). `None` at an end
 /// that needs none (a joined end, rails that crossed or left, a side that does not fall or
 /// barely falls, as at a near-straight turn).
@@ -552,18 +830,20 @@ pub(crate) fn run_on(
     run: &Run,
     joins: [Option<VertexId>; 2],
     tv: [f64; 2],
+    on: [Option<f64>; 2],
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<[Option<f64>; 2], Missed> {
-    let mut on = [None; 2];
+    let mut further = [None; 2];
     let Some(edge) = body.edge(run.edge()) else {
-        return Ok(on);
+        return Ok(further);
     };
     let verts = [edge.start().id(), edge.end().id()];
     if verts[0] == verts[1] {
-        return Ok(on);
+        return Ok(further);
     }
-    for (end, slot) in on.iter_mut().enumerate() {
+    let reach = REACH * (tv[1] - tv[0]).abs();
+    for (end, slot) in further.iter_mut().enumerate() {
         let (None, Some(&v), Some(&t_v)) = (
             joins.get(end).copied().flatten(),
             verts.get(end),
@@ -571,7 +851,7 @@ pub(crate) fn run_on(
         ) else {
             continue;
         };
-        if !runs_out_onto_one(body, v, run.edge(), &run.faces()) {
+        if runs_out_onto(body, v, run.edge(), &run.faces()).is_none() {
             continue;
         }
         for (j, (ends, s)) in run.ends().iter().zip(run.blend().supports()).enumerate() {
@@ -581,7 +861,7 @@ pub(crate) fn run_on(
             let Some(&support) = run.faces().get(j) else {
                 continue;
             };
-            let Some(curve) = support_edge(body, v, run.edge(), support) else {
+            let Some((next, curve)) = support_edge(body, v, run.edge(), support) else {
                 continue;
             };
             budget.charge(1).map_err(Missed::Exhausted)?;
@@ -604,29 +884,67 @@ pub(crate) fn run_on(
                 Some(gb) if gb != 0.0 && (gb > 0.0) == (gv > 0.0) => {}
                 _ => continue,
             }
-            let at = reached + gr * out / (gv - gr);
-            // owed only where the secant puts it within as far again as the run went: a side
-            // that barely falls (a near-straight turn) is no run-out short of its edge
-            if (at - reached).abs() > out.abs() {
+            let limit = t_v + out.signum() * reach;
+            if on.get(end).copied().flatten() == Some(limit) {
                 continue;
             }
-            // twice the secant's step, and at least as far again as the run already went
-            let want = reached + out.signum() * (2.0 * (at - reached).abs()).max(out.abs());
+            let at = reached + gr * out / (gv - gr);
+            let want = if (at - reached).abs() <= out.abs() {
+                // twice the secant's step, and at least as far again as the run already went
+                reached + out.signum() * (2.0 * (at - reached).abs()).max(out.abs())
+            } else {
+                // past where the secant is owed: a side that barely falls (a near-straight
+                // turn) is no run-out short of its edge, one that bends to it from along it is
+                if !matches!(crate::chain::runs_on(body, run.edge(), next, v), Ok(true)) {
+                    continue;
+                }
+                let Some(gm) = side(s, curve, t_v + 0.5 * out, budget, stop)? else {
+                    continue;
+                };
+                let Some(x) = bends_to([gv, gm, gr]).map(|x| x * out.abs()) else {
+                    continue;
+                };
+                if x * (1.0 - SLACK) > reach {
+                    continue;
+                }
+                let far = x * (1.0 + SLACK);
+                if far < reach {
+                    t_v + out.signum() * far
+                } else {
+                    limit
+                }
+            };
             *slot = Some(match *slot {
                 Some(w) if (w - want) * out >= 0.0 => w,
                 _ => want,
             });
         }
     }
-    Ok(on)
+    Ok(further)
 }
 
-/// Whether vertex `v` of edge `e` is a run-out's corner as [`end_face`] reads one: two other
-/// edges, each between a support (one of `supports`) and one same end face.
-fn runs_out_onto_one(body: &Brep, v: VertexId, e: EdgeId, supports: &[FaceId]) -> bool {
-    let Some(vertex) = body.vertex(v) else {
-        return false;
-    };
+/// Where the parabola through the sides `g` at 0, 1/2 and 1 next reaches zero past 1.
+fn bends_to([g0, gm, g1]: [f64; 3]) -> Option<f64> {
+    let c = 2.0 * (g0 - 2.0 * gm + g1);
+    let b = g1 - g0 - c;
+    let root = (b * b - 4.0 * c * g0).sqrt();
+    // `c = 0` is the line: its root is the secant's, too far already
+    let first = [(-b + root) / (2.0 * c), (-b - root) / (2.0 * c)]
+        .into_iter()
+        .filter(|x| x.is_finite() && *x > 1.0)
+        .fold(f64::INFINITY, f64::min);
+    first.is_finite().then_some(first)
+}
+
+/// The one end face of vertex `v` of edge `e` where it is a run-out's corner as [`end_face`]
+/// reads one: two other edges, each between a support (one of `supports`) and that face.
+pub(crate) fn runs_out_onto(
+    body: &Brep,
+    v: VertexId,
+    e: EdgeId,
+    supports: &[FaceId],
+) -> Option<FaceId> {
+    let vertex = body.vertex(v)?;
     let mut ends = Vec::new();
     for x in vertex.edges().filter(|x| x.id() != e) {
         let fs: Vec<FaceId> = x.fins().map(|g| g.face).collect();
@@ -634,17 +952,17 @@ fn runs_out_onto_one(body: &Brep, v: VertexId, e: EdgeId, supports: &[FaceId]) -
             [s, f] | [f, s] if supports.contains(&s) && !supports.contains(&f) => Some((s, f)),
             _ => None,
         };
-        let Some(off) = off else {
-            return false;
-        };
-        ends.push(off);
+        ends.push(off?);
     }
-    matches!(ends[..], [(sa, f), (sb, g)] if f == g && sa != sb)
+    match ends[..] {
+        [(sa, f), (sb, g)] if f == g && sa != sb => Some(f),
+        _ => None,
+    }
 }
 
-/// The curve of the edge at `v` other than `e` that bounds face `support`: `None` unless
+/// The edge at `v` other than `e` that bounds face `support`, and its curve: `None` unless
 /// there is one such edge.
-fn support_edge(body: &Brep, v: VertexId, e: EdgeId, support: FaceId) -> Option<&Curve> {
+fn support_edge(body: &Brep, v: VertexId, e: EdgeId, support: FaceId) -> Option<(EdgeId, &Curve)> {
     let mut found = body
         .vertex(v)?
         .edges()
@@ -654,7 +972,7 @@ fn support_edge(body: &Brep, v: VertexId, e: EdgeId, support: FaceId) -> Option<
         return None;
     }
     match ek.shape() {
-        EdgeShape::Curve { curve, .. } => Some(curve),
+        EdgeShape::Curve { curve, .. } => Some((ek.id(), curve)),
         EdgeShape::Collapsed => None,
     }
 }

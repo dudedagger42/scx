@@ -1,7 +1,8 @@
 // Written for solidcorex. Apache-2.0.
 //! A sheet grown past its boundary edges (research 78 LO8, §2.1 Extend):
-//! [`extend_sheet`] for line and arc edges on planes, and for the edges of cylinders, cones,
-//! spheres and tori whose curves at a distance are again closed-form curves (`LO8n`).
+//! [`extend_sheet`] for line, arc, ellipse and spline edges on planes (the pin's
+//! `trim_extend`), and for the edges of cylinders, cones, spheres and tori whose curves at a
+//! distance are again closed-form curves (`LO8n`).
 //!
 //! Each picked edge `e` on face `f` (surface `S`) moves `by` outward across `f`, the
 //! distance measured along `S` (geodesically; on a plane, straight): it becomes
@@ -13,6 +14,12 @@
 //!   is the line moved `by·o`;
 //! - an arc on a plane: the cylinder about the arc's axis of radius `r ± by`; the new edge is
 //!   the circle of that radius (refused where the radius would reach the centre);
+//! - an ellipse arc or a NURBS curve on a plane: the new edge is its offset in the plane over
+//!   the edge's interval ([`Curve::planar_offset`], proved within a tenth of the tolerance as
+//!   the pin's `trim_extend::offset` asked, else [`ExtendUnsupported::Offset`]), its wall
+//!   that offset raised square to the plane through the work box, as the exact net of the
+//!   extrusion; a NURBS curve within the tolerance of a line ([`Curve::line_within`], the
+//!   pin's `is_straight`) moves as that line;
 //! - a cross-section circle of a cylinder: the plane square to the axis moved `by` along
 //!   it; the new edge is the circle moved so;
 //! - a ruling of a cylinder: the ruling turned `by/r` about the axis, its wall the plane
@@ -26,10 +33,20 @@
 //!   plane square to the axis where the tube's tangent is steep (`|cos w| ≥ 1/√2`), else the
 //!   coaxial cylinder through it, so the wall always crosses the meridians at 45° or more.
 //!
-//! Each is exact: these are the curves at a constant geodesic distance from the edge (the
-//! surface's symmetry carries one to the other). A cone's ruling, a torus's meridian and a
+//! Each but the offset is exact: these are the curves at a constant geodesic distance from
+//! the edge (the surface's symmetry carries one to the other). A cone's ruling, a torus's meridian and a
 //! circle off a cone's or torus's axis have no closed-form curve at a distance and are
-//! unsupported, as are NURBS faces (no distance across them is defined in closed form).
+//! unsupported, as are NURBS faces of several faces, holes or picked edges.
+//!
+//! A sheet of **one NURBS face** that is its surface's whole box, one edge picked along a
+//! side of it, grows as the pin's `one_face` / `surface_grown` grows it, Natural only: the
+//! surface continued past that side by [`scx_surface::extend_by_distance`] (the length across
+//! the side's middle is `by`, to `1e-9 by`), the picked edge moved to the new side and the
+//! edges along the two sides beside it run on along their iso curves. The box sides are read
+//! exactly from the uses' straight pcurves (the pin samples them within ten tolerances).
+//! Tangent and Curvature are the pin's mirror constructions, not built yet
+//! ([`ExtendUnsupported::Continuation`]).
+//!
 //! A centre or pole reached, or passed, is refused ([`ExtendRefusal::PastCentre`]).
 //!
 //! The surfaces themselves are extended through LO1 ([`scx_surface::extend`]), which is the
@@ -45,7 +62,8 @@
 //!   the wall; every boundary edge at `v` is then picked too, so the whole side rises from
 //!   any one pick, and the corner must lie on each of their walls;
 //! - a picked **neighbour** meets it where the moved curve crosses the neighbour's wall;
-//! - an unpicked **straight neighbour** is lengthened along its line to the wall;
+//! - an unpicked **straight neighbour** is lengthened along its line to the wall (a NURBS
+//!   one within the tolerance of a line on a plane becomes that line);
 //! - an unpicked **conic neighbour on a curved face** is lengthened along its own conic: a
 //!   line or conic with an arc on an algebraic surface lies on it whole (a cylinder's or
 //!   torus's circles, a cone's rulings, a sphere's meridians); a NURBS one is unsupported;
@@ -64,29 +82,52 @@
 //! straight there and no loop crosses a seam (any other curved face is not checked); a
 //! crossing is [`ExtendRefusal::Crosses`].
 //!
+//! **The mate** ([`mate_sheet_edge`], the pin's `MateLaminaEdgeToSurface`) moves one
+//! boundary edge onto a given surface instead of a distance: the given surface is the wall,
+//! and the edge's new curve is the piece of the face's surface's section with it
+//! (`scx_ssi`, closed forms first, else the general method's certified branches) nearest the
+//! edge's middle; only hits on that piece count. The face may shrink as well as grow: each
+//! neighbour is first cut back on its own curve where it crosses the surface between its
+//! ends (the nearest crossing to the moved corner), and only then followed forward as above.
+//! A corner already on the surface stays. The face's surface must be one of the analytic
+//! kinds above (its continuation is itself). The pin samples the edge's distance to the
+//! surface at 21 points, extends the face's surface by 1.5 times it and its neighbours' uv
+//! curves ten times their length, and takes the first section curve both extended
+//! neighbours hit; here the work box bounds the search and the piece is picked by distance,
+//! with no sampled step or factor. The pin's `uv_curve_extension_factor` is unused upstream
+//! and not taken.
+//!
 //! The result contract is not run (research 78 R11); the input is read only.
 
 use core::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use scx_brep::op::{Cx, Done, Report};
 use scx_brep::{
     Brep, EdgeGeom, EdgeId, EdgeShape, EdgeUse, FaceId, UseGeom, VertexId, VertexRecord,
 };
-use scx_curve::{Circle, Curve, Line};
+use scx_curve::{Circle, Curve, Curve2, CurveError, Line};
+use scx_num::budget::{Budget, Stop};
+use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
+use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
-use scx_num::units::Length;
+use scx_num::interval::Ivl;
+use scx_num::units::{Length, Resolution};
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::{Point3, Vec3};
+use scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use scx_nurbs::Approach;
+use scx_nurbs_surface::{About, Boundary, NurbsSurface, ParamAxis};
 use scx_planar::{PlanarError, Region};
-use scx_surface::{CurveSurfaceHit, Cylinder, Plane, Surface, intersect_curve};
+use scx_surface::{
+    CurveSurfaceHit, Cylinder, Extrusion, Plane, Procedural, Surface, SurfaceError, intersect_curve,
+};
 
 use crate::error::{LocalDefect, LocalError, LocalRefusal};
-use crate::loops::{plane_loops, uv_loops};
-use crate::replace::{Work, absent};
+use crate::loops::{plane_region_loops, uv_loops};
+use crate::replace::{NewCurve, Work, absent};
 
 /// How the surface is continued past its old trim. On a plane or a cylinder each is the
 /// surface itself: it is smooth to every order, so it meets the old face with any continuity.
@@ -98,6 +139,16 @@ pub enum Continuation {
     Tangent,
     /// Curvature-continuous across the old edge.
     Curvature,
+}
+
+impl From<Continuation> for scx_surface::ContinueAs {
+    fn from(how: Continuation) -> Self {
+        match how {
+            Continuation::Natural => Self::Natural,
+            Continuation::Tangent => Self::Tangent,
+            Continuation::Curvature => Self::Curvature,
+        }
+    }
 }
 
 /// Nothing is skipped by an extension: the type of the cause of its skipped items.
@@ -134,30 +185,55 @@ pub enum ExtendRefusal {
     WallsDisagree(VertexId),
     /// The edge's moved ends meet or cross: the neighbours cross before the distance.
     Flips(EdgeId),
+    /// A NURBS face's surface cannot be continued that far past the edge's side: a continued
+    /// weight would not be positive, or the length across never reaches the distance (the
+    /// pin's `TooFar`).
+    TooFar(EdgeId),
     /// The face's grown loops cross or touch.
     Crosses(FaceId),
+    /// The face's surface does not meet the mating surface within the work box
+    /// ([`mate_sheet_edge`]; the pin's `NoMatingCurve`).
+    NoSection(EdgeId),
+    /// The face's surface is the mating surface.
+    OnMating(EdgeId),
 }
 
 /// What an extension does not do yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ExtendUnsupported {
-    /// The face is a NURBS or procedural surface: no distance across it is defined in
-    /// closed form (research 78, `LO8n` as built).
+    /// The face is on a procedural surface, or on a NURBS surface in a sheet of more than
+    /// one face, with holes, or with more than one edge picked: no distance across it is
+    /// built (research 78, `LO8n` as built; a one-face NURBS sheet grows by its surface's
+    /// extension, the pin's `surface_grown`).
     Surface(FaceId),
+    /// A NURBS face asked to continue other than naturally past a side inside its net: the
+    /// pin's Tangent and Curvature mirrors start at the net's end.
+    Continuation(FaceId),
+    /// The picked edge of a one-face NURBS sheet is not all of one side of its surface's box,
+    /// or a side of the box is not on the face's edges (the face is not its surface's whole
+    /// box), or a side beside the grown one is collapsed to a point.
+    NotSide(EdgeId),
+    /// The length across a NURBS face's side could not be measured to the stop (the pin's
+    /// `NotExact`).
+    NotExact(EdgeId),
     /// The picked edge is not one whose curves at a distance `by` on this face's kind are
-    /// known in closed form: a cone's ruling, a torus's meridian or other circle off its
-    /// axis, a conic other than a circle, a NURBS curve, or a circle off a cylinder's or
-    /// cone's axis.
+    /// known in closed form: on a curved face, a cone's ruling, a torus's meridian or other
+    /// circle off its axis, a conic other than a circle, a NURBS curve, or a circle off a
+    /// cylinder's or cone's axis.
     Curve(EdgeId),
+    /// The picked curved edge on a plane has no offset proved within a tenth of the
+    /// tolerance (the pin's `NotConverged`): its offset jumps at a tangent break, its tangent
+    /// runs along the plane's normal, or the fit was not proved.
+    Offset(EdgeId),
     /// The neighbour is a NURBS curve and the face is not a plane: carried on, it would
     /// leave the surface.
     Neighbour(EdgeId),
     /// The vertex has more than one seam, a closed neighbour, or an arrangement of edges
     /// this build does not follow.
     Vertex(VertexId),
-    /// The plane face has an edge other than a line or an arc, so its loops are not checked
-    /// for crossings.
+    /// The plane face has an edge other than a line, an arc, an ellipse arc or a polynomial
+    /// NURBS curve of degree at most 3, so its loops are not checked for crossings.
     Unchecked(FaceId),
 }
 
@@ -210,27 +286,56 @@ pub fn extend_sheet(
         }
     }
     let mut budget = cx.budget();
-    let mut x = Grow {
-        work: Work {
-            body: sheet,
-            new: BTreeMap::new(),
-            res,
-            tol: res.xsect().mm(),
-            budget: &mut budget,
-            stop: cx.stop,
-            calls: 0,
-            carry: None,
-            given: BTreeMap::new(),
-            wide: BTreeMap::new(),
-            no_wide: false,
-            feet: crate::feet::Feet::default(),
-            sampled: None,
-        },
-        d,
-        corners: [Point3::ORIGIN; 8],
-    };
+    let mut x = Grow::new(sheet, res, &mut budget, cx.stop, d, None);
     x.corners = x.corners()?;
-    let plan = x.plan(picked)?;
+    let plan = if nurbs_and_planes(sheet) {
+        x.nurbs(&picked, how)?
+    } else {
+        x.plan(picked)?
+    };
+    let calls = x.work.calls;
+    let (made, changes) = build(sheet, &plan, cx)?;
+    check_loops(&made, &plan.faces)?;
+    Ok(Done::new(made, changes, Report::empty(calls)))
+}
+
+/// `sheet`'s boundary edge `edge` moved onto `mating` (the pin's `MateLaminaEdgeToSurface`,
+/// `brep::p2`): the edge becomes the piece of its face's surface's section with `mating`
+/// nearest its middle, and its neighbours run on along their own curves, or are cut back on
+/// them, to where they cross `mating` (module docs, the mate). A corner already on `mating`
+/// stays, so an edge on it is left as it is.
+///
+/// The work in the report is the sections and curve-surface intersections made.
+///
+/// # Errors
+///
+/// As [`extend_sheet`], less the distance's; [`ExtendRefusal::NoSection`] where the surfaces
+/// do not meet within the work box, [`ExtendRefusal::OnMating`] where they are one.
+pub fn mate_sheet_edge(
+    sheet: &Brep,
+    edge: EdgeId,
+    mating: &Surface,
+    cx: &mut Cx<'_>,
+) -> Result<Done<Extended>, LocalError> {
+    let res = cx.doc.resolution();
+    if sheet.resolution() != res {
+        return Err(LocalRefusal::OtherDocument.into());
+    }
+    let e = sheet.edge(edge).ok_or(ExtendRefusal::NoEdge(edge))?;
+    if e.fins().len() != 1 {
+        return Err(ExtendRefusal::NotBoundary(edge).into());
+    }
+    cx.stop.check().map_err(|_| LocalError::Stopped)?;
+    let mut budget = cx.budget();
+    let mut x = Grow::new(sheet, res, &mut budget, cx.stop, 0.0, Some(mating.clone()));
+    // The work box reaches past the farther corner's distance from the surface.
+    for v in e.ends() {
+        let p = sheet.vertex(v).ok_or_else(|| absent(v.into()))?.point();
+        let (_, dist) = x.work.foot(mating, p)?;
+        x.d = x.d.max(dist);
+    }
+    x.corners = x.corners()?;
+    let plan = x.plan(BTreeSet::from([edge]))?;
     let calls = x.work.calls;
     let (made, changes) = build(sheet, &plan, cx)?;
     check_loops(&made, &plan.faces)?;
@@ -243,6 +348,22 @@ struct Grow<'a, 'b> {
     /// The distance, mm.
     d: f64,
     corners: [Point3; 8],
+    /// The straight NURBS neighbours carried as their lines, each with its line.
+    lines: BTreeMap<EdgeId, Curve>,
+    /// Edges moved by their own distance rather than `d`: a plane leg's edge beside a grown
+    /// NURBS face, moved through the corner the face's seam runs on to ([`Grow::nurbs`]).
+    through: BTreeMap<EdgeId, f64>,
+    /// The surface a mate moves the edges onto ([`mate_sheet_edge`]); `None` for an
+    /// extension.
+    mating: Option<Surface>,
+}
+
+/// An edge's middle and the directions across it there ([`Grow::outward`]).
+struct Outward {
+    p: Point3,
+    o: Vec3,
+    n: UnitVec3,
+    sense: Sense,
 }
 
 /// A picked edge's move.
@@ -274,6 +395,43 @@ struct Plan {
     edges: BTreeMap<EdgeId, (Curve, Extent1d)>,
     /// The faces whose trim changes.
     faces: BTreeSet<FaceId>,
+    /// The faces whose surface changes, with the new surface.
+    surfaces: BTreeMap<FaceId, Surface>,
+}
+
+impl<'a, 'b> Grow<'a, 'b> {
+    fn new(
+        body: &'a Brep,
+        res: Resolution,
+        budget: &'b mut Budget,
+        stop: &'b Stop,
+        d: f64,
+        mating: Option<Surface>,
+    ) -> Self {
+        Self {
+            work: Work {
+                body,
+                new: BTreeMap::new(),
+                res,
+                tol: res.xsect().mm(),
+                budget,
+                stop,
+                calls: 0,
+                carry: None,
+                given: BTreeMap::new(),
+                wide: BTreeMap::new(),
+                no_wide: false,
+                feet: crate::feet::Feet::default(),
+                sampled: None,
+                noded: Vec::new(),
+            },
+            d,
+            corners: [Point3::ORIGIN; 8],
+            lines: BTreeMap::new(),
+            through: BTreeMap::new(),
+            mating,
+        }
+    }
 }
 
 impl Grow<'_, '_> {
@@ -337,7 +495,11 @@ impl Grow<'_, '_> {
             if faces.insert(face) {
                 self.lo1(face)?;
             }
-            moved.insert(e, self.wall(e, face)?);
+            let m = match self.mating.clone() {
+                Some(mating) => self.mated(e, face, mating)?,
+                None => self.wall(e, face)?,
+            };
+            moved.insert(e, m);
         }
         // The vertices.
         let mut ends: BTreeSet<VertexId> = BTreeSet::new();
@@ -376,8 +538,12 @@ impl Grow<'_, '_> {
                 }
             };
             let (p0, p1) = (place(v0)?, place(v1)?);
-            let new = moved.get(&e).map(|m| &m.curve);
-            edges.insert(e, self.span(e, new, p0, p1, v0 == v1)?);
+            let new = moved
+                .get(&e)
+                .map(|m| &m.curve)
+                .or_else(|| self.lines.get(&e))
+                .cloned();
+            edges.insert(e, self.span(e, new.as_ref(), p0, p1, v0 == v1)?);
             faces.extend(edge.fins().map(|f| f.face));
         }
         Ok(Plan {
@@ -385,6 +551,7 @@ impl Grow<'_, '_> {
             added,
             edges,
             faces,
+            surfaces: BTreeMap::new(),
         })
     }
 
@@ -409,8 +576,10 @@ impl Grow<'_, '_> {
         Ok(())
     }
 
-    /// The picked edge's wall and new curve (module docs).
-    fn wall(&mut self, e: EdgeId, face: FaceId) -> Result<Moved, LocalError> {
+    /// The middle of edge `e` of `face`, the unit direction out of the face across it there,
+    /// square to the edge in the face's surface (`o = t x N`), the surface's normal there and
+    /// the edge's sense in the face.
+    fn outward(&mut self, e: EdgeId, face: FaceId) -> Result<Outward, LocalError> {
         let body = self.work.body;
         let edge = body.edge(e).ok_or_else(|| absent(e.into()))?;
         let EdgeShape::Curve { curve, interval } = &edge.geometry().shape else {
@@ -435,9 +604,32 @@ impl Grow<'_, '_> {
             .normalized()
             .ok_or(ExtendUnsupported::Curve(e))?
             .as_vec();
-        let d = self.d;
+        Ok(Outward { p, o, n, sense })
+    }
+
+    /// The picked edge's wall and new curve (module docs).
+    fn wall(&mut self, e: EdgeId, face: FaceId) -> Result<Moved, LocalError> {
+        let body = self.work.body;
+        let edge = body.edge(e).ok_or_else(|| absent(e.into()))?;
+        let EdgeShape::Curve { curve, interval } = &edge.geometry().shape else {
+            return Err(ExtendUnsupported::Curve(e).into());
+        };
+        let s = self.work.surface_of(face)?.clone();
+        let Outward { p, o, n, sense } = self.outward(e, face)?;
+        let d = self.through.get(&e).copied().unwrap_or(self.d);
         let tol = self.work.tol;
         let frame = |at: Point3, z: Vec3, x: Vec3| Frame::new(at, z, x).ok_or(LocalDefect::NoBox);
+        // A NURBS edge on a plane within `tol` of a line moves as that line, exactly (the
+        // pin's `trim_extend::is_straight`: a skin's rails and flat sections are such).
+        let as_line: Option<Curve> = match (&s, curve) {
+            (Surface::Plane(_), Curve::Nurbs(_)) => curve
+                .line_within(*interval, tol)
+                .map(|(a, dir)| Line::new(a, dir))
+                .transpose()?
+                .map(Curve::Line),
+            _ => None,
+        };
+        let curve = as_line.as_ref().unwrap_or(curve);
         match (&s, curve) {
             (Surface::Plane(_), Curve::Line(l)) => {
                 let new = Line::new(l.origin() + o * d, l.direction())?;
@@ -526,6 +718,37 @@ impl Grow<'_, '_> {
                     wall,
                 })
             }
+            (Surface::Plane(_), Curve::Nurbs(_) | Curve::Ellipse(_)) => {
+                // Its offset in the plane over its own interval (the pin's
+                // `trim_extend::offset`), to the right of its run seen from the normal the face
+                // lies to the left of, within a tenth of the tolerance: the pin's `0.1 * tol`.
+                let up = if sense == Sense::Forward { n } else { -n };
+                let off = curve
+                    .planar_offset(
+                        *interval,
+                        up,
+                        d,
+                        0.1 * tol,
+                        self.work.budget,
+                        self.work.stop,
+                    )
+                    .map_err(|err| match err {
+                        CurveError::Offset(_) => ExtendUnsupported::Offset(e).into(),
+                        other => LocalError::from(other),
+                    })?;
+                // Its wall: the offset raised square to the plane through the work box, as
+                // the exact net of that extrusion (a NURBS wall, which the hits search).
+                let reach = self.corners[0].distance(self.corners[7]);
+                let v = Extent1d::new(-reach, reach).ok_or(LocalDefect::NoBox)?;
+                let raised = Extrusion::new(&off.curve, off.over, n.as_vec(), v)
+                    .and_then(Procedural::new)
+                    .map_err(SurfaceError::Procedural)?;
+                Ok(Moved {
+                    face,
+                    curve: off.curve,
+                    wall: Surface::Nurbs(Arc::new(raised.net().clone())),
+                })
+            }
             _ => Err(ExtendUnsupported::Curve(e).into()),
         }
     }
@@ -540,6 +763,13 @@ impl Grow<'_, '_> {
         let body = self.work.body;
         let vx = body.vertex(v).ok_or_else(|| absent(v.into()))?;
         let old = vx.point();
+        // A mated corner already on the surface stays.
+        if let Some(mating) = self.mating.clone() {
+            let (_, dist) = self.work.foot(&mating, old)?;
+            if dist <= self.work.tol {
+                return Ok(End::Moves(old));
+            }
+        }
         let (mut mine, mut seams, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for e in vx.edges() {
             let id = e.id();
@@ -558,8 +788,9 @@ impl Grow<'_, '_> {
                 let (k, out) = self.carried(s, v)?;
                 let wall = wall_of(first)?.wall.clone();
                 let on = self.filter(wall_of(first)?)?;
+                let far = self.far(s, v)?;
                 let p = self
-                    .reach(&k, old, out, &wall, on.as_ref())?
+                    .reach(&k, old, out, &wall, on.as_ref(), far)?
                     .ok_or(ExtendRefusal::NeverMeets(s))?;
                 for &e in &mine {
                     let w = wall_of(e)?.wall.clone();
@@ -589,7 +820,10 @@ impl Grow<'_, '_> {
             // A closed picked edge alone: its vertex onto its new curve.
             (&[e], &[], &[]) => {
                 let c = &wall_of(e)?.curve;
-                let at = c.invert(old, None)?.foot().at;
+                let at = c
+                    .invert_within(old, None, self.work.budget, self.work.stop)?
+                    .foot()
+                    .at;
                 Ok(End::Moves(c.point(at)))
             }
             // A neighbour carried along.
@@ -597,27 +831,47 @@ impl Grow<'_, '_> {
                 let face = wall_of(e)?.face;
                 let wall = wall_of(e)?.wall.clone();
                 let nb = body.edge(n).ok_or_else(|| absent(n.into()))?;
-                let EdgeShape::Curve { curve, .. } = &nb.geometry().shape else {
+                let EdgeShape::Curve { curve, interval } = &nb.geometry().shape else {
                     return Err(ExtendUnsupported::Vertex(v).into());
                 };
                 let (k, out) = self.carried(n, v)?;
                 let on = self.filter(wall_of(e)?)?;
+                let far = self.far(n, v)?;
                 let plane = matches!(self.work.surface_of(face)?, Surface::Plane(_));
+                // A NURBS neighbour on a plane within `tol` of a line is carried as that line
+                // and becomes it, lengthened (the pin's `trim_extend::is_straight`).
+                if plane
+                    && matches!(curve, Curve::Nurbs(_))
+                    && let Some((a, dir)) = curve.line_within(*interval, self.work.tol)
+                {
+                    let line: Curve = Line::new(a, dir)?.into();
+                    let p = self
+                        .reach(&line, old, out, &wall, on.as_ref(), far)?
+                        .ok_or(ExtendRefusal::NeverMeets(n))?;
+                    self.lines.insert(n, line);
+                    return Ok(End::Moves(p));
+                }
                 // A line on any face, and a conic on a curved one, is carried on as its own
                 // curve: a conic with an arc on an algebraic surface lies on it whole.
                 if matches!(curve, Curve::Line(_)) || (!plane && !matches!(curve, Curve::Nurbs(_)))
                 {
                     let p = self
-                        .reach(&k, old, out, &wall, on.as_ref())?
+                        .reach(&k, old, out, &wall, on.as_ref(), far)?
                         .ok_or(ExtendRefusal::NeverMeets(n))?;
                     return Ok(End::Moves(p));
                 }
                 if !plane {
                     return Err(ExtendUnsupported::Neighbour(n).into());
                 }
+                // A mate that trims the face back cuts the curved neighbour on its own curve.
+                if far.is_some()
+                    && let Some(p) = self.back(&k, old, out, &wall, on.as_ref(), far)?
+                {
+                    return Ok(End::Moves(p));
+                }
                 let tangent: Curve = Line::new(old, out)?.into();
                 let to = self
-                    .reach(&tangent, old, out, &wall, on.as_ref())?
+                    .reach(&tangent, old, out, &wall, on.as_ref(), None)?
                     .ok_or(ExtendRefusal::NeverMeets(n))?;
                 let slot = slot(body, face, n, e, v)?;
                 Ok(End::Adds(Added {
@@ -655,6 +909,10 @@ impl Grow<'_, '_> {
     /// Elsewhere the wall meets the surface in the new curve alone and no hit is filtered
     /// (research 78, `LO8n` as built).
     fn filter(&self, m: &Moved) -> Result<Option<Curve>, LocalError> {
+        // A mating surface may meet the face's surface in several pieces: the chosen one.
+        if self.mating.is_some() {
+            return Ok(Some(m.curve.clone()));
+        }
         let twice = match self.work.surface_of(m.face)? {
             Surface::Torus(_) => true,
             Surface::Cylinder(_) => matches!(m.curve, Curve::Line(_)),
@@ -663,8 +921,142 @@ impl Grow<'_, '_> {
         Ok(twice.then(|| m.curve.clone()))
     }
 
+    /// Where `k` crosses `wall` (on `on`, when given) going back from `from`, against `out`,
+    /// short of the neighbour's other end `far`: the crossing nearest to `from`. `None`
+    /// without `far` or without such a crossing.
+    fn back(
+        &mut self,
+        k: &Curve,
+        from: Point3,
+        out: Vec3,
+        wall: &Surface,
+        on: Option<&Curve>,
+        far: Option<Point3>,
+    ) -> Result<Option<Point3>, LocalError> {
+        let Some(far) = far else {
+            return Ok(None);
+        };
+        let t = k
+            .invert_within(from, None, self.work.budget, self.work.stop)?
+            .foot()
+            .at;
+        let mut tf = k
+            .invert_within(far, None, self.work.budget, self.work.stop)?
+            .foot()
+            .at;
+        let vel = k.jet::<1>(t, Approach::Above).d[0];
+        let ahead = vel.dot(out) >= 0.0;
+        // Back is against `out`: below `t` where `k` runs out, above it otherwise.
+        if let Some(per) = k.domain().period() {
+            if ahead {
+                while tf >= t {
+                    tf -= per;
+                }
+                while tf < t - per {
+                    tf += per;
+                }
+            } else {
+                while tf <= t {
+                    tf += per;
+                }
+                while tf > t + per {
+                    tf -= per;
+                }
+            }
+        }
+        let Some(ce) = Extent1d::new(t.min(tf), t.max(tf)) else {
+            return Ok(None);
+        };
+        let se = self.work.extent(wall, &self.corners)?;
+        self.work.calls += 1;
+        let hits = intersect_curve(
+            k,
+            &ce,
+            wall,
+            &se,
+            self.work.res,
+            self.work.budget,
+            self.work.stop,
+        )?;
+        let tol = self.work.tol;
+        let mut best: Option<(f64, Point3)> = None;
+        for h in &hits {
+            let CurveSurfaceHit::Point { t: th, point, .. } = h else {
+                continue;
+            };
+            if point.distance(from) <= tol || point.distance(far) <= tol {
+                continue;
+            }
+            if let Some(c) = on
+                && !on_curve(c, *point, tol)?
+            {
+                continue;
+            }
+            let gone = (th - t).abs();
+            if best.is_none_or(|(g, _)| gone < g) {
+                best = Some((gone, *point));
+            }
+        }
+        Ok(best.map(|(_, p)| p))
+    }
+
+    /// The other end of neighbour `n` at `v`, for a mate; `None` for an extension, which
+    /// only grows.
+    fn far(&self, n: EdgeId, v: VertexId) -> Result<Option<Point3>, LocalError> {
+        if self.mating.is_none() {
+            return Ok(None);
+        }
+        let body = self.work.body;
+        let edge = body.edge(n).ok_or_else(|| absent(n.into()))?;
+        let [a, b] = edge.ends();
+        let w = if a == v { b } else { a };
+        Ok(Some(
+            body.vertex(w).ok_or_else(|| absent(w.into()))?.point(),
+        ))
+    }
+
+    /// The picked edge's new curve on `mating`: the piece of the face's surface's section
+    /// with it nearest the edge's middle (module docs, the mate).
+    fn mated(&mut self, e: EdgeId, face: FaceId, mating: Surface) -> Result<Moved, LocalError> {
+        let body = self.work.body;
+        let edge = body.edge(e).ok_or_else(|| absent(e.into()))?;
+        let EdgeShape::Curve { curve, interval } = &edge.geometry().shape else {
+            return Err(ExtendUnsupported::Curve(e).into());
+        };
+        let mid = curve.point(interval.mid());
+        let s = self.work.surface_of(face)?.clone();
+        let corners = self.corners;
+        let pieces = match self.work.section_of(e, &s, &mating, &corners)? {
+            NewCurve::Pieces(pieces, _) => pieces,
+            NewCurve::Coincident => return Err(ExtendRefusal::OnMating(e).into()),
+            // A section of two surfaces gives pieces or one surface, never these.
+            NewCurve::Seam(_) | NewCurve::Carried(..) | NewCurve::Given(_) => Vec::new(),
+        };
+        let mut best: Option<(f64, Curve)> = None;
+        for piece in pieces {
+            let inv = piece.curve.invert_within(
+                mid,
+                Some(&piece.span),
+                self.work.budget,
+                self.work.stop,
+            )?;
+            let dist = inv.foot().distance;
+            if best.as_ref().is_none_or(|(d, _)| dist < *d) {
+                best = Some((dist, piece.curve));
+            }
+        }
+        let (_, curve) = best.ok_or(ExtendRefusal::NoSection(e))?;
+        Ok(Moved {
+            face,
+            curve,
+            wall: mating,
+        })
+    }
+
     /// Where `k`, followed from `from` in the direction `out`, first crosses `wall` past
     /// `from` (on the curve `on`, when given), within the work box, first by `k`'s parameter.
+    /// With `far` (a mate: the neighbour's other end), a crossing back between `from` and
+    /// `far` is taken first, the nearest to `from` ([`Self::back`]).
     fn reach(
         &mut self,
         k: &Curve,
@@ -672,8 +1064,17 @@ impl Grow<'_, '_> {
         out: Vec3,
         wall: &Surface,
         on: Option<&Curve>,
+        far: Option<Point3>,
     ) -> Result<Option<Point3>, LocalError> {
-        let t = k.invert(from, None)?.foot().at;
+        if far.is_some()
+            && let Some(p) = self.back(k, from, out, wall, on, far)?
+        {
+            return Ok(Some(p));
+        }
+        let t = k
+            .invert_within(from, None, self.work.budget, self.work.stop)?
+            .foot()
+            .at;
         let vel = k.jet::<1>(t, Approach::Above).d[0];
         let length = match k.domain().period() {
             Some(p) => p,
@@ -725,7 +1126,7 @@ impl Grow<'_, '_> {
     /// The edge's curve (its new one when given, turned to run as the old one did) over its
     /// new ends; a closed edge takes a full turn.
     fn span(
-        &self,
+        &mut self,
         e: EdgeId,
         new: Option<&Curve>,
         p0: Point3,
@@ -747,14 +1148,40 @@ impl Grow<'_, '_> {
                 / old.jet::<1>(interval.min(), Approach::Above).d[0]
                     .length()
                     .max(tol);
-            let mut t0 = old.invert(p0, None)?.foot().at;
+            let mut t0 = old
+                .invert_within(p0, None, self.work.budget, self.work.stop)?
+                .foot()
+                .at;
+            let mut t1 = old
+                .invert_within(p1, None, self.work.budget, self.work.stop)?
+                .foot()
+                .at;
+            // A mate may trim the curve back: ends inside the old interval stay there.
+            if self.mating.is_some() {
+                let into = |mut t: f64| {
+                    while t < interval.min() - eps {
+                        t += per;
+                    }
+                    while t >= interval.min() + per - eps {
+                        t -= per;
+                    }
+                    t
+                };
+                let (a, b) = (into(t0), into(t1));
+                let inside = |t: f64| t <= interval.max() + eps;
+                if inside(a) && inside(b) && b > a {
+                    return Ok((
+                        old.clone(),
+                        Extent1d::new(a, b).ok_or(ExtendRefusal::Flips(e))?,
+                    ));
+                }
+            }
             while t0 > interval.min() + eps {
                 t0 -= per;
             }
             while t0 + per <= interval.min() + eps {
                 t0 += per;
             }
-            let mut t1 = old.invert(p1, None)?.foot().at;
             while t1 < interval.max() - eps {
                 t1 += per;
             }
@@ -771,15 +1198,24 @@ impl Grow<'_, '_> {
         }
         let mut curve = new.unwrap_or(old).clone();
         let old_dir = old.jet::<1>(interval.min(), Approach::Above).d[0];
-        let mut t0 = curve.invert(p0, None)?.foot().at;
+        let mut t0 = curve
+            .invert_within(p0, None, self.work.budget, self.work.stop)?
+            .foot()
+            .at;
         if curve.jet::<1>(t0, Approach::Above).d[0].dot(old_dir) < 0.0 {
             curve = curve.reversed();
-            t0 = curve.invert(p0, None)?.foot().at;
+            t0 = curve
+                .invert_within(p0, None, self.work.budget, self.work.stop)?
+                .foot()
+                .at;
         }
         let t1 = match curve.domain().period() {
             Some(per) if closed => t0 + per,
             Some(per) => {
-                let mut t1 = curve.invert(p1, None)?.foot().at;
+                let mut t1 = curve
+                    .invert_within(p1, None, self.work.budget, self.work.stop)?
+                    .foot()
+                    .at;
                 while t1 <= t0 {
                     t1 += per;
                 }
@@ -788,7 +1224,12 @@ impl Grow<'_, '_> {
                 }
                 t1
             }
-            None => curve.invert(p1, None)?.foot().at,
+            None => {
+                curve
+                    .invert_within(p1, None, self.work.budget, self.work.stop)?
+                    .foot()
+                    .at
+            }
         };
         if !closed && p0.distance(p1) <= tol {
             return Err(ExtendRefusal::Flips(e).into());
@@ -798,6 +1239,428 @@ impl Grow<'_, '_> {
             _ => Err(ExtendRefusal::Flips(e).into()),
         }
     }
+}
+
+/// The pin's `near` (ops `extend.rs`): an edge within ten tolerances of a box side runs along
+/// it.
+const NEAR: f64 = 10.0;
+
+/// Whether the sheet is one face on a NURBS surface and plane faces beside it: grown by the
+/// surface's extension ([`Grow::nurbs`]).
+fn nurbs_and_planes(sheet: &Brep) -> bool {
+    let mut nurbs = 0;
+    for f in sheet.faces() {
+        match f.surface() {
+            Surface::Nurbs(_) => nurbs += 1,
+            Surface::Plane(_) => {}
+            _ => return false,
+        }
+    }
+    nurbs == 1
+}
+
+/// The NURBS face to grow and its edge on the side, for the one edge `e` picked (the pin's
+/// `side_extend::curved_of`): `e`'s own face where that is the NURBS one; for a plane's edge,
+/// the NURBS face across the seam that meets `e` at a vertex, and its edge there other than
+/// the seam.
+fn curved_of(body: &Brep, e: EdgeId) -> Result<(FaceId, EdgeId), LocalError> {
+    let edge = body.edge(e).ok_or_else(|| absent(e.into()))?;
+    let f = edge
+        .fins()
+        .next()
+        .ok_or(ExtendRefusal::NotBoundary(e))?
+        .face;
+    let face = body.face(f).ok_or_else(|| absent(f.into()))?;
+    if matches!(face.surface(), Surface::Nurbs(_)) {
+        return Ok((f, e));
+    }
+    let ends = edge.ends();
+    let mut found = None;
+    for u in face.uses() {
+        let seam = u.edge();
+        if seam.id() == e || seam.fins().len() != 2 {
+            continue;
+        }
+        let Some(&at) = seam.ends().iter().find(|v| ends.contains(v)) else {
+            continue;
+        };
+        for g in seam.fins().map(|x| x.face).filter(|&g| g != f) {
+            let gf = body.face(g).ok_or_else(|| absent(g.into()))?;
+            if !matches!(gf.surface(), Surface::Nurbs(_)) {
+                continue;
+            }
+            if found.is_some() {
+                return Err(ExtendUnsupported::NotSide(e).into());
+            }
+            found = Some((g, seam.id(), at));
+        }
+    }
+    let (g, seam, at) = found.ok_or(ExtendUnsupported::NotSide(e))?;
+    let gf = body.face(g).ok_or_else(|| absent(g.into()))?;
+    let mut side = None;
+    for u in gf.uses() {
+        let c = u.edge();
+        if c.id() != seam && c.ends().contains(&at) {
+            if side.is_some() {
+                return Err(ExtendUnsupported::Vertex(at).into());
+            }
+            side = Some(c.id());
+        }
+    }
+    Ok((g, side.ok_or(ExtendUnsupported::NotSide(e))?))
+}
+
+impl Grow<'_, '_> {
+    /// The one-face NURBS sheet grown past the side of its surface's box that the one picked
+    /// edge runs along all of (the pin's ops `surface_grown`, `grown_side` and `collapsed`
+    /// over `Surface::extended_by_distance`, Natural): the surface extended by
+    /// [`scx_surface::extend_by_distance`], the picked edge moved to the new side, the edges
+    /// along the two sides beside it run on to the new corners, the face its new surface's
+    /// whole box again. Every other edge is kept.
+    fn nurbs(&mut self, picked: &BTreeSet<EdgeId>, how: Continuation) -> Result<Plan, LocalError> {
+        let body = self.work.body;
+        let &[pick] = picked.iter().copied().collect::<Vec<_>>().as_slice() else {
+            let first = picked
+                .iter()
+                .next()
+                .copied()
+                .ok_or(ExtendRefusal::NoEdges)?;
+            return Err(ExtendUnsupported::NotSide(first).into());
+        };
+        let (face, e) = curved_of(body, pick)?;
+        let f = body.face(face).ok_or_else(|| absent(face.into()))?;
+        let Surface::Nurbs(n) = f.surface() else {
+            return Err(ExtendUnsupported::Surface(face).into());
+        };
+        if f.loops().count() != 1 {
+            return Err(ExtendUnsupported::Surface(face).into());
+        }
+        let s = f.surface().clone();
+        let dom = n.domain();
+        // The face is its surface's whole box: every use runs along a side of it (a pole's
+        // use is a point), read exactly from the pcurves' ends; the grown side is the one the
+        // picked edge runs all of.
+        let edges: Vec<EdgeId> = f.uses().map(|u| u.record().edge).collect();
+        let mut on_side: Vec<Boundary> = Vec::new();
+        let band = NEAR * self.work.tol;
+        let mut grow = None;
+        for u in f.uses() {
+            let (side, _) = match u.geom() {
+                UseGeom::Point(_) => continue,
+                UseGeom::Pcurve {
+                    curve: c @ Curve2::Line(_),
+                    interval,
+                } => {
+                    let ends = [c.point(interval.min()), c.point(interval.max())];
+                    box_side(n, dom, ends, band).ok_or(ExtendUnsupported::NotSide(e))?
+                }
+                UseGeom::Pcurve { .. } => return Err(ExtendUnsupported::NotSide(e).into()),
+            };
+            on_side.push(side);
+            if u.record().edge == e {
+                if grow.is_some() {
+                    return Err(ExtendUnsupported::NotSide(e).into());
+                }
+                grow = Some(side);
+            }
+        }
+        let side = grow.ok_or(ExtendUnsupported::NotSide(e))?;
+        let beside = match side {
+            Boundary::UMin | Boundary::UMax => [Boundary::VMin, Boundary::VMax],
+            Boundary::VMin | Boundary::VMax => [Boundary::UMin, Boundary::UMax],
+        };
+        if beside.iter().any(|b| !on_side.contains(b)) {
+            return Err(ExtendUnsupported::NotSide(e).into());
+        }
+        let by =
+            scx_surface::extend_by_distance(&s, dom, side, self.d, how.into()).map_err(|err| {
+                match err {
+                    SurfaceError::SideNotAtFormEnd { .. } => {
+                        ExtendUnsupported::Continuation(face).into()
+                    }
+                    SurfaceError::BelowLeastStep { .. } => ExtendRefusal::BelowResolution.into(),
+                    SurfaceError::Across(_)
+                    | SurfaceError::AcrossSide(_)
+                    | SurfaceError::NotExact { .. } => ExtendUnsupported::NotExact(e).into(),
+                    SurfaceError::NotReached { .. } | SurfaceError::WeightVanishes { .. } => {
+                        ExtendRefusal::TooFar(e).into()
+                    }
+                    SurfaceError::Nurbs(c) if c.kind() == ErrorKind::Refused => {
+                        ExtendRefusal::TooFar(e).into()
+                    }
+                    other => LocalError::from(other),
+                }
+            })?;
+        let grown = by.extended.surface;
+        let Surface::Nurbs(g) = &grown else {
+            return Err(ExtendUnsupported::Surface(face).into());
+        };
+        // The old corners of the side and where they go.
+        let mut corner_uv: BTreeMap<VertexId, Point2> = BTreeMap::new();
+        let mut vertices = BTreeMap::new();
+        let edge = body.edge(e).ok_or_else(|| absent(e.into()))?;
+        for v in edge.ends() {
+            // The picked edge runs all of the side: each end at a corner of it, within the
+            // pin's ten tolerances.
+            let p = body.vertex(v).ok_or_else(|| absent(v.into()))?.point();
+            let at = [0, 1]
+                .into_iter()
+                .find(|&i| s.point(box_corner(dom, side, i)).distance(p) <= band)
+                .ok_or(ExtendUnsupported::NotSide(e))?;
+            corner_uv.insert(v, box_corner(dom, side, at));
+            vertices.insert(v, grown.point(box_corner(by.to, side, at)));
+        }
+        // The picked edge on the new side; each edge at a moved corner along its side's iso
+        // curve across. Their new ends: the moved corners, the other ends where they were.
+        let place = |v: VertexId| -> Result<Point3, LocalError> {
+            match vertices.get(&v) {
+                Some(p) => Ok(*p),
+                None => Ok(body.vertex(v).ok_or_else(|| absent(v.into()))?.point()),
+            }
+        };
+        let mut new_edges = BTreeMap::new();
+        for &h in &edges {
+            let ends = body.edge(h).ok_or_else(|| absent(h.into()))?.ends();
+            if h != e && !ends.iter().any(|v| vertices.contains_key(v)) {
+                continue;
+            }
+            let iso = if h == e {
+                let far = box_corner(by.to, side, 0);
+                match side {
+                    Boundary::UMin | Boundary::UMax => g.iso(ParamAxis::U, far.x),
+                    Boundary::VMin | Boundary::VMax => g.iso(ParamAxis::V, far.y),
+                }
+            } else {
+                // The side beside the grown one this edge runs along: the one whose fixed
+                // parameter is its moved corner's.
+                let v = ends
+                    .iter()
+                    .copied()
+                    .find(|v| vertices.contains_key(v))
+                    .ok_or_else(|| absent(h.into()))?;
+                let fixed = *corner_uv.get(&v).ok_or_else(|| absent(v.into()))?;
+                match side {
+                    Boundary::UMin | Boundary::UMax => g.iso(ParamAxis::V, fixed.y),
+                    Boundary::VMin | Boundary::VMax => g.iso(ParamAxis::U, fixed.x),
+                }
+            }
+            .map_err(SurfaceError::Nurbs)?;
+            let mut curve = Curve::Nurbs(Arc::new(iso));
+            let [a, b] = ends;
+            let (pa, pb) = (place(a)?, place(b)?);
+            let mut t0 = curve
+                .invert_within(pa, None, self.work.budget, self.work.stop)?
+                .foot()
+                .at;
+            let mut t1 = curve
+                .invert_within(pb, None, self.work.budget, self.work.stop)?
+                .foot()
+                .at;
+            if t1 < t0 {
+                curve = curve.reversed();
+                (t0, t1) = (-t0, -t1);
+            }
+            let interval = Extent1d::new(t0, t1)
+                .filter(|_| t1 > t0)
+                .ok_or(ExtendRefusal::Flips(h))?;
+            new_edges.insert(h, (curve, interval));
+        }
+        let mut plan = Plan {
+            vertices,
+            added: Vec::new(),
+            edges: new_edges,
+            faces: BTreeSet::from([face]),
+            surfaces: BTreeMap::from([(face, grown)]),
+        };
+        self.legs(face, &edges, &mut plan)?;
+        Ok(plan)
+    }
+
+    /// The plane faces beside the grown NURBS face `face` (the pin's `side_extend::
+    /// extended_side`): each seam of `edges` at a moved corner has run on, along its straight
+    /// iso, to the corner's new place; the plane across it grows until its edge at the old
+    /// corner passes through the new one (the pin's `trim_extend` `Move::Through`), that edge
+    /// moved parallel in the plane and its far neighbour carried as a picked edge's is. Every
+    /// face of the sheet is `face` or such a plane.
+    fn legs(&mut self, face: FaceId, edges: &[EdgeId], plan: &mut Plan) -> Result<(), LocalError> {
+        let body = self.work.body;
+        let mut legs: Vec<FaceId> = Vec::new();
+        let mut moved: BTreeMap<EdgeId, Moved> = BTreeMap::new();
+        let mut corners: Vec<(EdgeId, VertexId)> = Vec::new();
+        for &seam in edges {
+            let sv = body.edge(seam).ok_or_else(|| absent(seam.into()))?;
+            let others: Vec<FaceId> = sv.fins().map(|x| x.face).filter(|&g| g != face).collect();
+            let leg = match others.as_slice() {
+                [] => continue,
+                [g] => *g,
+                _ => return Err(ExtendUnsupported::NotSide(seam).into()),
+            };
+            let Some(&corner) = sv.ends().iter().find(|v| plan.vertices.contains_key(v)) else {
+                return Err(ExtendUnsupported::NotSide(seam).into());
+            };
+            if !matches!(self.work.surface_of(leg)?, Surface::Plane(_)) || legs.contains(&leg) {
+                return Err(ExtendUnsupported::Surface(leg).into());
+            }
+            legs.push(leg);
+            // The leg's edge at the old corner, other than the seam.
+            let lf = body.face(leg).ok_or_else(|| absent(leg.into()))?;
+            let mut at = None;
+            for u in lf.uses() {
+                let c = u.edge();
+                if c.id() != seam && c.ends().contains(&corner) {
+                    if at.is_some() {
+                        return Err(ExtendUnsupported::Vertex(corner).into());
+                    }
+                    at = Some(c.id());
+                }
+            }
+            let le = at.ok_or(ExtendUnsupported::Vertex(corner))?;
+            if body.edge(le).ok_or_else(|| absent(le.into()))?.fins().len() != 1 {
+                return Err(ExtendUnsupported::Vertex(corner).into());
+            }
+            let q = *plan
+                .vertices
+                .get(&corner)
+                .ok_or_else(|| absent(corner.into()))?;
+            let out = self.outward(le, leg)?;
+            let through = (q - out.p).dot(out.o);
+            if through <= self.work.tol {
+                return Err(ExtendUnsupported::Vertex(corner).into());
+            }
+            self.through.insert(le, through);
+            moved.insert(le, self.wall(le, leg)?);
+            corners.push((le, corner));
+        }
+        if let Some(other) = body
+            .faces()
+            .map(scx_brep::Face::id)
+            .find(|g| *g != face && !legs.contains(g))
+        {
+            return Err(ExtendUnsupported::Surface(other).into());
+        }
+        // Each moved leg edge's far end, carried as a picked edge's is; then the edges there.
+        let picked: BTreeSet<EdgeId> = moved.keys().copied().collect();
+        let mut fresh: BTreeSet<VertexId> = BTreeSet::new();
+        for &(le, corner) in &corners {
+            let ends = body.edge(le).ok_or_else(|| absent(le.into()))?.ends();
+            for v in ends {
+                if v == corner || plan.vertices.contains_key(&v) {
+                    continue;
+                }
+                match self.vertex(v, &picked, &moved)? {
+                    End::Moves(p) => {
+                        plan.vertices.insert(v, p);
+                        fresh.insert(v);
+                    }
+                    End::Adds(a) => plan.added.push(a),
+                }
+            }
+        }
+        let mut changed: BTreeSet<EdgeId> = picked.clone();
+        for &v in &fresh {
+            let vx = body.vertex(v).ok_or_else(|| absent(v.into()))?;
+            changed.extend(vx.edges().map(scx_brep::Edge::id));
+        }
+        for &h in &changed {
+            if plan.edges.contains_key(&h) {
+                continue;
+            }
+            let edge = body.edge(h).ok_or_else(|| absent(h.into()))?;
+            let [v0, v1] = edge.ends();
+            let place = |v: VertexId| -> Result<Point3, LocalError> {
+                if let Some(a) = plan.added.iter().find(|a| a.edge == h && a.at == v) {
+                    return Ok(a.to);
+                }
+                match plan.vertices.get(&v) {
+                    Some(p) => Ok(*p),
+                    None => Ok(body.vertex(v).ok_or_else(|| absent(v.into()))?.point()),
+                }
+            };
+            let (p0, p1) = (place(v0)?, place(v1)?);
+            let new = moved
+                .get(&h)
+                .map(|m| &m.curve)
+                .or_else(|| self.lines.get(&h))
+                .cloned();
+            let span = self.span(h, new.as_ref(), p0, p1, v0 == v1)?;
+            plan.edges.insert(h, span);
+        }
+        plan.faces.extend(legs);
+        Ok(())
+    }
+}
+
+/// The corner of box `dom` at the low (`0`) or high (`1`) end of side `side`.
+fn box_corner(dom: Extent2d, side: Boundary, end: usize) -> Point2 {
+    let (u, v) = (dom.x_interval(), dom.y_interval());
+    let pick = |e: Extent1d| if end == 0 { e.min() } else { e.max() };
+    match side {
+        Boundary::UMin => Point2::new(u.min(), pick(v)),
+        Boundary::UMax => Point2::new(u.max(), pick(v)),
+        Boundary::VMin => Point2::new(pick(u), v.min()),
+        Boundary::VMax => Point2::new(pick(u), v.max()),
+    }
+}
+
+/// The side of box `dom` of surface `n` that a straight pcurve from `ends[0]` to `ends[1]`
+/// runs along within `band` in space (the pin's `grown_side` / `on_edges`, which sample nine
+/// points within ten tolerances), and the span of the other parameter it covers, low end
+/// first. Decided by an enclosed bound, not samples: the pcurve lies within `δ` in uv of the
+/// side over its whole span (it is straight, so its ends' offsets bound it), and the surface
+/// moves at most `δ · |S_u|` (or `|S_v|`) across that strip, `|S_u|` enclosed over the strip
+/// ([`NurbsSurface::partials_over`]). The nearest side in uv that the bound puts within
+/// `band`; `None` for none.
+fn box_side(
+    n: &NurbsSurface<3>,
+    dom: Extent2d,
+    ends: [Point2; 2],
+    band: f64,
+) -> Option<(Boundary, [f64; 2])> {
+    let (u, v) = (dom.x_interval(), dom.y_interval());
+    let [a, b] = ends;
+    let span = |x: f64, y: f64| [x.min(y), x.max(y)];
+    let mut best: Option<(f64, Boundary, [f64; 2])> = None;
+    for side in Boundary::ALL {
+        // The side's fixed parameter, the pcurve's ends there, and the strip's other range.
+        let (axis, at, offs, along) = match side {
+            Boundary::UMin => (0, u.min(), [a.x, b.x], span(a.y, b.y)),
+            Boundary::UMax => (0, u.max(), [a.x, b.x], span(a.y, b.y)),
+            Boundary::VMin => (1, v.min(), [a.y, b.y], span(a.x, b.x)),
+            Boundary::VMax => (1, v.max(), [a.y, b.y], span(a.x, b.x)),
+        };
+        let delta = (offs[0] - at).abs().max((offs[1] - at).abs());
+        if best.is_some_and(|(d, _, _)| d <= delta) {
+            continue;
+        }
+        if delta > 0.0 {
+            let (lo, hi) = (offs[0].min(offs[1]).min(at), offs[0].max(offs[1]).max(at));
+            let (across, other) = if axis == 0 { (u, v) } else { (v, u) };
+            let strip = Ivl::new(lo.max(across.min()), hi.min(across.max()));
+            let wide = Ivl::new(along[0].max(other.min()), along[1].min(other.max()));
+            let uv = if axis == 0 {
+                [strip, wide]
+            } else {
+                [wide, strip]
+            };
+            let Ok(jet) = n.partials_over::<1>(uv, 0, About::Middle) else {
+                continue;
+            };
+            let d = if axis == 0 {
+                jet.get(1, 0)
+            } else {
+                jet.get(0, 1)
+            };
+            let Some(d) = d else {
+                continue;
+            };
+            let speed = d.iter().map(|c| c.mag() * c.mag()).sum::<f64>().sqrt();
+            if speed.is_nan() || delta * speed > band {
+                continue;
+            }
+        }
+        best = Some((delta, side, along));
+    }
+    best.map(|(_, side, along)| (side, along))
 }
 
 /// Whether `p` lies on `c` within `tol`.
@@ -969,6 +1832,10 @@ fn build(
     cx: &mut Cx<'_>,
 ) -> Result<(Brep, scx_brep::Changes), LocalError> {
     let mut draft = body.edit();
+    for (f, surface) in &plan.surfaces {
+        let rec = draft.face_mut(*f).ok_or_else(|| absent((*f).into()))?;
+        rec.surface = surface.clone();
+    }
     for (v, p) in &plan.vertices {
         let rec = draft.vertex_mut(*v).ok_or_else(|| absent((*v).into()))?;
         rec.point = *p;
@@ -1042,7 +1909,7 @@ fn check_loops(body: &Brep, faces: &BTreeSet<FaceId>) -> Result<(), LocalError> 
             check_uv(body, face)?;
             continue;
         }
-        let mut loops = plane_loops(face).ok_or(ExtendUnsupported::Unchecked(f))?;
+        let mut loops = plane_region_loops(face).ok_or(ExtendUnsupported::Unchecked(f))?;
         if loops.is_empty() {
             continue;
         }

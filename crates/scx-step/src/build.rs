@@ -10,7 +10,7 @@
 //! is given with them.
 
 use scx_brep::op::Cx;
-use scx_brep::{Brep, Document, EdgeId};
+use scx_brep::{Brep, Document, EdgeId, VertexId};
 use scx_check::Scope;
 use scx_num::frame::Sense;
 use scx_num::units::{Accuracy, Length};
@@ -18,6 +18,7 @@ use scx_num::vector3d::Point3;
 use scx_p21::Exchange;
 use scx_p21::part42::read::Reader;
 use scx_stitch::open_edges;
+use scx_surface::Surface;
 
 use crate::assemble::{
     Assembled, Assembler, BoundSpec, Corner, EdgeSpec, FaceSpec, ShellSpec, allowance, along,
@@ -59,9 +60,9 @@ pub fn build(ex: &Exchange, body: &ImportedBody, cx: &mut Cx<'_>) -> Result<Buil
 ///
 /// The file is built as [`build`] builds it first: a body that closes is exactly that body,
 /// and the stitch is not run. Where that build is refused for loops that do not close or
-/// edges that do not pair ([`BuildError::Unfinished`], [`BuildError::NotOrientable`], or an
-/// edge off the face its vertex was meant to join ([`Waits::PcurveFit`])), and for a sheet
-/// that has open edges, each face is built as a sheet of its own, on edges and vertices of
+/// edges that do not pair ([`BuildError::Unfinished`], [`BuildError::NotOrientable`]: where
+/// the pin joins the vertices it reads at one point, the cause its joining answers), and for
+/// a sheet that has open edges, each face is built as a sheet of its own, on edges and vertices of
 /// its own, with the vertices of one face within the body's allowance (the file's stated
 /// uncertainty, never below the document's zone) made one. The sheets are then sewn by
 /// [`sew_within`] at that allowance: vertices and edges of different faces within it are one,
@@ -74,14 +75,7 @@ pub fn build(ex: &Exchange, body: &ImportedBody, cx: &mut Cx<'_>) -> Result<Buil
 /// As [`build`]; [`BuildError::Stitch`] where the stitch refuses or cannot close a solid.
 pub fn build_closing_gaps(ex: &Exchange, body: &ImportedBody, cx: &mut Cx<'_>) -> Result<Built> {
     match build(ex, body, cx) {
-        Err(
-            BuildError::Unfinished(_)
-            | BuildError::NotOrientable { .. }
-            | BuildError::Pending {
-                waits: Waits::PcurveFit,
-                ..
-            },
-        ) => close(ex, body, cx),
+        Err(BuildError::Unfinished(_) | BuildError::NotOrientable { .. }) => close(ex, body, cx),
         Ok(built) if body.kind == SolidOrSheet::Sheet && !open_edges(&built.body).is_empty() => {
             close(ex, body, cx)
         }
@@ -282,6 +276,31 @@ impl Reading<'_> {
         )
     }
 
+    /// The part of the spindle torus `read` that a face bounded by `loops` and `points` is
+    /// on: the first of its boundary's points (each edge's middle, then its ends) that tells
+    /// the parts apart; the last refusal (the surface's own, made alone) where none does.
+    fn spindle(
+        &self,
+        read: &scx_p21::part42::geom::Surface,
+        loops: &[BoundSpec],
+        points: &[VertexId],
+        mut refused: NotMade,
+    ) -> core::result::Result<Surface, NotMade> {
+        let sides = loops
+            .iter()
+            .flat_map(|l| l.uses.iter())
+            .flat_map(|&(e, _)| self.asm.edge_points(e))
+            .chain(points.iter().filter_map(|&v| self.asm.vertex_point(v)));
+        for side in sides {
+            match geom::spindle_at(read, side) {
+                Some(Ok(s)) => return Ok(s),
+                Some(Err(n)) => refused = n,
+                None => break,
+            }
+        }
+        Err(refused)
+    }
+
     /// A face's surface and bounds, in the file's senses about the face's normal (turned
     /// where an `ORIENTED_FACE` reverses it).
     fn face(
@@ -298,19 +317,6 @@ impl Reading<'_> {
             .ok_or_else(|| wrong(e, id, "a face with a surface"))?;
         let bounds = refs(id, p, 1)?;
         let read = self.reader.surface(surface).map_err(|x| x.within(id))?;
-        let (surf, deviation) = geom::surface(&read, rec).map_err(|n| made(surface, n))?;
-        if let Some(deviation) = deviation {
-            self.asm.note(Note::Recognized {
-                face: id,
-                deviation: deviation.mm(),
-            });
-            self.asm.recognized(Recognition {
-                face: id,
-                surface,
-                built_on: surf.clone(),
-                deviation,
-            });
-        }
         let mut loops = Vec::with_capacity(bounds.len());
         let mut points = Vec::new();
         for bid in bounds {
@@ -335,6 +341,7 @@ impl Reading<'_> {
                 .record("EDGE_LOOP")
                 .ok_or_else(|| wrong(le, lid, "EDGE_LOOP"))?;
             let mut uses = Vec::new();
+            let mut keys = Vec::new();
             for oid in refs(lid, lp, 1)? {
                 let oe = get(self.ex, oid)?;
                 // A SEAM_EDGE is an oriented_edge with the pcurve it runs along (ISO 10303-42);
@@ -350,14 +357,49 @@ impl Reading<'_> {
                 // runs against the entity.
                 let (edge, way) = self.edge(ec, rec)?;
                 uses.push((edge, along(forward == (way == Sense::Forward))));
+                keys.push(ec);
             }
             if orientation == plan.reversed {
                 // `FACE_BOUND.orientation`, turned again by an `ORIENTED_FACE` that
                 // reverses the face (its bounds are `conditional_reverse`d).
                 uses = reversed(&uses);
+                keys.reverse();
+            }
+            for (&key, &(_, sense)) in keys.iter().zip(&uses) {
+                self.asm.copy_use(key, sense);
             }
             loops.push(BoundSpec { uses, outer });
         }
+        // The face's vertices, where a spline side close to one is made a pole at it.
+        let corners: Vec<Point3> = loops
+            .iter()
+            .flat_map(|l| &l.uses)
+            .flat_map(|&(e, _)| self.asm.edge_points(e).into_iter().skip(1))
+            .chain(points.iter().filter_map(|&v| self.asm.vertex_point(v)))
+            .collect();
+        // A spindle torus is the part its face is on: made once the face's edges are read.
+        let alone = match geom::cornered(&read, rec, &corners) {
+            Err(n) if geom::sided(&read) => Err(n),
+            m => Ok(m.map_err(|n| made(surface, n))?),
+        };
+        if let Ok((surf, Some(deviation))) = &alone {
+            self.asm.note(Note::Recognized {
+                face: id,
+                deviation: deviation.mm(),
+            });
+            self.asm.recognized(Recognition {
+                face: id,
+                surface,
+                built_on: surf.clone(),
+                deviation: *deviation,
+            });
+        }
+        let surf = match alone {
+            Ok((surf, _)) => surf,
+            Err(refused) => self
+                .spindle(&read, &loops, &points, refused)
+                .map_err(|n| made(surface, n))?,
+        };
         Ok(FaceSpec {
             entity: id,
             shell,

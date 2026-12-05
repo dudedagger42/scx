@@ -104,10 +104,10 @@ pub(super) fn solid(
         bottoms.push(bottom);
         uppers.push(upper);
     }
-    let (start, end) = b.caps(bottoms, uppers, false)?;
+    let (start, end) = b.caps(Some(bottoms), uppers, false)?;
     Ok(TaperFaces {
-        start,
-        end,
+        start: start.ok_or_else(defect)?,
+        ends: end.into_iter().collect(),
         walls,
         corners: Vec::new(),
     })
@@ -208,7 +208,7 @@ impl Build<'_> {
                             0.5 * (start.x + end.x) + f * (0.5 * (q0.x + q1.x - start.x - end.x)),
                             0.5 * (start.y + end.y) + f * (0.5 * (q0.y + q1.y - start.y - end.y)),
                         );
-                        return Err(TaperError::Refused(TaperRefusal::WallsMeet {
+                        return Err(TaperError::Unsupported(TaperUnsupported::WallsMeet {
                             at: Length::from_mm(h),
                             point: self.place.at(mid, h),
                             between: [at(prev), at((k + 1) % n)],
@@ -259,7 +259,7 @@ impl Build<'_> {
         let shrink = sense.sign() * self.slope;
         if r - shrink * self.h_top <= self.tol {
             let h = r / shrink;
-            return Err(TaperError::Refused(TaperRefusal::WallsMeet {
+            return Err(TaperError::Unsupported(TaperUnsupported::WallsMeet {
                 at: Length::from_mm(h),
                 point: self.place.at(centre, h),
                 between: [seg, seg],
@@ -431,7 +431,7 @@ impl Build<'_> {
             let t = self
                 .w
                 .vertex(self.place.at(Point2::new(centre.x + rho, centre.y), h))?;
-            let (f, (bottom, upper)) = self.whole_circle(&p, &[t])?;
+            let (f, (bottom, upper)) = self.whole_circle(&p, &[t], None)?;
             return Ok((vec![f], bottom, upper));
         }
         let mut base = Vec::with_capacity(n);

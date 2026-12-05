@@ -22,14 +22,22 @@
 //! meeting not found within [`STEPS`], add no reach, as the pin's tangent and apart pairs add
 //! none. A face with no neighbour (every edge a seam or lamina edge) has no margin.
 //!
+//! **Certified shift.** Where the new surface beside an edge is a plane, cylinder, cone or
+//! sphere, its move is bounded over the whole edge in interval arithmetic (`bound`, the
+//! pin's `edge_interval_maximum` with `plane_distance` and `quadric_distance_piece`), and at
+//! a vertex by `point_distance`; any other new surface's move is read at the stations below.
+//!
 //! **Sampled sizing, not Sampled results.** The pin bounds each meeting over whole edge
-//! pieces in interval arithmetic (its `edge_interval_maximum`, the plane, quadric, torus and
-//! net pieces, `net::line_meets`, `quadric::meet`) because its executive trusts the
-//! extension; the margin is read here at [`MARGIN_STATIONS`] stations per edge and at the
-//! vertices. It sizes the continuation and nothing else: every section the replacement
+//! pieces in interval arithmetic (its `edge_interval_maximum`, the net pieces,
+//! `net::line_meets`, `quadric::meet`) because its executive trusts the extension; the
+//! meetings are read here at [`MARGIN_STATIONS`] stations per edge and at the vertices. The
+//! kept face is always a NURBS surface (`Work::widen` continues no other kind), the pin's
+//! `Exact::Net`, so the pin's arms for a kept plane or quadric (`plane_pair`,
+//! `plane_quadric_piece`, `quadric_pair_piece`, `parallel_quadrics`, ...) have no case here. It sizes the continuation and nothing else: every section the replacement
 //! cuts on the continued surface is certified over the domain it has, and an edge or
 //! vertex that runs past it is the gap refusal. A short margin costs a refusal, never a
-//! wrong body (as `PT80`'s offset margin, 04 12-02), so no `Basis` is recorded.
+//! wrong body (as `PT80`'s offset margin, 04 12-02). The margin's basis is
+//! [`MARGIN_BASIS`](scx_surface::MARGIN_BASIS), owed `ReachSampled`: no entity records it.
 //! Beyond `f`'s domain its surface is read through its inversion (the foot at the boundary
 //! and its tangent plane): first order past the patch, the continuation's second ask
 //! ([`extend_by_margin`]) covering rows that narrow.
@@ -42,6 +50,9 @@ use scx_nurbs::Approach;
 use scx_surface::{MARGIN_ANGLE, MARGIN_STATIONS, Surface};
 
 use super::{SIDES, Work, absent};
+
+mod bound;
+mod net;
 use crate::error::LocalError;
 
 /// Newton steps a meeting is given before it is taken as not found.
@@ -232,6 +243,12 @@ impl Work<'_, '_> {
                     continue;
                 };
                 let (lo, hi) = (interval.min(), interval.max());
+                // a new plane or axial quadric's move along the edge, certified
+                let shift = bound::Class::of(&new)
+                    .and_then(|c| bound::edge_maximum(&c, curve, lo, hi, self.tol));
+                if let Some(s) = shift {
+                    found.shift = found.shift.max(s);
+                }
                 let mut on = [
                     On {
                         surface: &own,
@@ -242,16 +259,38 @@ impl Work<'_, '_> {
                         near: None,
                     },
                 ];
+                // a new plane or axial quadric's meeting with the kept net, certified over
+                // the edge's normal sections, from the edge's start on the net
+                let certified = match (bound::Class::of(&new), net::Net::of(&own)) {
+                    (Some(c), Some(n)) => {
+                        self.foot_normal(&mut on[0], curve.point(lo))?;
+                        on[0].near.and_then(|uv| {
+                            let mut guess = net::Guess::from([uv.x, uv.y]);
+                            bound::edge_reach(&c, &n, curve, lo, hi, self.tol, &mut guess)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(r) = certified {
+                    found.reach = found.reach.max(r);
+                    if shift.is_some() {
+                        continue;
+                    }
+                }
                 for i in 0..=MARGIN_STATIONS {
                     let t = lo + (hi - lo) * f64::from(i) / f64::from(MARGIN_STATIONS);
                     let p = curve.point(t);
                     let Some(across) = curve.jet::<1>(t, Approach::Above).d[0].normalized() else {
                         continue;
                     };
-                    if let Some((q, _)) = self.foot_normal(&mut on[1], p)? {
+                    if shift.is_none()
+                        && let Some((q, _)) = self.foot_normal(&mut on[1], p)?
+                    {
                         found.shift = found.shift.max(q.distance(p));
                     }
-                    if let Some(x) = self.meeting(&mut on, p, Some(across.as_vec()))? {
+                    if certified.is_none()
+                        && let Some(x) = self.meeting(&mut on, p, Some(across.as_vec()))?
+                    {
                         found.reach = found.reach.max(x.distance(p));
                     }
                 }
@@ -295,8 +334,16 @@ impl Work<'_, '_> {
                     near: None,
                 })
                 .collect();
-            for (o, (moved, _)) in ons.iter_mut().zip(&surfaces) {
-                if *moved && let Some((q, _)) = self.foot_normal(o, p)? {
+            for (o, (moved, s)) in ons.iter_mut().zip(&surfaces) {
+                if !*moved {
+                    continue;
+                }
+                // a new plane or axial quadric's move at the vertex, certified
+                let certified =
+                    bound::Class::of(s).and_then(|c| bound::point_distance(p.to_vec(), &c));
+                if let Some(d) = certified {
+                    found.shift = found.shift.max(d);
+                } else if let Some((q, _)) = self.foot_normal(o, p)? {
                     found.shift = found.shift.max(q.distance(p));
                 }
             }

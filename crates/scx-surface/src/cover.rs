@@ -29,6 +29,9 @@ use scx_nurbs::Approach;
 use crate::Surface;
 use crate::error::SurfaceError;
 
+mod grow;
+pub use grow::{GrownCover, Growth};
+
 /// The grid's points a side, corners included (the pin's `NUM_SAMPLES`).
 pub const COVER_SAMPLES: usize = 6;
 

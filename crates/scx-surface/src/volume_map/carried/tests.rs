@@ -16,7 +16,9 @@ use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
 
-use super::super::{BSplineVolume, Bend, CurveImage, KnotJoin, VolumeAxis, VolumeMap};
+use scx_nurbs_surface::closure::{Join, Order};
+
+use super::super::{BSplineVolume, Bend, CurveImage, KnotJoin, VolumeMap};
 use super::{CurveInVolume, InVolumeError};
 
 fn p(x: f64, y: f64, z: f64) -> Point3 {
@@ -331,7 +333,7 @@ fn breaks_by_knot_and_crossing() {
         along_v.breaks().unwrap(),
         vec![(0.0, KnotJoin::Broken), (1.0, KnotJoin::Broken)]
     );
-    // a cubic across the knot: no closed form, refused by name
+    // a cubic across the knot, symmetric about it: one crossing at its middle
     let bow = NurbsCurve::new(
         knots(3, &[]),
         vec![
@@ -343,13 +345,10 @@ fn breaks_by_knot_and_crossing() {
         None,
     )
     .unwrap();
-    assert_eq!(
-        through(Curve::Nurbs(Arc::new(bow))).breaks(),
-        Err(InVolumeError::Crossing {
-            axis: VolumeAxis::U,
-            knot: 0.5
-        })
-    );
+    let b = through(Curve::Nurbs(Arc::new(bow))).breaks().unwrap();
+    assert_eq!(b.len(), 3);
+    assert!((b[1].0 - 0.5).abs() <= 1e-15, "{b:?}");
+    assert_eq!(b[1].1, KnotJoin::C(1));
     // a curve that may meet an unbend's cut (x <= 0 on y = 0)
     let unbend = VolumeMap::Unbend(Bend::new(world(), Length::from_mm(2.0)).unwrap());
     let across = CurveInVolume::in_space(
@@ -366,4 +365,162 @@ fn breaks_by_knot_and_crossing() {
     )
     .unwrap();
     assert_eq!(clear.breaks().unwrap().len(), 2);
+}
+
+/// The crossings of each kind of curve with a lattice's knot planes: every break between
+/// the ends is a point of the base curve on a knot plane, and their number is the closed
+/// form's; a curve in a knot plane is refused by name.
+#[test]
+fn breaks_where_each_kind_crosses_a_knot_plane() {
+    use scx_curve::{Circle, Ellipse, Hyperbola, Parabola};
+    use scx_num::frame::Sense;
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    // u knot 0.5 (C1) and v knot 0.25 (C0)
+    let l = lattice([knots(2, &[0.5]), knots(1, &[0.25]), knots(1, &[])], |g| g);
+    let through = |curve: Curve, a: f64, b: f64| {
+        CurveInVolume::in_parameters(curve.clone(), span(a, b), l.clone(), None)
+            .unwrap()
+            .breaks()
+            .map(|x| (curve, x))
+    };
+    let check = |(curve, b): (Curve, Vec<(f64, KnotJoin)>), count: usize| {
+        assert_eq!(b.len(), count + 2, "{b:?}");
+        for &(t, j) in &b[1..b.len() - 1] {
+            let q = curve.point(t);
+            let on_u = (q.x - 0.5).abs() <= 1e-15 && j == KnotJoin::C(1);
+            let on_v = (q.y - 0.25).abs() <= 1e-15 && j == KnotJoin::C(0);
+            assert!(on_u || on_v, "{t} {q:?} {j:?}");
+        }
+        b
+    };
+    let flat = Frame::new(
+        p(0.5, 0.5, 0.5),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    // a circle about (0.5, 0.5) of radius 0.4: u = 0.5 at t = pi/2, 3pi/2; v = 0.25 twice
+    let circle = Curve::Circle(Circle::new(flat, Length::from_mm(0.4), Sense::Forward).unwrap());
+    let b = check(through(circle.clone(), 0.1, 6.2).unwrap(), 4);
+    assert!(b.iter().any(|x| (x.0 - FRAC_PI_2).abs() <= 1e-15));
+    assert!(b.iter().any(|x| (x.0 - 3.0 * FRAC_PI_2).abs() <= 1e-15));
+    // past a turn: the same crossings a turn on
+    check(through(circle, 2.0 * PI + 0.1, 4.0 * PI - 0.1).unwrap(), 4);
+    let ellipse = Curve::Ellipse(
+        Ellipse::new(
+            flat,
+            Length::from_mm(0.45),
+            Length::from_mm(0.2),
+            Sense::Reversed,
+        )
+        .unwrap(),
+    );
+    // an ellipse 0.45 by 0.2 meets u = 0.5 at t = +-pi/2 and stays clear of v = 0.25
+    check(through(ellipse, -3.0, 3.0).unwrap(), 2);
+    // a parabola from (0.3, 0.5): u = 0.3 + 0.1 t^2 is 0.5 at t = +-sqrt 2
+    let corner = Frame::new(
+        p(0.3, 0.5, 0.5),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let parabola =
+        Curve::Parabola(Parabola::new(corner, Length::from_mm(0.1), Sense::Forward).unwrap());
+    let b = check(through(parabola, -1.6, 1.6).unwrap(), 3);
+    assert!((b[1].0 + 2.0_f64.sqrt()).abs() <= 1e-15 && (b[3].0 - 2.0_f64.sqrt()).abs() <= 1e-15);
+    // a hyperbola's branch about (0.1, 0.5): u = 0.1 + 0.3 cosh t
+    let centre = Frame::new(
+        p(0.1, 0.5, 0.5),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let hyperbola = Curve::Hyperbola(
+        Hyperbola::new(
+            centre,
+            Length::from_mm(0.3),
+            Length::from_mm(0.2),
+            Sense::Forward,
+        )
+        .unwrap(),
+    );
+    check(through(hyperbola, -1.2, 1.2).unwrap(), 3);
+    // a rational quarter circle about (0.5, 0.0) of radius 0.4 from (0.9, 0) to (0.5, 0.4)
+    // crosses v = 0.25 once and reaches u = 0.5 only at its end
+    let r = 0.5_f64.sqrt();
+    let quarter = NurbsCurve::new(
+        knots(2, &[]),
+        vec![[0.9, 0.0, 0.5], [0.9, 0.4, 0.5], [0.5, 0.4, 0.5]],
+        Some(vec![1.0, r, 1.0]),
+    )
+    .unwrap();
+    check(
+        through(Curve::Nurbs(Arc::new(quarter)), 0.0, 1.0).unwrap(),
+        1,
+    );
+    // a curve in the knot plane u = 0.5 follows it: no break inside
+    let in_plane = NurbsCurve::new(
+        knots(2, &[]),
+        vec![[0.5, 0.1, 0.2], [0.5, 0.15, 0.6], [0.5, 0.2, 0.9]],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        through(Curve::Nurbs(Arc::new(in_plane)), 0.0, 1.0)
+            .unwrap()
+            .1,
+        vec![(0.0, KnotJoin::Broken), (1.0, KnotJoin::Broken)]
+    );
+    // a polyline in the plane, then off it: it leaves at its corner, joined as the rougher
+    // of the corner (C0) and the lattice (C1)
+    let leaves = NurbsCurve::new(
+        KnotVector::new(1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap(),
+        vec![[0.5, 0.1, 0.5], [0.5, 0.2, 0.5], [0.8, 0.2, 0.5]],
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        through(Curve::Nurbs(Arc::new(leaves)), 0.0, 1.0).unwrap().1,
+        vec![
+            (0.0, KnotJoin::Broken),
+            (0.5, KnotJoin::C(0)),
+            (1.0, KnotJoin::Broken)
+        ]
+    );
+}
+
+/// The pin's geometric grades at the breaks: the identity lattice is smooth across its C1
+/// knot, so a line crossing it joins at the top grade there though the knots say C1; a
+/// quadratic with a corner at its double knot joins at G0 only; the ends are not graded.
+#[test]
+fn the_joins_are_graded_from_the_image_on_both_sides() {
+    let l = lattice([knots(2, &[0.5]), knots(1, &[]), knots(1, &[])], |g| g);
+    let through = |curve: Curve| {
+        CurveInVolume::in_parameters(curve, span(0.0, 1.0), l.clone(), None).unwrap()
+    };
+    let crossing = through(line(p(0.0, 0.5, 0.5), Vec3::new(1.0, 0.0, 0.0)));
+    assert_eq!(
+        crossing.joins().unwrap(),
+        vec![(0.0, None), (0.5, Some(Join::TOP)), (1.0, None)]
+    );
+    let corner = NurbsCurve::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]).unwrap(),
+        vec![
+            [0.1, 0.1, 0.5],
+            [0.3, 0.2, 0.5],
+            [0.5, 0.3, 0.5],
+            [0.6, 0.6, 0.5],
+            [0.7, 0.9, 0.5],
+        ],
+        None,
+    )
+    .unwrap();
+    let j = through(Curve::Nurbs(Arc::new(corner))).joins().unwrap();
+    assert_eq!(j.len(), 3);
+    let at = j[1].1.unwrap();
+    assert_eq!(
+        (j[1].0, at.geometric, at.parametric),
+        (0.5, Order::Zero, Order::Zero)
+    );
 }

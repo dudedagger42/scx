@@ -10,7 +10,7 @@
 //! | `certified_distance_floor` | [`distance_floor`] |
 //! | `interpolation_bound` | [`interpolation_bound`] |
 //! | `certified_hausdorff` | not here: FT1's row names the same-parameter distance; the Hausdorff bound has no row yet |
-//! | `norm_up` | `norm_up` (private), for any dimension |
+//! | `norm_up` | [`norm_up`], for any dimension (the surfaces' distance in `scx-nurbs-surface` uses it too) |
 //! | `InvalidInput` for a rational or 2D curve, a number not finite, knots not clamped | rational curves are bounded (below), any dimension `D`, no clamped-knot requirement (a built [`NurbsCurve`] is finite), [`DeviationError`] for the rest |
 //! | `QueryFailure::BoundOverflows` | [`DeviationError::BoundOverflows`] |
 //!
@@ -768,7 +768,7 @@ fn least_weight(rows: &[f64], dim: usize) -> Result<f64> {
 /// `gamma_1`, the subtractions that formed them by `gamma_1`: `gamma_8` in all), and the
 /// smallest subnormals a product with a subnormal largest can lose are added back. `None` for
 /// a vector that overflows.
-fn norm_up(v: &[f64]) -> Option<f64> {
+pub fn norm_up(v: &[f64]) -> Option<f64> {
     let s = v.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
     if !s.is_finite() {
         return None;

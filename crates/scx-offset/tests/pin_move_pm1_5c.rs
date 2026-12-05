@@ -897,3 +897,72 @@ fn holes_into_a_rim_round_are_exact_or_refused() {
         }
     }
 }
+
+// ------------------------------------------------------------------- #22810
+
+/// The rim-rounded cylinder r 20, 60 high, round r 2, with `feature` joined on its top
+/// (standing across the round's contact circle at rho 18), the top (the plane at z 60 with
+/// the most room; the feature's underside lies there too, facing down) moved by `d`
+/// (#22810).
+fn feature_on_the_rim_round_moved(feature: &Brep, d: f64, case: &str) -> Brep {
+    let body = op(&rim_rounded(20.0, 60.0, 2.0), feature, BooleanOp::Union);
+    let top = body
+        .faces()
+        .filter(|f| match f.surface() {
+            Surface::Plane(s) => (s.frame().origin().z - 60.0).abs() < 1e-9,
+            _ => false,
+        })
+        .max_by(|a, b| {
+            let w = |f: &scx_brep::Face<'_>| f.bounding_box().unwrap().max_length();
+            w(a).total_cmp(&w(b))
+        })
+        .unwrap()
+        .id();
+    let got = with_cx(|cx| offset_faces(&body, &[(top, mm(d))], Join::Extend, cx))
+        .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+        .body;
+    assert_eq!(class(&got), Class::Solid, "{case}");
+    got
+}
+
+/// #22810's script: a boss r 2, 5 high, at rho 17 on the top of the rim-rounded cylinder (it
+/// spans rho 15 to 19 across the round's contact circle at rho 18, its underside overhanging
+/// the round past it), the top moved up 2. The result is the part modelled 2 taller with the
+/// boss's top where it was: the rounded cylinder 62 high and the boss standing on the plane
+/// z 62, 3 high. On the round's seam (+x), at SolidCraft's 0.6131 rad round and a quarter
+/// turn.
+#[test]
+fn a_boss_standing_on_the_rim_round_follows_the_top_up() {
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) + PI * 4.0 * 3.0;
+    close("closed form", want, 77_843.736, 1e-8);
+    for at in [0.0, -0.6131, PI / 2.0] {
+        let boss = cylinder(
+            [17.0 * fmath::cos(at), 17.0 * fmath::sin(at), 60.0],
+            2.0,
+            5.0,
+        );
+        let got = feature_on_the_rim_round_moved(&boss, 2.0, "boss up");
+        close(&format!("boss up at {at}"), vol(&got), want, 1e-9);
+    }
+}
+
+/// The same boss with the top moved down 1: the part modelled 1 lower, the boss 6 high
+/// standing on the plane z 59.
+#[test]
+fn a_boss_standing_on_the_rim_round_follows_the_top_down() {
+    let boss = cylinder([17.0, 0.0, 60.0], 2.0, 5.0);
+    let got = feature_on_the_rim_round_moved(&boss, -1.0, "boss down");
+    let want = rim_rounded_volume(20.0, 59.0, 2.0) + PI * 4.0 * 6.0;
+    close("boss down", vol(&got), want, 1e-9);
+}
+
+/// A pad 4 x 4, 5 high, x 15 to 19 and y -2 to 2, on the same top (its far corners at rho
+/// 19.1, inside the rim, past the contact circle), the top moved up 2: the rounded cylinder
+/// 62 high and the pad 3 high, 16 x 3 = 48.
+#[test]
+fn a_pad_standing_on_the_rim_round_follows_the_top_up() {
+    let pad = block([15.0, -2.0, 60.0], [4.0, 4.0, 5.0]);
+    let got = feature_on_the_rim_round_moved(&pad, 2.0, "pad up");
+    let want = rim_rounded_volume(20.0, 62.0, 2.0) + 48.0;
+    close("pad up", vol(&got), want, 1e-9);
+}

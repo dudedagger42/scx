@@ -8,6 +8,7 @@
 #![allow(dead_code, clippy::ref_option, clippy::unwrap_used)]
 
 use scx_import_sc::record::blend::*;
+use scx_import_sc::record::sweep::{SweepDefinition, SweepMotion};
 use scx_import_sc::record::{
     Change, Contact, Curve, Curve2, Edge, EdgeHistory, EdgeOrigin, EdgeUseRef, Face, FaceHistory,
     FaceOrigin, FacePaint, FaceSource, Frame, History, Loop, Metadata, OrientedEdge, OrientedFace,
@@ -223,7 +224,48 @@ pub fn surface(s: &Surface) -> Value {
         Surface::Blend { definition } => {
             kind("blend", vec![("definition", blend_definition(definition))])
         }
+        Surface::Sweep { definition } => kind("sweep", vec![("definition", sweep(definition))]),
     }
+}
+
+pub fn sweep(d: &SweepDefinition) -> Value {
+    let SweepMotion::Screw {
+        origin,
+        axis,
+        pitch,
+        law,
+    } = &d.motion;
+    let mut motion = vec![
+        ("origin", fs(origin)),
+        ("axis", fs(axis)),
+        ("pitch", f(*pitch)),
+    ];
+    skip(
+        "law",
+        law.as_ref().map(|l| {
+            obj(vec![
+                ("direction", fs(&l.direction)),
+                ("angles", fs(&l.angles)),
+                ("offsets", fs(&l.offsets)),
+            ])
+        }),
+        &mut motion,
+    );
+    obj(vec![
+        ("profile", curve(&d.profile)),
+        ("motion", kind("screw", motion)),
+        ("stations", fs(&d.stations)),
+        ("half_angles", fs(&d.half_angles)),
+        (
+            "map",
+            obj(vec![
+                ("a", fs(&d.map.a)),
+                ("b", fs(&d.map.b)),
+                ("swapped", b(d.map.swapped)),
+            ]),
+        ),
+        ("bound", f(d.bound)),
+    ])
 }
 
 pub fn curve2(c: &Curve2) -> Value {
@@ -313,9 +355,18 @@ pub fn edge(x: &Edge) -> Value {
     obj(v)
 }
 
+/// Whether a face of `x` is an offset: schema 5's, which a schema-4 body never holds.
+pub fn has_offset(x: &scx_import_sc::record::Brep) -> bool {
+    x.faces.iter().any(|f| {
+        matches!(&f.surface, Surface::Blend { definition }
+            if matches!(definition.as_ref(), BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_)))
+    })
+}
+
+/// A body at the oldest schema that holds it (the pin writes its newest; both read alike).
 pub fn brep(x: &scx_import_sc::record::Brep) -> Value {
     obj(vec![
-        ("version", u(4)),
+        ("version", u(if has_offset(x) { 5 } else { 4 })),
         ("tolerance", f(x.tolerance)),
         (
             "regions",
@@ -367,6 +418,7 @@ fn support(s: &SupportRecord) -> Value {
             kind: k,
             form,
             revolution,
+            plane,
         } => {
             let mut v = vec![
                 (
@@ -391,6 +443,18 @@ fn support(s: &SupportRecord) -> Value {
                         ("y_axis", fs(&r.y_axis)),
                         ("radius", f(r.radius)),
                         ("semi_angle_deg", f(r.semi_angle_deg)),
+                    ])
+                }),
+                &mut v,
+            );
+            skip(
+                "plane",
+                plane.as_ref().map(|p| {
+                    obj(vec![
+                        ("origin", fs(&p.origin)),
+                        ("x_axis", fs(&p.x_axis)),
+                        ("y_axis", fs(&p.y_axis)),
+                        ("uv_scale", fs(&p.uv_scale)),
                     ])
                 }),
                 &mut v,
@@ -509,6 +573,30 @@ pub fn blend_definition(d: &BlendDefinition) -> Value {
     match d {
         BlendDefinition::Procedural(p) => ext("procedural", definition(p)),
         BlendDefinition::ExactRound(r) => ext("exact_round", exact(r)),
+        BlendDefinition::Offset(o) => ext(
+            "offset",
+            obj(vec![
+                ("base", nurbs_surface(&o.base)),
+                ("distance", f(o.distance)),
+                ("bound", f(o.bound)),
+                (
+                    "map",
+                    obj(vec![
+                        ("a", fs(&o.map.a)),
+                        ("b", fs(&o.map.b)),
+                        ("swapped", b(o.map.swapped)),
+                    ]),
+                ),
+            ]),
+        ),
+        BlendDefinition::BlendOffset(o) => ext(
+            "blend_offset",
+            obj(vec![
+                ("blend", procedural(&o.blend)),
+                ("distance", f(o.distance)),
+                ("net_bound", f(o.net_bound)),
+            ]),
+        ),
     }
 }
 

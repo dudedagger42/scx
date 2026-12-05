@@ -4,7 +4,9 @@
 //! for the same record bytes; and the gaps that cannot close refused by name.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-mod common;
+use crate::common;
+
+use std::collections::BTreeSet;
 
 use common::{class, doc, mm, plain, with_cx};
 use scx_boolean::{BooleanOp, boolean};
@@ -13,7 +15,8 @@ use scx_brep::op::PlainCx;
 use scx_brep::{Brep, FaceId};
 use scx_check::Class;
 use scx_local::{
-    DeleteRefusal, Deleted, LocalError, LocalRefusal, NoClosure, delete_faces, replace_faces,
+    DeleteRefusal, Deleted, LocalError, LocalRefusal, NoClosure, delete_faces, delete_faces_within,
+    replace_faces,
 };
 use scx_make::Span;
 use scx_mass::{RelAccuracy, volume};
@@ -531,6 +534,48 @@ fn a_step_round_the_top_deleted_gives_the_prism_back() {
 }
 
 #[test]
+fn a_step_s_band_grows_within_its_reach() {
+    // The closed band of the step: the top grows 1 out from the step's rim to the prism's
+    // (its corners less), each wall 2 up from the step's floor to the top.
+    let (body, gone) = stepped(false);
+    let top = faces_in(&body, ext([-1.0, -1.0, 9.9], [21.0, 15.0, 10.1]))[0];
+    let wall = body
+        .faces()
+        .find(|f| {
+            let b = f.bounding_box().unwrap();
+            matches!(f.surface(), Surface::Plane(_))
+                && b.max().z > 7.9
+                && b.max().z < 8.1
+                && b.min().z < 0.1
+        })
+        .unwrap()
+        .id();
+    let within = |reach: &[(FaceId, f64)]| {
+        let reach: std::collections::BTreeMap<FaceId, scx_num::units::Length> =
+            reach.iter().map(|&(f, l)| (f, mm(l))).collect();
+        with_cx(|cx| delete_faces_within(&body, &gone, &reach, cx))
+    };
+    let done = within(&[(top, 1.5), (wall, 2.5)]).unwrap();
+    close(vol(&done.body), 2640.0 + 40.0 * std::f64::consts::PI);
+    for (face, given, need) in [(top, 0.5, 1.0), (wall, 1.5, 2.0)] {
+        let err = within(&[(face, given)]).unwrap_err();
+        let LocalError::Refused(LocalRefusal::Delete(DeleteRefusal::InsufficientReach {
+            supports,
+            ..
+        })) = err
+        else {
+            panic!("{err:?}");
+        };
+        let [s] = supports.as_slice() else {
+            panic!("{supports:?}")
+        };
+        assert_eq!((s.face, s.available), (face, Some(mm(given))));
+        let got = s.sufficient.mm();
+        assert!((need..=need + 1e-4).contains(&got), "{got}");
+    }
+}
+
+#[test]
 fn half_a_step_deleted_closes_at_the_section_at_both_ends() {
     // LO14's open band: the section face ends the band at both ends, where its two
     // junctions merge on the corner of the top, the section and the end wall.
@@ -619,58 +664,96 @@ fn a_round_ending_on_a_ridge_slides_its_corner_along_the_ridge() {
     healed(&body, &round, 37.0 * 26.0 / 2.0 * 50.0 + 20.0 * 5.0 * 26.0);
 }
 
+/// The ball face of a cavity of radius 0.1 about `at`.
+fn cavity_face(b: &Brep, at: [f64; 3]) -> FaceId {
+    let r = 0.11;
+    let ball = faces_in(
+        b,
+        ext(
+            [at[0] - r, at[1] - r, at[2] - r],
+            [at[0] + r, at[1] + r, at[2] + r],
+        ),
+    );
+    assert_eq!(ball.len(), 1);
+    ball[0]
+}
+
 #[test]
 fn a_cavity_in_the_material_a_removal_takes_off_is_refused_as_enclosed() {
-    // PT14: a plate (radius 8, z -2..0) and a ball (radius 3 about z = 1) joined by a bevel
-    // cone from (4, 0) to (3, 1). Deleting the bevel takes material off (the ball comes down
-    // to the plate); a cavity ball of radius 0.1 about (3.4, 0, 0.25) lies wholly in that
-    // material and would be left floating, so the delete is refused naming it.
-    let p = Point2::new;
-    let region = Region::new(
-        vec![
-            Segment::line(p(0.0, -2.0), p(8.0, -2.0)),
-            Segment::line(p(8.0, -2.0), p(8.0, 0.0)),
-            Segment::line(p(8.0, 0.0), p(4.0, 0.0)),
-            Segment::line(p(4.0, 0.0), p(3.0, 1.0)),
-            Segment::arc(p(0.0, 1.0), p(3.0, 1.0), p(0.0, 4.0), Sense::Forward),
-            Segment::line(p(0.0, 4.0), p(0.0, -2.0)),
-        ],
-        vec![],
-        doc().resolution(),
-    )
-    .unwrap();
-    let up = Frame::new(
-        Point3::ORIGIN,
-        Vec3::new(0.0, -1.0, 0.0),
-        Vec3::new(1.0, 0.0, 0.0),
-    )
-    .unwrap();
-    let m = scx_make::revolve(
-        &region,
-        &up,
-        scx_make::Turn::Full,
-        &mut PlainCx::new().cx(&doc()),
-    )
-    .unwrap();
-    let scx_make::Wall::Face(cone) = m.faces.walls[0][3] else {
-        panic!("{:?}", m.faces.walls[0][3]);
-    };
-    let at = Frame::new(
-        Point3::new(3.4, 0.0, 0.25),
-        Vec3::new(1.0, 0.0, 0.0),
-        Vec3::new(0.0, 1.0, 0.0),
-    )
-    .unwrap();
-    let cavity = scx_make::sphere(&at, mm(0.1), &mut PlainCx::new().cx(&doc()))
-        .unwrap()
-        .body;
-    let b = combine(&m.body, &cavity, BooleanOp::Subtract);
-    let ball = faces_in(&b, ext([3.29, -0.11, 0.14], [3.51, 0.11, 0.36]));
-    assert_eq!(ball.len(), 1);
+    // PT14: deleting the bevel takes material off (the ball comes down to the plate); a
+    // cavity ball of radius 0.1 about (3.4, 0, 0.25) lies wholly in that material and would
+    // be left floating, so the delete is refused naming it.
+    let at = [3.4, 0.0, 0.25];
+    let (b, cone) = common::beveled_ball_on_plate(Some((at, 0.1, Vec3::new(1.0, 0.0, 0.0))));
     assert_eq!(
         refusal(&b, &[cone]),
-        DeleteRefusal::PatchEnclosesFace { face: ball[0] }
+        DeleteRefusal::PatchEnclosesFace {
+            face: cavity_face(&b, at)
+        }
     );
+}
+
+#[test]
+fn a_bevel_between_a_ball_and_a_plate_deleted_leaves_one_sharp_circle() {
+    use core::f64::consts::PI;
+    // The pin's the_bevel_between_a_ball_and_a_plate_leaves_one_sharp_circle (#20656), which
+    // its feature executive builds by joining the two rims' crossing patches (join_patches,
+    // closed_patches_cross): here the ring closure takes both rims at once, the plate's top
+    // and the ball meeting on their circle x^2 + y^2 = 8 at z = 0. The body is the plate and
+    // the ball's cap of height 4, less the cavity: below the new top, the nearer clearing it
+    // by 0.005.
+    for cavity in [
+        None,
+        Some(([3.4, 0.0, -1.0], 0.1)),
+        Some(([3.4, 0.0, -0.105], 0.1)),
+    ] {
+        let r = cavity.map_or(0.0, |(_, r)| r);
+        let (b, cone) =
+            common::beveled_ball_on_plate(cavity.map(|(at, r)| (at, r, Vec3::new(0.0, 0.0, 1.0))));
+        let done = healed(&b, &[cone], (464.0 - 4.0 * r * r * r) * PI / 3.0);
+        assert_eq!(done.body.faces().count(), 4 + usize::from(cavity.is_some()));
+        close(common::total_area(&done.body), (176.0 + 4.0 * r * r) * PI);
+        // One edge, the plate's top and the ball on its two sides, through points of the
+        // circle away from the seams.
+        for p in [[2.0, 2.0, 0.0], [-2.0, -2.0, 0.0]] {
+            let e = common::edge_through(&done.body, p);
+            let kinds: BTreeSet<&str> = done
+                .body
+                .edge(e)
+                .unwrap()
+                .fins()
+                .map(|f| match done.body.face(f.face).unwrap().surface() {
+                    Surface::Plane(_) => "plane",
+                    Surface::Sphere(_) => "sphere",
+                    s => panic!("{s:?}"),
+                })
+                .collect();
+            assert_eq!(kinds, BTreeSet::from(["plane", "sphere"]));
+        }
+    }
+}
+
+#[test]
+fn a_cavity_the_bevel_s_closure_touches_or_crosses_is_refused_by_name() {
+    // The pin's a_cavity_in_the_removed_bevel_keeps_the_original_body (#20656): a cavity of
+    // radius 0.1 about (3.4, 0, z) touches the new plate top at one point for z = -0.1 (at a
+    // pole, and with its poles turned so the touch is inside its face: PF1113) and crosses it
+    // for z = 0. The input is read only, so the body is as it was.
+    for (z, poles) in [
+        (-0.1, Vec3::new(0.0, 0.0, 1.0)),
+        (-0.1, Vec3::new(0.0, 1.0, 0.0)),
+        (0.0, Vec3::new(0.0, 0.0, 1.0)),
+    ] {
+        let at = [3.4, 0.0, z];
+        let (b, cone) = common::beveled_ball_on_plate(Some((at, 0.1, poles)));
+        assert_eq!(
+            refusal(&b, &[cone]),
+            DeleteRefusal::PatchIntersectsFace {
+                face: cavity_face(&b, at)
+            },
+            "z = {z}, poles {poles:?}"
+        );
+    }
 }
 
 /// Pin #23071 (T-2531): a plate 40 x 20 x 4 with its corner at (0, 20) rounded r5 (centre
@@ -903,6 +986,55 @@ fn a_rim_round_bitten_by_a_hole_deleted_gives_the_sharp_rim_and_the_whole_mouth(
             // walls and a seam on each.
             assert_eq!(counts(&done.body), [5, 6, 4], "{k} at {cx}, {cy}");
         }
+    }
+}
+
+#[test]
+fn a_bitten_rim_round_s_faces_grow_within_their_reach() {
+    // The rim round bitten by a hole: the side grows 2 up to the sharp rim, the top 2 out to
+    // it, and the hole's wall up to its new mouth there.
+    let part = rim_rounded(2.0);
+    let f = Frame::new(
+        Point3::new(17.0, 0.0, 50.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let hole = scx_make::cylinder(&f, mm(2.0), mm(11.0), &mut PlainCx::new().cx(&doc()))
+        .unwrap()
+        .body;
+    let body = combine(&part, &hole, BooleanOp::Subtract);
+    let round = tori(&body);
+    let find = |want: &dyn Fn(&scx_brep::Face<'_>, Extent3d) -> bool| {
+        body.faces()
+            .find(|f| want(f, f.bounding_box().unwrap()))
+            .unwrap()
+            .id()
+    };
+    let side = find(&|f, b| matches!(f.surface(), Surface::Cylinder(_)) && b.min().z < 1.0);
+    let top = find(&|f, b| matches!(f.surface(), Surface::Plane(_)) && b.min().z > 59.9);
+    let within = |reach: &[(FaceId, f64)]| {
+        let reach: std::collections::BTreeMap<FaceId, scx_num::units::Length> =
+            reach.iter().map(|&(f, l)| (f, mm(l))).collect();
+        with_cx(|cx| delete_faces_within(&body, &round, &reach, cx))
+    };
+    let done = within(&[(side, 2.5), (top, 2.5)]).unwrap();
+    close(vol(&done.body), SHARP - std::f64::consts::PI * 40.0);
+    for face in [side, top] {
+        let err = within(&[(face, 1.5)]).unwrap_err();
+        let LocalError::Refused(LocalRefusal::Delete(DeleteRefusal::InsufficientReach {
+            supports,
+            ..
+        })) = err
+        else {
+            panic!("{err:?}");
+        };
+        let [s] = supports.as_slice() else {
+            panic!("{supports:?}")
+        };
+        assert_eq!((s.face, s.available), (face, Some(mm(1.5))));
+        let got = s.sufficient.mm();
+        assert!((2.0..=2.0 + 1e-4).contains(&got), "{got}");
     }
 }
 

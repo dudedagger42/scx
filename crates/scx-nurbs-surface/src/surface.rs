@@ -26,6 +26,17 @@ pub enum ParamAxis {
     V,
 }
 
+impl ParamAxis {
+    /// The other direction.
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::U => Self::V,
+            Self::V => Self::U,
+        }
+    }
+}
+
 impl fmt::Display for ParamAxis {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

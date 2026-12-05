@@ -34,6 +34,8 @@ use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
+use scx_nurbs::{KnotVector, NurbsCurve};
+use scx_nurbs_surface::{Net, NurbsSurface};
 use scx_surface::{Cylinder, Plane, Surface};
 
 const R: f64 = 2.0;
@@ -349,4 +351,115 @@ fn sheets_meeting_within_the_allowance_of_a_free_edge_do_not_cross() {
             "{depth:?}"
         );
     }
+}
+
+/// Two walls that share the straight edge `x = z = 0`, `y` from 0 to 8, and leave it smoothly. The
+/// flat one lies in `z = 0`, `x <= 0`, between lines from the edge's ends out to `x = -3`, `y = -1`
+/// and `y = 9`. The other leaves along `x`, turns back over the edge and comes down through the
+/// flat one: its section is the cubic with `z = t² (3 - 6t)`, which meets `z = 0` again only at
+/// `t = 1/2`, where `x = -back`, and steeply. The faces cross along that line, `back` from their
+/// shared edge, and the line ends on the second face's own edges, inside the first face.
+fn turned_back(back: f64) -> Brep {
+    let doc = Document::default();
+    let mut s = Sheet { d: Draft::new() };
+    let shell = s.d.add_shell(ShellRecord::new(RegionId::OUTSIDE)).unwrap();
+    let knots = |d: usize| {
+        let k = [vec![0.0; d + 1], vec![1.0; d + 1]].concat();
+        KnotVector::new(d, k).unwrap()
+    };
+    let curve = |s: &mut Sheet, points: Vec<[f64; 3]>, ends: [VertexId; 2]| {
+        let c = NurbsCurve::new(knots(points.len() - 1), points, None).unwrap();
+        s.edge(Curve::Nurbs(c.into()), 0.0, 1.0, ends)
+    };
+    let face = |s: &mut Sheet, net: Vec<[f64; 3]>, uses: Vec<(EdgeId, Sense)>| {
+        let net = Net::new(4, 2, net).unwrap();
+        let wall = NurbsSurface::new(knots(3), knots(1), net, None).unwrap();
+        let surface = Surface::Nurbs(Arc::new(wall));
+        let loops = s.d.exact_loops(&surface, &[uses], &doc).unwrap();
+        s.d.add_face(FaceRecord::new(surface, [shell, shell], loops))
+            .unwrap();
+    };
+    let rim_at = [0.0, 8.0].map(|y| [0.0, y, 0.0]);
+    let rim = rim_at.map(|q| s.v(Point3::new(q[0], q[1], q[2])));
+    let shared = curve(&mut s, rim_at.to_vec(), rim);
+
+    // The flat face: the ruled patch between the lines from (-3, -1) to (0, 0) and from (-3, 9)
+    // to (0, 8), uv = (along them, across), round its whole square.
+    let lerp = |p: [f64; 3], q: [f64; 3], t: f64| [0, 1, 2].map(|k| p[k] + (q[k] - p[k]) * t);
+    let corners = [[-3.0, -1.0, 0.0], [-3.0, 9.0, 0.0]];
+    let c = corners.map(|q| s.v(Point3::new(q[0], q[1], q[2])));
+    let line = |i: usize| -> Vec<[f64; 3]> {
+        (0..4)
+            .map(|k| lerp(corners[i], rim_at[i], f64::from(k) / 3.0))
+            .collect()
+    };
+    let low = curve(&mut s, line(0), [c[0], rim[0]]);
+    let high = curve(&mut s, line(1), [c[1], rim[1]]);
+    let uses = vec![
+        low,
+        shared,
+        (high.0, Sense::Reversed),
+        (curve(&mut s, corners.to_vec(), c).0, Sense::Reversed),
+    ];
+    let net = (0..4)
+        .flat_map(|k| [0, 1].map(|i| lerp(corners[i], rim_at[i], f64::from(k) / 3.0)))
+        .collect();
+    face(&mut s, net, uses);
+
+    // The turned one, uv = (t, y / 8).
+    let section = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [(-8.0 * back - 2.0) / 3.0, 1.0],
+        [-1.0, -3.0],
+    ];
+    let row = |y: f64| section.iter().map(|&[x, z]| [x, y, z]).collect::<Vec<_>>();
+    let far = [0.0, 8.0].map(|y| s.v(Point3::new(-1.0, y, -3.0)));
+    let across = [0, 1].map(|i| curve(&mut s, row(8.0 * i as f64), [rim[i], far[i]]));
+    let side = curve(&mut s, vec![[-1.0, 0.0, -3.0], [-1.0, 8.0, -3.0]], far);
+    let uses = vec![
+        across[0],
+        side,
+        (across[1].0, Sense::Reversed),
+        (shared.0, Sense::Reversed),
+    ];
+    let net = section
+        .iter()
+        .flat_map(|&[x, z]| [0.0, 8.0].map(|y| [x, y, z]))
+        .collect();
+    face(&mut s, net, uses);
+    s.d.finish(&doc).map_err(|u| u.cause).unwrap().0
+}
+
+/// What the full face-crossing search of `b` finds within `budget` units.
+fn found_within(b: &Brep, budget: u64) -> Findings {
+    let doc = Document::with_resolution(b.resolution());
+    let (settings, mut scratch, stop) = (
+        Settings::new().with_budget(budget),
+        Scratch::default(),
+        Stop::new(),
+    );
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    faces_cross(b, &mut cx).unwrap()
+}
+
+/// Walls that leave their shared edge smoothly and then cross, ten times the zone (1e-5) from
+/// it and more, are found to cross: they are not taken as apart for parting beside the edge (row
+/// PF965). Nearer than that the search leaves them undecided, never clean, and walls that turn
+/// back without reaching the flat one are clean.
+#[test]
+fn walls_that_cross_just_past_the_zone_of_their_shared_edge_are_found() {
+    let allowed = 1e-5;
+    for back in [10.0 * allowed, 1e-3, 0.1] {
+        let f = found_within(&turned_back(back), 2_000_000);
+        let [Finding::FacesCross { witness, depth, .. }] = &f.list[..] else {
+            panic!("{back}: {:?} {:?}", f.list, f.undecided);
+        };
+        assert!(depth.lower() > allowed, "{back}: {depth:?}");
+        assert!((witness.x + back).abs() < 1e-6 && witness.z.abs() < 1e-6);
+    }
+    let f = found_within(&turned_back(1.5 * allowed), 200_000);
+    assert!(f.list.is_empty() && !f.undecided.is_empty(), "{f:?}");
+    let f = found_within(&turned_back(-10.0 * allowed), 2_000_000);
+    assert!(f.list.is_empty() && f.undecided.is_empty(), "{f:?}");
 }

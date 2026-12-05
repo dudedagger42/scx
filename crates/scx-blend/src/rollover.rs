@@ -22,6 +22,7 @@
 //! refusal unchanged).
 
 pub(crate) mod cusp;
+pub(crate) mod ledge;
 
 use std::collections::BTreeSet;
 

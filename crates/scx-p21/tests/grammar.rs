@@ -846,3 +846,56 @@ fn repeated_ids_still_tell_progress_and_can_stop() {
     let stopped = parse_with(&t, Limits::default(), &watch(2)).unwrap_err();
     assert_eq!(stopped, P21Error::Cancelled);
 }
+
+// From the pin's `solidcore-record` `step/p21.rs` tests
+// `common_face_names_use_decoded_labels_and_ignore_oriented_wrappers` and
+// `common_face_names_do_not_guess_missing_mixed_or_invalid_labels`.
+/// A face's label is read decoded and trimmed through up to four `ORIENTED_FACE` wrappers,
+/// whose own names are not the face's.
+#[test]
+fn common_face_names_use_decoded_labels_and_ignore_oriented_wrappers() {
+    let ex = parse(&file(
+        "#1=ADVANCED_FACE('  Inspection \\X2\\00E9\\X0\\  ',(),$,.T.);\n\
+         #2=FACE_SURFACE('Inspection \\X2\\00E9\\X0\\',(),$,.T.);\n\
+         #3=FACE('Inspection \\X2\\00E9\\X0\\',());\n\
+         #4=ORIENTED_FACE('Wrapper',*,#1,.F.);\n\
+         #5=ORIENTED_FACE('',*,#4,.T.);\n\
+         #6=ORIENTED_FACE('',*,#5,.T.);\n\
+         #7=ORIENTED_FACE('',*,#6,.T.);\n\
+         #8=ORIENTED_FACE('',*,#7,.T.);\n",
+    ))
+    .unwrap()
+    .exchange;
+    assert_eq!(
+        ex.common_face_name(&[1, 2, 3, 4, 7, 1]),
+        Some("Inspection é")
+    );
+    assert_eq!(
+        ex.common_face_name(&[8]),
+        None,
+        "a fifth oriented wrapper is past the bound"
+    );
+    assert_eq!(ex.get(4).unwrap().params()[0].as_str(), Some("Wrapper"));
+}
+
+/// No faces, a missing, blank or `NONE` label, two labels, a wrapper cycle, a dangling
+/// wrapper or an instance that is no face give no common label.
+#[test]
+fn common_face_names_do_not_guess_missing_mixed_or_invalid_labels() {
+    let ex = parse(&file(
+        "#1=ADVANCED_FACE('Inspection surface',(),$,.T.);\n\
+         #2=ADVANCED_FACE('Other surface',(),$,.T.);\n\
+         #3=ADVANCED_FACE('   ',(),$,.T.);\n\
+         #4=ADVANCED_FACE(' nOnE ',(),$,.T.);\n\
+         #5=ADVANCED_FACE($,(),$,.T.);\n\
+         #6=ORIENTED_FACE('',*,#6,.T.);\n\
+         #7=ORIENTED_FACE('',*,$,.T.);\n\
+         #8=CARTESIAN_POINT('Inspection surface',(0.,0.,0.));\n",
+    ))
+    .unwrap()
+    .exchange;
+    assert_eq!(ex.common_face_name(&[]), None);
+    for id in [2, 3, 4, 5, 6, 7, 8, 999] {
+        assert_eq!(ex.common_face_name(&[1, id]), None, "face #{id}");
+    }
+}

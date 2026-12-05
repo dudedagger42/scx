@@ -40,8 +40,8 @@ use scx_planar::{Region, Segment};
 use scx_surface::blend::Section;
 
 /// The slab's half length and left side, the plane `z = H + S x`, and the jog: the side's level
-/// line `x = W`, a convex arc of radius `R` and a concave one of radius `Q`, each `TURN` round,
-/// and a level line again.
+/// line `x = W`, a convex arc of radius `R` and a concave one of radius `Q`, and a
+/// level line again.
 const L: f64 = 8.0;
 const LEFT: f64 = -6.0;
 const W: f64 = 4.0;
@@ -49,9 +49,27 @@ const H: f64 = 12.0;
 const S: f64 = 1.0;
 const R: f64 = 1.0;
 const Q: f64 = 3.0;
-const TURN: f64 = PI / 3.0;
-/// The ball that leaves the convex arc's centre ellipse 0.03 wide.
-const TIGHT: f64 = 0.97;
+
+/// How far round each of the jog's arcs runs, and the ball that rounds it.
+#[derive(Debug, Clone, Copy)]
+struct Jog {
+    turn: f64,
+    ball: f64,
+}
+
+/// The ball leaves the convex arc's centre ellipse 0.03 wide, and the plane square to the edge at
+/// its middle misses it ([`TraceError::Station`]).
+const TIGHT: Jog = Jog {
+    turn: PI / 3.0,
+    ball: 0.97,
+};
+/// The centre's ellipse is 0.4 wide and the arc a third as long: the plane at the edge's middle
+/// holds a ball, but that ball touches the arc's cylinder beyond the arc
+/// ([`TraceError::StartsOutside`], row `PF900`).
+const SHORT: Jog = Jog {
+    turn: 0.4,
+    ball: 0.6,
+};
 
 fn mm(x: f64) -> Length {
     Length::from_mm(x)
@@ -67,11 +85,11 @@ fn extruded(segs: Vec<Segment>, frame: &Frame, span: [f64; 2]) -> Brep {
 }
 
 /// The slab: its right side jogs inwards, its top lies on the plane.
-fn slab() -> Brep {
+fn slab(jog: Jog) -> Brep {
     let p = Point2::new;
-    let arcs = arcs();
+    let arcs = arcs(jog);
     let on = |a: &Arc, d: [f64; 2]| p(a.at[0] + a.radius * d[0], a.at[1] + a.radius * d[1]);
-    let [from, mid] = [on(&arcs[0], [1.0, 0.0]), on(&arcs[0], unit(TURN))];
+    let [from, mid] = [on(&arcs[0], [1.0, 0.0]), on(&arcs[0], unit(jog.turn))];
     let to = on(&arcs[1], [-1.0, 0.0]);
     let centre = |a: &Arc| p(a.at[0], a.at[1]);
     let outline = vec![
@@ -138,30 +156,30 @@ fn unit(a: f64) -> [f64; 2] {
     [c, s]
 }
 
-/// The jog's arcs, the ball tight. The concave arc's axis lies on the line of the two axes.
-fn arcs() -> [Arc; 2] {
-    let d = unit(TURN);
+/// The jog's arcs. The concave arc's axis lies on the line of the two axes.
+fn arcs(jog: Jog) -> [Arc; 2] {
+    let d = unit(jog.turn);
     let at = [W - R, 0.0];
     [
         Arc {
             at,
             radius: R,
-            ball: R - TIGHT,
+            ball: R - jog.ball,
             from: 0.0,
-            to: TURN,
+            to: jog.turn,
         },
         Arc {
             at: [at[0] + (R + Q) * d[0], at[1] + (R + Q) * d[1]],
             radius: Q,
-            ball: Q + TIGHT,
-            from: PI + TURN,
+            ball: Q + jog.ball,
+            from: PI + jog.turn,
             to: PI,
         },
     ]
 }
 
 /// The top edges of the jogged side: a line, the two arcs, a line.
-fn jog(body: &Brep) -> Vec<EdgeId> {
+fn jogged(body: &Brep) -> Vec<EdgeId> {
     edges_where(body, |p| {
         (p.z - H - S * p.x).abs() < 1e-9 && p.x > LEFT + 1.0 && p.y.abs() <= L
     })
@@ -182,9 +200,9 @@ fn cells(a: f64, b: f64, n: u32) -> impl Iterator<Item = [f64; 2]> {
 }
 
 /// The slab under its plane: the integral of `H + S x` over the outline, by Green's theorem.
-fn slab_volume() -> f64 {
+fn slab_volume(jog: Jog) -> f64 {
     let f = |x: f64| H * x + 0.5 * S * x * x;
-    let curved: f64 = arcs()
+    let curved: f64 = arcs(jog)
         .iter()
         .flat_map(|a| {
             let (at, r) = (a.at[0], a.radius);
@@ -195,15 +213,15 @@ fn slab_volume() -> f64 {
         })
         .map(|(x, dy)| f(x) * dy)
         .sum();
-    let [first, last] = arcs();
+    let [first, last] = arcs(jog);
     let to = last.at[0] - Q;
     let lines = f(W) * (first.at[1] + L) + f(to) * (L - last.at[1]) - f(LEFT) * 2.0 * L;
     lines + curved
 }
 
-/// What the jog loses to the tight ball (the module docs).
-fn lost(section: Section) -> f64 {
-    let r = TIGHT;
+/// What the jog loses to its ball (the module docs).
+fn lost(jog: Jog, section: Section) -> f64 {
+    let r = jog.ball;
     let up = Vec3::new(-S, 0.0, 1.0) * (1.0 / (1.0 + S * S).sqrt());
     let drop = r * (1.0 + S * S).sqrt();
     // the triangle's vector area and centroid, and the segment's, with the edge's point and the
@@ -230,7 +248,7 @@ fn lost(section: Section) -> f64 {
             _ => whole,
         }
     };
-    let arcs = arcs();
+    let arcs = arcs(jog);
     let round: f64 = arcs
         .iter()
         .flat_map(|a| cells(a.from, a.to, 20_000).map(move |c| (a, c)))
@@ -243,7 +261,7 @@ fn lost(section: Section) -> f64 {
         })
         .sum();
     let line =
-        |x: f64, a: f64, b: f64| swept([0.5 * (a + b), a, b].map(|y| at([x, y], [x - TIGHT, y])));
+        |x: f64, a: f64, b: f64| swept([0.5 * (a + b), a, b].map(|y| at([x, y], [x - r, y])));
     let [first, last] = &arcs;
     round + line(W, -L, first.at[1]) + line(last.at[0] - Q, last.at[1], L)
 }
@@ -317,25 +335,28 @@ fn on_their_edges(body: &Brep, trace: &Trace) -> Vec<bool> {
 
 #[test]
 fn a_chain_round_an_arc_as_tight_as_its_ball_is_the_balls() {
-    let body = slab();
-    let edges = jog(&body);
-    assert_eq!(edges.len(), 4);
-    for section in [Section::Chord, Section::Circle] {
-        let want = slab_volume() - lost(section);
-        let got = vol(&built(&body, &edges, TIGHT, section));
-        assert!(
-            (got - want).abs() < 1e-6 * want,
-            "{section:?}: {got} {want}"
-        );
+    let both = [Section::Chord, Section::Circle];
+    for (jog, sections) in [(TIGHT, &both[..]), (SHORT, &both[1..])] {
+        let body = slab(jog);
+        let edges = jogged(&body);
+        assert_eq!(edges.len(), 4);
+        for &section in sections {
+            let want = slab_volume(jog) - lost(jog, section);
+            let got = vol(&built(&body, &edges, jog.ball, section));
+            assert!(
+                (got - want).abs() < 1e-6 * want,
+                "{jog:?} {section:?}: {got} {want}"
+            );
+        }
     }
 }
 
 #[test]
 fn the_same_blend_turned_and_mirrored_is_the_same_body() {
-    let body = slab();
+    let body = slab(TIGHT);
     // the same edges, asked for the other way round
-    let edges: Vec<EdgeId> = jog(&body).into_iter().rev().collect();
-    let want = slab_volume() - lost(Section::Chord);
+    let edges: Vec<EdgeId> = jogged(&body).into_iter().rev().collect();
+    let want = slab_volume(TIGHT) - lost(TIGHT, Section::Chord);
     let turn = Affine::rotation(
         Point3::new(3.0, -2.0, 1.5),
         Vec3::new(1.0, 2.0, -0.7),
@@ -347,17 +368,19 @@ fn the_same_blend_turned_and_mirrored_is_the_same_body() {
         let mut d = body.edit();
         d.transform(&map, &doc).unwrap();
         let moved = d.finish(&doc).unwrap().0;
-        let got = vol(&built(&moved, &edges, TIGHT, Section::Chord));
+        let got = vol(&built(&moved, &edges, TIGHT.ball, Section::Chord));
         assert!((got - want).abs() < 1e-6 * want, "{got} {want}");
     }
 }
 
 #[test]
 fn only_a_chain_whose_planes_miss_the_centre_leaves_its_edges() {
-    let body = slab();
-    let edges = jog(&body);
-    let tight = on_their_edges(&body, &traced(&body, &edges, TIGHT).unwrap());
-    assert_eq!(tight, [false; 2]);
-    let loose = on_their_edges(&body, &traced(&body, &edges, 0.2).unwrap());
-    assert_eq!(loose, [true; 2]);
+    for jog in [TIGHT, SHORT] {
+        let body = slab(jog);
+        let edges = jogged(&body);
+        let tight = on_their_edges(&body, &traced(&body, &edges, jog.ball).unwrap());
+        assert_eq!(tight, [false; 2], "{jog:?}");
+        let loose = on_their_edges(&body, &traced(&body, &edges, 0.2).unwrap());
+        assert_eq!(loose, [true; 2], "{jog:?}");
+    }
 }

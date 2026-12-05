@@ -52,7 +52,9 @@ use scx_curve::{Curve, ParamShift};
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::{Basis, Cert, Claim, Method, Owed, Reads, Recorded};
 use scx_num::certified::gamma;
+use scx_num::domain::Clamp;
 use scx_num::extent1d::Extent1d;
+use scx_num::extent2d::Extent2d;
 use scx_num::fmath::atan2;
 use scx_num::frame::Sense;
 use scx_num::interval::Ivl;
@@ -67,15 +69,13 @@ use crate::contact::On;
 use crate::error::{BooleanDefect, BooleanError, BooleanUnsupported};
 use crate::faceface::FaceFace;
 use crate::geom::{Operands, Side};
+use crate::split_faces::distance_range;
 
 /// Two directions closer than this, in radians, are one: the chords decide.
 const TIE: f64 = 1e-7;
 
 /// The fraction of a half-edge its chord runs over, for ties.
 const CHORD: f64 = 1.0 / 64.0;
-
-/// Samples per use when a loop is measured in uv.
-pub(crate) const SAMPLES: usize = 16;
 
 /// What the imprint built: the draft, and where each operand face went.
 #[derive(Debug, Clone)]
@@ -99,6 +99,14 @@ pub(crate) struct Imprint {
     /// was placed on through its foot ([`FaceFace::feet`]), ascending: the result records
     /// them [`Basis::Sampled`] ([`Imprint::record_sampled`]).
     pub(crate) sampled: Vec<(EdgeId, bool)>,
+    /// The draft edges that are pieces of a boundary edge a piece was read as running along
+    /// by its samples alone ([`FaceFace::runs`]), ascending: the result records them
+    /// [`Basis::Sampled`] owing [`Owed::RunAlongSampled`].
+    pub(crate) runs: Vec<EdgeId>,
+    /// For each face pair of [`FaceFace::sampled`], the proof it owes and the draft edges to
+    /// record it on, the nearest to the answer first: the pair's sections, then the pieces of
+    /// the two faces' boundary edges.
+    pub(crate) pairs: Vec<(Owed, Vec<EdgeId>)>,
 }
 
 impl Imprint {
@@ -106,7 +114,7 @@ impl Imprint {
     /// [`Basis::Sampled`] owing [`Owed::NurbsEdgeFoot`], its accuracy kept (none is zero,
     /// the same reach): the result was built from a point placed on it unproven, as the pin
     /// builds it (80 `BO23k` as built). Run last, just before the draft is finished, so no
-    /// test of the operation reads the records.
+    /// test of the operation reads the records. Then each of [`Imprint::pairs`], on one edge.
     pub(crate) fn record_sampled(&mut self) {
         for &(id, ranged) in &self.sampled {
             let Some(e) = self.draft.edge_mut(id) else {
@@ -121,18 +129,64 @@ impl Imprint {
                     owed: Owed::NurbsEdgeFoot,
                 }
             };
-            e.accuracy = Some(Arc::new(match e.accuracy.as_deref() {
-                Some(r) => Recorded {
-                    acc: r.acc,
-                    basis: sampled.join(r.basis),
-                },
-                None => Recorded {
-                    acc: Accuracy::ZERO,
-                    basis: sampled,
-                },
-            }));
+            e.accuracy = Some(owing(sampled, e.accuracy.as_deref()));
+        }
+        for &id in &self.runs {
+            if let Some(e) = self.draft.edge_mut(id) {
+                let sampled = Basis::Sampled {
+                    owed: Owed::RunAlongSampled,
+                };
+                e.accuracy = Some(owing(sampled, e.accuracy.as_deref()));
+            }
+        }
+        for (owed, edges) in &self.pairs {
+            record_pair(&mut self.draft, *owed, edges);
         }
     }
+}
+
+/// Records a sampled face pair's `owed` on the first of `edges` the draft still holds, or
+/// of the whole draft where it holds none. An edge keeps one owed proof, so one that owes
+/// another is passed over while there is an edge that owes none; a pair one of `edges`
+/// already records is left as it is.
+fn record_pair(draft: &mut Draft, owed: Owed, edges: &[EdgeId]) {
+    let of = |id: EdgeId| {
+        let e = draft.edge(id)?;
+        Some((id, e.accuracy().and_then(|r| r.basis.owed())))
+    };
+    let near: Vec<_> = edges.iter().copied().filter_map(of).collect();
+    if near.iter().any(|&(_, o)| o == Some(owed)) {
+        return;
+    }
+    let all = || draft.edges().filter_map(|e| of(e.id()));
+    let free = |o: &(EdgeId, Option<Owed>)| o.1.is_none();
+    let Some((id, _)) = near
+        .iter()
+        .copied()
+        .find(free)
+        .or_else(|| all().find(free))
+        .or_else(|| near.first().copied())
+        .or_else(|| all().next())
+    else {
+        return;
+    };
+    if let Some(e) = draft.edge_mut(id) {
+        e.accuracy = Some(owing(Basis::Sampled { owed }, e.accuracy.as_deref()));
+    }
+}
+
+/// The record `r` with `sampled` joined to its basis and its accuracy kept (none is zero).
+fn owing(sampled: Basis, r: Option<&Recorded>) -> Arc<Recorded> {
+    Arc::new(match r {
+        Some(r) => Recorded {
+            acc: r.acc,
+            basis: sampled.join(r.basis),
+        },
+        None => Recorded {
+            acc: Accuracy::ZERO,
+            basis: sampled,
+        },
+    })
 }
 
 /// `b`'s pieces that run along `a`'s, by `b`'s edge and piece index: `a`'s draft edge,
@@ -187,6 +241,7 @@ pub(crate) fn imprint(
     b.split(found)?;
     b.sections(ff)?;
     b.lying(ff)?;
+    b.alike()?;
     b.reach()?;
     let shells = b.shells()?;
     for side in Side::BOTH {
@@ -195,6 +250,11 @@ pub(crate) fn imprint(
             b.face(side, face.id(), &shells, budget, stop)?;
         }
     }
+    let pairs = ff
+        .sampled
+        .iter()
+        .map(|&(faces, owed)| (owed, b.near_pair(ff, faces)))
+        .collect();
     let mut cuts = b.cuts;
     cuts.sort_unstable();
     cuts.dedup();
@@ -211,8 +271,19 @@ pub(crate) fn imprint(
         .collect();
     sampled.sort_unstable();
     sampled.dedup();
+    let mut runs: Vec<EdgeId> = ff
+        .runs
+        .iter()
+        .filter_map(|k| b.edges.get(k))
+        .flatten()
+        .map(|p| p.edge)
+        .collect();
+    runs.sort_unstable();
+    runs.dedup();
     Ok(Imprint {
         sampled,
+        runs,
+        pairs,
         draft: b.draft,
         pieces: b.pieces,
         cuts,
@@ -245,6 +316,17 @@ fn stated_record(cert: Cert) -> Option<Arc<Recorded>> {
             basis: Basis::Certified(cert),
         })
     })
+}
+
+/// What a closed form proves of a curve the section stands within `near` of
+/// ([`scx_ssi::analytic::IntersectionCurve::near`]), by interval arithmetic.
+const fn near_cert(near: Length) -> Cert {
+    Cert {
+        claim: Claim::CurveToIntersection,
+        bound: near,
+        method: Method::Interval,
+        reads: Reads::NONE,
+    }
 }
 
 /// The origin an entity of `side` stands for in the draft's lineage.
@@ -289,6 +371,24 @@ struct Build<'a> {
 }
 
 impl Build<'_> {
+    /// The draft edges of the sections of `faces`, then of the two faces' boundary edges.
+    fn near_pair(&self, ff: &FaceFace, faces: [FaceId; 2]) -> Vec<EdgeId> {
+        let sections = ff.sections.iter().zip(&self.sections);
+        let mut out: Vec<EdgeId> = sections
+            .filter(|(s, _)| s.faces == faces)
+            .map(|(_, &e)| e)
+            .collect();
+        for (side, face) in Side::BOTH.into_iter().zip(faces) {
+            let Some(face) = self.ops.of(side).face(face) else {
+                continue;
+            };
+            let uses = face.loops().flat_map(scx_brep::Loop::uses);
+            let pieces = uses.filter_map(|u| self.edges.get(&(side, u.record().edge)));
+            out.extend(pieces.flatten().map(|p| p.edge));
+        }
+        out
+    }
+
     /// The draft vertex of each merged point, and a copy of each other vertex of `b`.
     fn vertices(&mut self, found: &Interference) -> Result<(), BooleanError> {
         let one = Side::B.operand();
@@ -571,7 +671,8 @@ impl Build<'_> {
             // distance from the true intersection, or from each surface where they touch; and each side's pcurve's from the curve on
             // its use, so that whatever reads the body (its mass, its checks) reads the
             // trim at its own accuracy. A curve taken by the pin's sampled span test (BO40)
-            // records its Sampled deviation on the edge instead.
+            // records its Sampled deviation on the edge instead, and a closed form's curve that
+            // answers a near pair its proved distance from the section (PF895).
             let mut geom = EdgeGeom::new(
                 EdgeShape::Curve {
                     curve: s.curve.clone(),
@@ -583,7 +684,9 @@ impl Build<'_> {
                 Some(r) => Some(Arc::clone(r)),
                 None => s
                     .stated
-                    .and_then(|st| stated_record(st.curve.cert(Reads::NONE))),
+                    .map(|st| st.curve.cert(Reads::NONE))
+                    .or_else(|| (s.near > Length::ZERO).then(|| near_cert(s.near)))
+                    .and_then(stated_record),
             };
             let e = self.draft.add_edge(geom).map_err(draft_defect)?;
             self.draft
@@ -725,7 +828,8 @@ impl Build<'_> {
     /// surface by more than its accuracy, and by no more than the coincidence of the two
     /// entities, meets the face there by the operands' own accuracies: how far it lies off is
     /// recorded as its accuracy (PF606) and the loops are written again. The distance is
-    /// certified, and no entity is matched by it.
+    /// certified, and no entity is matched by it. An edge is refused as off the face only
+    /// when that certified distance is past the coincidence (PF1022).
     fn write_loops<T>(
         &mut self,
         surface: &Surface,
@@ -745,28 +849,42 @@ impl Build<'_> {
                 return Err(loops_error(&e, operand, f));
             };
             let within = self.met(edge, operand, f);
-            if miss > within {
-                return Err(loops_error(&e, operand, f));
-            }
             let refused =
                 BooleanError::Unsupported(BooleanUnsupported::Pcurve { operand, face: f });
             if recorded.contains(&edge) {
-                return Err(refused);
+                return Err(if miss > within {
+                    loops_error(&e, operand, f)
+                } else {
+                    refused
+                });
             }
-            let Some(EdgeShape::Curve { curve, interval }) =
-                self.draft.edge(edge).map(|v| v.geometry().shape.clone())
-            else {
-                return Err(refused);
+            let gap = match self.draft.edge(edge).map(|v| v.geometry().shape.clone()) {
+                Some(EdgeShape::Curve { curve, interval }) => {
+                    let aim = Aim::Width(self.doc.resolution().zone().mm() / 64.0);
+                    match curve_surface_gap(&curve, &interval, surface, aim, budget, stop) {
+                        Ok(gap) => Some(gap),
+                        Err(GapError::Undecided {
+                            why: Short::Stopped,
+                            ..
+                        }) => return Err(BooleanError::Cancelled),
+                        Err(GapError::Undecided { reached, .. }) => Some(reached),
+                        Err(_) => None,
+                    }
+                }
+                _ => None,
             };
-            let aim = Aim::Width(self.doc.resolution().zone().mm() / 64.0);
-            let gap = match curve_surface_gap(&curve, &interval, surface, aim, budget, stop) {
-                Ok(gap) => gap,
-                Err(GapError::Undecided {
-                    why: Short::Stopped,
-                    ..
-                }) => return Err(BooleanError::Cancelled),
-                Err(GapError::Undecided { reached, .. }) => reached,
-                Err(_) => return Err(refused),
+            // The writer's `miss` is one sample, rounded: a few units in the last place past
+            // the coincidence it cannot tell which side the edge lies (`PF1022`: two straight
+            // edges a hair under one zone apart, run along each other by
+            // `faceface::line_on_line`, the one read 7.3e-16 past it off the other's face).
+            // The edge is off the face, a defect of the stage that put it there, only where
+            // its certified distance is past the coincidence too. Where that distance
+            // straddles it, the edge's bound is unproven, as for any gap past it below.
+            if miss > within && gap.is_none_or(|g| g.lower() > within) {
+                return Err(loops_error(&e, operand, f));
+            }
+            let Some(gap) = gap else {
+                return Err(refused);
             };
             if gap.upper().is_nan() || gap.upper() > within {
                 return Err(refused);
@@ -887,6 +1005,137 @@ impl Build<'_> {
             c.dedup();
         }
         Ok(())
+    }
+
+    /// Folds together two pieces of one operand's split edges that join the same two draft
+    /// vertices beside an uncut face of both, where one is straight and the other stays within
+    /// coincidence of it over its whole length (`PF991`): they are one edge, the straight
+    /// one, and the face between them is no face. A round's arc leaving a cap's line at a
+    /// tangent, both cut 1e-4 from the tangent point, leaves a cusp between the cuts at most
+    /// 1.7e-9 wide, which the pinch split would otherwise keep as a face of its own: one no
+    /// later operation can find a point inside of away from its rim. The bound is in closed
+    /// form ([`Build::within`]), and the reach is the two edges' coincidence. Pieces another
+    /// edge shares keep theirs.
+    fn alike(&mut self) -> Result<(), BooleanError> {
+        let mut by_ends: Vec<(Side, [VertexId; 2], EdgeId, usize)> = self
+            .edges
+            .iter()
+            .filter(|(_, ps)| ps.len() > 1)
+            .flat_map(|(&(side, e), ps)| {
+                ps.iter().enumerate().filter_map(move |(k, p)| {
+                    let mut v = p.ends;
+                    v.sort_unstable();
+                    (p.t.is_some() && v[0] != v[1] && !p.shared).then_some((side, v, e, k))
+                })
+            })
+            .collect();
+        by_ends.sort_unstable();
+        let pairs: Vec<_> = by_ends
+            .chunk_by(|p, q| p.0 == q.0 && p.1 == q.1)
+            .filter_map(|run| match *run {
+                [(side, _, e, k), (_, _, f, j)] if e != f => Some((side, (e, k), (f, j))),
+                _ => None,
+            })
+            .collect();
+        for (side, p, q) in pairs {
+            let body = self.ops.of(side);
+            let (Some(ep), Some(eq)) = (body.edge(p.0), body.edge(q.0)) else {
+                continue;
+            };
+            let beside = ep.fins().any(|x| {
+                !self.cut.contains_key(&(side, x.face)) && eq.fins().any(|y| y.face == x.face)
+            });
+            if !beside {
+                continue;
+            }
+            let straight = |e: scx_brep::Edge<'_>| {
+                matches!(
+                    e.shape(),
+                    EdgeShape::Curve {
+                        curve: Curve::Line(_),
+                        ..
+                    }
+                )
+            };
+            let (line, other) = if straight(ep) {
+                (p, q)
+            } else if straight(eq) {
+                (q, p)
+            } else {
+                continue;
+            };
+            let (Some(lp), Some(op)) = (self.piece(side, line), self.piece(side, other)) else {
+                continue;
+            };
+            let reach = self.ops.coincidence(
+                crate::geom::recorded(ep.accuracy()),
+                crate::geom::recorded(eq.accuracy()),
+            );
+            if !self.within(side, (line.0, lp), (other.0, op), reach) {
+                continue;
+            }
+            // The straight piece's draft edge runs from its start, or its end where it runs
+            // against its operand edge.
+            let [s0, s1] = lp.ends;
+            let start = if lp.reversed { s1 } else { s0 };
+            self.draft
+                .merge_edge(op.edge, lp.edge)
+                .ok_or(BooleanError::Defect(BooleanDefect::Draft))?;
+            if let Some(o) = self
+                .edges
+                .get_mut(&(side, other.0))
+                .and_then(|ps| ps.get_mut(other.1))
+            {
+                o.edge = lp.edge;
+                o.reversed = op.ends[0] != start;
+                o.shared = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// `side`'s piece `(edge, index)`.
+    fn piece(&self, side: Side, (edge, k): (EdgeId, usize)) -> Option<Piece> {
+        self.edges.get(&(side, edge))?.get(k).copied()
+    }
+
+    /// Whether every point of the piece `other` of `side` is within `reach` of the straight
+    /// piece `line`: bounded in closed form on `line`'s frame ([`distance_range`]: exact for a
+    /// line, a circle and an ellipse), by how far it stands off `line` across it and past its
+    /// ends along it.
+    fn within(
+        &self,
+        side: Side,
+        line: (EdgeId, Piece),
+        other: (EdgeId, Piece),
+        reach: f64,
+    ) -> bool {
+        let body = self.ops.of(side);
+        let curve = |e: EdgeId| match body.edge(e).map(scx_brep::Edge::shape) {
+            Some(EdgeShape::Curve { curve, .. }) => Some(curve),
+            _ => None,
+        };
+        let (Some(lc), Some(oc), Some(tl), Some(to)) =
+            (curve(line.0), curve(other.0), line.1.t, other.1.t)
+        else {
+            return false;
+        };
+        let a = lc.point(tl.min());
+        let Some((len, u)) = (lc.point(tl.max()) - a).length_and_unit() else {
+            return false;
+        };
+        let Ok([_, y, z]) = u.as_vec().make_unit_ortho_vectors(None) else {
+            return false;
+        };
+        let far = |n: Vec3| distance_range(oc, to, a, n);
+        let (Some(along), Some(h1), Some(h2)) = (far(u.as_vec()), far(y.as_vec()), far(z.as_vec()))
+        else {
+            return false;
+        };
+        let off = |(lo, hi): (f64, f64)| lo.abs().max(hi.abs());
+        let past = (-along.0).max(along.1 - len).max(0.0);
+        let (x, y) = (off(h1), off(h2));
+        x * x + y * y + past * past <= reach * reach
     }
 
     /// Records as an edge's accuracy how far its curve ends from a vertex, where that is
@@ -1057,10 +1306,27 @@ impl Build<'_> {
         let mut loops: Vec<Vec<(Piece, Sense, &EdgeUse)>> = Vec::with_capacity(rec.loops.len());
         let mut changed = side == Side::B;
         let mut shared = false;
+        // With no cut, each draft vertex a use's piece starts at, the operand edge, and
+        // whether the piece starts inside its edge (a cut point). Pieces of two edges starting
+        // at a cut point make a loop that passes it twice: a pinch. A seam's two uses pass
+        // their cut points twice by the one edge, and are no pinch.
+        let mut starts: Vec<(VertexId, EdgeId, bool)> = Vec::new();
         for l in &rec.loops {
             let mut out = Vec::with_capacity(l.uses.len());
             for u in &l.uses {
                 let ps = self.uses_of(side, u.edge, u.sense)?;
+                if cuts.is_empty() {
+                    for (k, (p, _)) in ps.iter().enumerate() {
+                        if p.t.is_some() {
+                            let from = if u.sense == Sense::Forward {
+                                p.ends[0]
+                            } else {
+                                p.ends[1]
+                            };
+                            starts.push((from, u.edge, k > 0));
+                        }
+                    }
+                }
                 changed |= ps.len() > 1 || ps.iter().any(|(p, _)| p.edge != u.edge);
                 shared |= ps.iter().any(|(p, _)| p.shared);
                 out.extend(ps.into_iter().map(|(p, s)| (p, s, u)));
@@ -1097,7 +1363,17 @@ impl Build<'_> {
                 }
             }
         }
-        let written: Vec<(Vec<LoopRecord>, bool)> = if cuts.is_empty() {
+        let mut pinches: BTreeSet<VertexId> = BTreeSet::new();
+        if starts.iter().any(|s| s.2) {
+            starts.sort_unstable();
+            for run in starts.chunk_by(|p, q| p.0 == q.0) {
+                let cut = run.iter().any(|s| s.2);
+                if cut && run.windows(2).any(|w| matches!(w, [p, q] if p.1 != q.1)) {
+                    pinches.extend(run.first().map(|s| s.0));
+                }
+            }
+        }
+        let written: Vec<(Vec<LoopRecord>, bool)> = if cuts.is_empty() && pinches.is_empty() {
             let lr = if shared {
                 let seq: Vec<Vec<(EdgeId, Sense)>> = loops
                     .iter()
@@ -1150,6 +1426,7 @@ impl Build<'_> {
                 view.surface(),
                 &boundary,
                 &cuts,
+                &pinches,
                 &poles,
                 &given,
                 operand,
@@ -1195,6 +1472,7 @@ impl Build<'_> {
         surface: &Surface,
         boundary: &[(EdgeId, Sense)],
         cuts: &[EdgeId],
+        pinches: &BTreeSet<VertexId>,
         poles: &BTreeMap<VertexId, (EdgeId, Sense)>,
         given: &[Given],
         operand: scx_brep::Operand,
@@ -1242,42 +1520,16 @@ impl Build<'_> {
                 halves.push(self.half(c, s).ok_or_else(trace_err)?);
             }
         }
-        let mut out: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
-        for (i, h) in halves.iter().enumerate() {
-            out.entry(h.from).or_default().push(i);
+        // The cycles. With no cut, a boundary that passes a cut point twice (a pinch: two of
+        // the face's edges meet within the zone there) is split at it by its own order, each
+        // part a cycle: the parts may cross at the pinch by up to the zone, where no angle
+        // orders them.
+        let cycles = if live.is_empty() && !pinches.is_empty() {
+            pinched_cycles(&halves, pinches)
+        } else {
+            self.walked_cycles(surface, &halves, poles, operand, f, budget, stop)?
         }
-        let mut normals: BTreeMap<VertexId, Vec3> = BTreeMap::new();
-        for &v in out.keys() {
-            let n = self.normal(surface, v, &halves, &out, budget, stop)?;
-            normals.insert(v, n);
-        }
-        // The cycles.
-        let mut used = vec![false; halves.len()];
-        let mut cycles: Vec<Vec<usize>> = Vec::new();
-        for start in 0..halves.len() {
-            if used.get(start).copied().unwrap_or(true) {
-                continue;
-            }
-            let mut cycle = Vec::new();
-            let mut h = start;
-            loop {
-                match used.get_mut(h) {
-                    Some(u) if !*u => *u = true,
-                    Some(_) if h == start => break,
-                    _ => return Err(trace_err()),
-                }
-                cycle.push(h);
-                let at = halves.get(h).ok_or_else(trace_err)?;
-                let cand = out.get(&at.to).ok_or_else(trace_err)?;
-                let n = normals.get(&at.to).copied().ok_or_else(trace_err)?;
-                h = next(&halves, h, cand, n, self.doc.resolution().zone().mm())
-                    .ok_or_else(trace_err)?;
-                if cycle.len() > halves.len() {
-                    return Err(trace_err());
-                }
-            }
-            cycles.push(cycle);
-        }
+        .ok_or_else(trace_err)?;
         // Each cycle in uv: its uses (a pole it passes gets the face's collapsed edge, a
         // pole it passes again a new one: [`pole_use`]).
         let mut seqs: Vec<Vec<(EdgeId, Sense)>> = Vec::with_capacity(cycles.len());
@@ -1398,6 +1650,161 @@ impl Build<'_> {
         Ok(pieces)
     }
 
+    /// The cycles of `halves`, walked from each unused one by the turn at each vertex
+    /// ([`next`], or [`fan_next`] where the surface has no normal); `None` where a walk does
+    /// not close.
+    #[expect(clippy::too_many_arguments, reason = "the face's read-only context")]
+    fn walked_cycles(
+        &self,
+        surface: &Surface,
+        halves: &[Half],
+        poles: &BTreeMap<VertexId, (EdgeId, Sense)>,
+        operand: scx_brep::Operand,
+        f: FaceId,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<Vec<Vec<usize>>>, BooleanError> {
+        let mut out: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+        for (i, h) in halves.iter().enumerate() {
+            out.entry(h.from).or_default().push(i);
+        }
+        let mut foot = |q: Point3| -> Result<Point2, BooleanError> {
+            budget.charge(1)?;
+            Ok(surface
+                .invert(q, None, None, budget, stop)
+                .map_err(|e| BooleanError::of_surface(e, operand, f))?
+                .into_foot()
+                .at)
+        };
+        // Each vertex's view: the surface's normal there, else (a pole of the face, a point
+        // where the surface has no normal) the order of its half-edges in uv.
+        let mut normals: BTreeMap<VertexId, Vec3> = BTreeMap::new();
+        let mut fans: BTreeMap<VertexId, Fan> = BTreeMap::new();
+        for (&v, leaving) in &out {
+            let p = self
+                .draft
+                .vertex(v)
+                .ok_or(BooleanError::Defect(BooleanDefect::Draft))?
+                .point();
+            let at = foot(p)?;
+            // At a pole of the face, only a normal proved over the whole pole line (a
+            // sphere's) orders the half-edges: the foot of a cone's apex has the normal along
+            // one generator.
+            let pole = poles.contains_key(&v);
+            let n = if pole {
+                pole_normal(surface, p)
+            } else {
+                surface
+                    .normal(at, [Approach::Above; 2])
+                    .map(UnitVec3::as_vec)
+            };
+            if let Some(n) = n {
+                normals.insert(v, n);
+                continue;
+            }
+            let first = leaving.first().and_then(|&h| halves.get(h));
+            let off = first.map(|h| foot(p + h.out_chord)).transpose()?;
+            fans.insert(v, Fan::new(surface, p, at, pole, off));
+        }
+        // Each half-edge's place in the fan at either end it has one: along its tangent and
+        // at its chord's end.
+        let mut lead: Vec<Option<[f64; 2]>> = vec![None; halves.len()];
+        let mut trail: Vec<Option<[f64; 2]>> = vec![None; halves.len()];
+        for (i, h) in halves.iter().enumerate() {
+            for (end, dir, chord, slot) in [
+                (h.from, h.out, h.out_chord, lead.get_mut(i)),
+                (h.to, h.back, h.back_chord, trail.get_mut(i)),
+            ] {
+                let (Some(fan), Some(slot)) = (fans.get(&end), slot) else {
+                    continue;
+                };
+                let tan = fan.place(foot(fan.point + dir * chord.length())?);
+                *slot = Some([tan, fan.place(foot(fan.point + chord)?)]);
+            }
+        }
+        // The cycles.
+        let zone = self.doc.resolution().zone().mm();
+        let mut used = vec![false; halves.len()];
+        let mut cycles: Vec<Vec<usize>> = Vec::new();
+        for start in 0..halves.len() {
+            if used.get(start).copied().unwrap_or(true) {
+                continue;
+            }
+            let mut cycle = Vec::new();
+            let mut h = start;
+            loop {
+                match used.get_mut(h) {
+                    Some(u) if !*u => *u = true,
+                    Some(_) if h == start => break,
+                    _ => return Ok(None),
+                }
+                cycle.push(h);
+                let Some(at) = halves.get(h) else {
+                    return Ok(None);
+                };
+                let Some(cand) = out.get(&at.to) else {
+                    return Ok(None);
+                };
+                let nh = match (normals.get(&at.to), fans.get(&at.to)) {
+                    (Some(&n), _) => next(halves, h, cand, n, zone, &|x, out, d| {
+                        self.chord_at(x, out, d)
+                    }),
+                    (None, Some(fan)) => fan_next(halves, h, cand, &lead, &trail, fan),
+                    (None, None) => None,
+                };
+                let Some(nh) = nh else {
+                    return Ok(None);
+                };
+                h = nh;
+                if cycle.len() > halves.len() {
+                    return Ok(None);
+                }
+            }
+            cycles.push(cycle);
+        }
+        Ok(Some(cycles))
+    }
+
+    /// From the end of half-edge `h` (its `from` when `out`, else its `to`) to the point of
+    /// it `d` away, along the half-edge: a chord of one common length for every half-edge at
+    /// a vertex, where [`next`]'s chords decide. `None` where the half-edge is not a curve or
+    /// its chord at [`CHORD`] is shorter than `d`.
+    fn chord_at(&self, h: &Half, out: bool, d: f64) -> Option<Vec3> {
+        let g = self.geometry(h.edge)?;
+        let EdgeShape::Curve { curve, interval } = &g.shape else {
+            return None;
+        };
+        let (s0, s1) = (interval.min(), interval.max());
+        let step = interval.length() * CHORD;
+        // Leaving the low end runs up the parameter, leaving the high end down.
+        let low = out == (h.sense == Sense::Forward);
+        let (a, b) = if low {
+            (s0, s0 + step)
+        } else {
+            (s1, s1 - step)
+        };
+        let p = curve.point(a);
+        let off = |t: f64| curve.point(t) - p;
+        if off(b).length() < d {
+            return None;
+        }
+        // The chord's length rises from 0 at the end to at least `d` at the CHORD point:
+        // bisect for `d`.
+        let (mut lo, mut hi) = (a, b);
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi {
+                break;
+            }
+            if off(mid).length() < d {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(off(hi))
+    }
+
     fn geometry(&self, e: EdgeId) -> Option<&EdgeGeom> {
         self.draft.edge(e).map(scx_brep::Edge::geometry)
     }
@@ -1451,41 +1858,6 @@ impl Build<'_> {
                 back_slack: l0,
             },
         })
-    }
-
-    /// The surface's normal at vertex `v` (`S_u x S_v`); where it has none (a cone's
-    /// apex), the normal a little along the first half-edge leaving `v`.
-    fn normal(
-        &self,
-        surface: &Surface,
-        v: VertexId,
-        halves: &[Half],
-        out: &BTreeMap<VertexId, Vec<usize>>,
-        budget: &mut Budget,
-        stop: &Stop,
-    ) -> Result<Vec3, BooleanError> {
-        let p = self
-            .draft
-            .vertex(v)
-            .ok_or(BooleanError::Defect(BooleanDefect::Draft))?
-            .point();
-        let near = out
-            .get(&v)
-            .and_then(|o| o.first())
-            .and_then(|&h| halves.get(h))
-            .map(|h| p + h.out_chord);
-        for q in core::iter::once(p).chain(near) {
-            budget.charge(1)?;
-            let uv = surface
-                .invert(q, None, None, budget, stop)
-                .map_err(|_| BooleanError::Defect(BooleanDefect::Draft))?
-                .into_foot()
-                .at;
-            if let Some(n) = surface.normal(uv, [Approach::Above; 2]) {
-                return Ok(n.as_vec());
-            }
-        }
-        Err(BooleanError::Defect(BooleanDefect::Draft))
     }
 }
 
@@ -1708,6 +2080,49 @@ fn lens_touch(angle: f64, a: Option<f64>, b: Option<f64>, zone: f64) -> bool {
     !turn_tie(a, b) && angle * angle <= 2.0 * zone * (a - b).abs()
 }
 
+/// The cycles of a boundary with no cut, `halves` in its loops' order, split at each of
+/// `pinches` it passes twice: from the second pass back to the first is a cycle of its own.
+/// `None` where the halves do not chain into closed loops.
+fn pinched_cycles(halves: &[Half], pinches: &BTreeSet<VertexId>) -> Option<Vec<Vec<usize>>> {
+    let mut cycles = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+    for (i, h) in halves.iter().enumerate() {
+        if let Some(&last) = path.last()
+            && halves.get(last)?.to != h.from
+        {
+            return None;
+        }
+        path.push(i);
+        let first = halves.get(*path.first()?)?.from;
+        if h.to == first {
+            cycles.push(core::mem::take(&mut path));
+            continue;
+        }
+        if pinches.contains(&h.to) {
+            let mut k = None;
+            for (j, &q) in path.iter().enumerate().skip(1) {
+                if halves.get(q)?.from == h.to {
+                    k = Some(j);
+                    break;
+                }
+            }
+            if let Some(k) = k {
+                cycles.push(path.split_off(k));
+            }
+        }
+    }
+    // A part that runs out along one edge and back (two pieces folded into one,
+    // [`Build::alike`]) bounds nothing.
+    cycles.retain(|c| {
+        !matches!(c.as_slice(), [p, q] if halves.get(*p).zip(halves.get(*q)).is_some_and(|(x, y)| x.edge == y.edge && x.sense != y.sense))
+    });
+    path.is_empty().then_some(cycles)
+}
+
+/// The best candidate so far in [`next`]: its index, angle, curvature (if defined), chord
+/// angle (once a tie has asked for it) and slack.
+type Best = (usize, f64, Option<f64>, Option<f64>, f64);
+
 /// The half-edge after `h` among `cand` (leaving `h`'s end), about the normal `n` there:
 /// the first clockwise from the way back, its twin only when it is the only one.
 ///
@@ -1720,23 +2135,48 @@ fn lens_touch(angle: f64, a: Option<f64>, b: Option<f64>, zone: f64) -> bool {
 /// way back the candidate leaves. Only where the curvatures tie too, or one is not to be
 /// trusted (a cusp, a curve leaving along `n`, a NURBS curve's), do the chords decide. A
 /// chord over a fixed fraction of each half-edge cannot order two tangent arcs alone: two
-/// circles' arcs of equal sweep have chords at equal angles whatever their radii.
-fn next(halves: &[Half], h: usize, cand: &[usize], n: Vec3, zone: f64) -> Option<usize> {
+/// circles' arcs of equal sweep have chords at equal angles whatever their radii. So the
+/// chords run one common length `d` from the vertex (`chord_at`; the shortest of the
+/// half-edges' [`CHORD`] chords there): two curves in second-order contact (a G2 round
+/// leaving its body's rim) part by their third-order terms at a common distance, while
+/// chords over each half-edge's own fraction differ by the curvature times the difference
+/// of the lengths, and so would order them by length.
+fn next(
+    halves: &[Half],
+    h: usize,
+    cand: &[usize],
+    n: Vec3,
+    zone: f64,
+    chord_at: &dyn Fn(&Half, bool, f64) -> Option<Vec3>,
+) -> Option<usize> {
     let at = halves.get(h)?;
     let twin = |c: &Half| c.edge == at.edge && c.sense != at.sense;
+    let d = cand
+        .iter()
+        .filter_map(|&c| halves.get(c))
+        .filter(|x| !twin(x))
+        .map(|x| x.out_chord.length())
+        .fold(at.back_chord.length(), f64::min);
+    // The chords cost a search each: found only where a tie asks for them.
+    let back_chord = core::cell::OnceCell::new();
+    let chord_of = |x: &Half| {
+        let back = *back_chord.get_or_init(|| chord_at(at, false, d).unwrap_or(at.back_chord));
+        let out = chord_at(x, true, d).unwrap_or(x.out_chord);
+        clockwise(n, back, out).unwrap_or(TAU)
+    };
     // A direction with slack has no trustworthy curvature either.
     let back_turn = (at.back_slack == 0.0)
         .then(|| turn(n, at.back_jet))
         .flatten();
     // The candidate, its angle, its curvature (if defined), its chord angle and its slack.
-    let mut best: Option<(usize, f64, Option<f64>, f64, f64)> = None;
+    let mut best: Option<Best> = None;
     for &c in cand {
         let x = halves.get(c)?;
         if twin(x) {
             continue;
         }
         let tan = clockwise(n, at.back, x.out).unwrap_or(TAU);
-        let chord = clockwise(n, at.back_chord, x.out_chord).unwrap_or(TAU);
+        let mut chord = None;
         let out_turn = (x.out_slack == 0.0).then(|| turn(n, x.out_jet)).flatten();
         let tie = TIE + at.back_slack + x.out_slack;
         // Along the way back, the tangent decides nothing: the sign of `k_back - k_out`
@@ -1748,7 +2188,7 @@ fn next(halves: &[Half], h: usize, cand: &[usize], n: Vec3, zone: f64) -> Option
             match back_turn.zip(out_turn) {
                 Some((b, o)) if !turn_tie(b, o) && b > o => 0.0,
                 Some((b, o)) if !turn_tie(b, o) => TAU,
-                _ => chord,
+                _ => *chord.insert(chord_of(x)),
             }
         } else {
             tan
@@ -1757,13 +2197,22 @@ fn next(halves: &[Half], h: usize, cand: &[usize], n: Vec3, zone: f64) -> Option
         // its clockwise angle.
         let better = match best {
             None => true,
-            Some((_, bt, bo, bc, bs))
+            Some((bi, bt, bo, bc, bs))
                 if (tan - bt).abs() < TIE + x.out_slack + bs
                     || lens_touch(tan - bt, out_turn, bo, zone) =>
             {
                 match (out_turn, bo) {
                     (Some(o), Some(bo)) if !turn_tie(o, bo) => o > bo,
-                    _ => chord < bc,
+                    _ => {
+                        let bc = match bc {
+                            Some(v) => v,
+                            None => chord_of(halves.get(bi)?),
+                        };
+                        if let Some((_, _, _, slot, _)) = best.as_mut() {
+                            *slot = Some(bc);
+                        }
+                        *chord.get_or_insert_with(|| chord_of(x)) < bc
+                    }
                 }
             }
             Some((_, bt, _, _, _)) => tan < bt,
@@ -1779,25 +2228,176 @@ fn next(halves: &[Half], h: usize, cand: &[usize], n: Vec3, zone: f64) -> Option
     })
 }
 
-/// A loop's `samples` per use in uv, in its own direction.
-pub(crate) fn ring_of(lp: &LoopRecord, samples: usize) -> Vec<Point2> {
-    let mut out = Vec::with_capacity(lp.uses.len() * samples);
-    for u in &lp.uses {
-        match &u.geom {
-            UseGeom::Pcurve { curve, interval } => {
-                for k in 0..samples {
-                    let f = k as f64 / samples as f64;
-                    let t = match u.sense {
-                        Sense::Forward => interval.min() + f * interval.length(),
-                        Sense::Reversed => interval.max() - f * interval.length(),
-                    };
-                    out.push(curve.point(t));
-                }
+/// The normal at the surface's pole line nearest `p`, where one cone is proved to hold the
+/// normal along the whole line ([`Surface::normal_cone_over`]): its axis. `None` where the
+/// surface lists no pole line or the line has no proved normal (a cone's apex).
+fn pole_normal(surface: &Surface, p: Point3) -> Option<Vec3> {
+    let line = surface
+        .pole_lines()
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| (a.point - p).length().total_cmp(&(b.point - p).length()))?;
+    let u = surface.domain().u.working(Clamp::Sample);
+    let uv = Extent2d::from_intervals(u, Extent1d::point(line.v)?);
+    let (axis, _) = surface.normal_cone_over(uv)?;
+    axis.normalized().map(UnitVec3::as_vec)
+}
+
+/// How the half-edges round a vertex where the surface has no normal are ordered: by where
+/// each lies in uv, as the pin's uv sector orders them (`vertexuse::compute_uv_sector`).
+///
+/// At a pole of the face (a collapsed iso line: a cone's apex) each half-edge leaves the
+/// pole line at its own place along it, the parameter that runs along the line; the pin
+/// steps each edge's uv point onto the pole line along its tangent
+/// (`find_degen_param_for_direction`), and here each half-edge is placed by the foot of a
+/// point along its tangent. No view along one normal orders them: a cone steeper than 45
+/// degrees folds along any one generator's normal. Elsewhere (a point the chart passes
+/// regularly but where the surface has no normal) they are ordered by their angle about the
+/// vertex's uv point.
+#[derive(Debug, Clone, Copy)]
+struct Fan {
+    /// The vertex.
+    point: Point3,
+    /// The vertex's uv point.
+    at: Point2,
+    /// The parameter that places a half-edge: `Some(0)` u (a pole line at constant v),
+    /// `Some(1)` v, `None` the angle about `at`.
+    along: Option<usize>,
+    /// `1` where the place grows clockwise about the normal `S_u x S_v`, `-1` where it
+    /// shrinks.
+    sign: f64,
+    /// The period of the place, if it wraps.
+    period: Option<f64>,
+    /// The periods of u and v, to bring a point across a seam beside `at`.
+    seams: [Option<f64>; 2],
+}
+
+impl Fan {
+    /// The fan at `point`, whose uv point is `at`, at a pole of the face (`pole`) or
+    /// elsewhere, `off` the uv point of some point a little along a half-edge leaving it.
+    fn new(surface: &Surface, point: Point3, at: Point2, pole: bool, off: Option<Point2>) -> Self {
+        let domain = surface.domain();
+        let seams = [domain.u.period(), domain.v.period()];
+        let mut fan = Self {
+            point,
+            at,
+            along: None,
+            // The angle grows counter-clockwise in uv, so about `S_u x S_v`.
+            sign: -1.0,
+            period: Some(TAU),
+            seams,
+        };
+        if !pole {
+            return fan;
+        }
+        // The pole line runs along the parameter whose partial vanishes there. Near it, a
+        // point stands off the line along the other partial, `S_r` times its step `dr`, so
+        // the place grows about the normal as `(S_r dr) x S_along` does: for u along,
+        // `S_v x S_u` is the normal reversed, clockwise for `dv > 0`; for v along,
+        // `S_u x S_v` is the normal, counter-clockwise for `du > 0`.
+        let j = surface.jet::<1>(at, [Approach::Above; 2]);
+        let size = |i: usize, k: usize| j.get(i, k).map_or(0.0, Vec3::length);
+        let along_u = size(1, 0) <= size(0, 1);
+        let step = off.map(|q| {
+            let q = fan.beside(q);
+            if along_u { q.y - at.y } else { q.x - at.x }
+        });
+        fan.along = Some(usize::from(!along_u));
+        fan.period = if along_u { seams[0] } else { seams[1] };
+        fan.sign = match (along_u, step.is_some_and(|d| d > 0.0)) {
+            (true, true) | (false, false) => 1.0,
+            (true, false) | (false, true) => -1.0,
+        };
+        fan
+    }
+
+    /// `q`, moved by whole periods to lie beside `at` across any seam.
+    fn beside(&self, q: Point2) -> Point2 {
+        let near = |x: f64, to: f64, period: Option<f64>| match period {
+            Some(p) if p > 0.0 => x - p * ((x - to) / p).round(),
+            _ => x,
+        };
+        let [pu, pv] = self.seams;
+        Point2::new(near(q.x, self.at.x, pu), near(q.y, self.at.y, pv))
+    }
+
+    /// The place of the uv point `q` in the fan.
+    fn place(&self, q: Point2) -> f64 {
+        match self.along {
+            Some(0) => q.x,
+            Some(_) => q.y,
+            None => {
+                let q = self.beside(q);
+                atan2(q.y - self.at.y, q.x - self.at.x)
             }
-            UseGeom::Point(p) => out.push(*p),
         }
     }
-    out
+
+    /// How far clockwise place `a` lies from place `b`, as a key that sorts the nearest
+    /// first: within one period where the place wraps, else the places after `b` before
+    /// those at or before it.
+    fn key(&self, a: f64, b: f64) -> FanKey {
+        let d = self.sign * (a - b);
+        match self.period {
+            Some(p) => {
+                let r = d.rem_euclid(p);
+                (false, if r > 0.0 { r } else { p })
+            }
+            None => (d <= 0.0, d),
+        }
+    }
+}
+
+/// How far clockwise one place lies from another in a fan ([`Fan::key`]): whether it
+/// wraps past the other, then the distance.
+type FanKey = (bool, f64);
+
+/// The half-edge after `h` among `cand` (leaving `h`'s end) at a vertex with fan `fan`:
+/// the first clockwise from the way back by its place, its twin only when it is the only
+/// one. `lead` and `trail` hold each half-edge's places at its start and end, along its
+/// tangent and at its chord's end. Directions that tie (closer than [`TIE`] plus their
+/// [`slack`]s, as [`next`] ties them) are ordered by their chords' places.
+fn fan_next(
+    halves: &[Half],
+    h: usize,
+    cand: &[usize],
+    lead: &[Option<[f64; 2]>],
+    trail: &[Option<[f64; 2]>],
+    fan: &Fan,
+) -> Option<usize> {
+    let at = halves.get(h)?;
+    let [b_tan, b_chord] = (*trail.get(h)?)?;
+    let twin = |c: &Half| c.edge == at.edge && c.sense != at.sense;
+    let angle = |a: Vec3, b: Vec3| atan2(a.cross(b).length(), a.dot(b));
+    // The candidate, its key, its chord's key, its direction and its slack.
+    let mut best: Option<(usize, FanKey, FanKey, Vec3, f64)> = None;
+    for &c in cand {
+        let x = halves.get(c)?;
+        if twin(x) {
+            continue;
+        }
+        let [x_tan, x_chord] = (*lead.get(c)?)?;
+        let chord = fan.key(x_chord, b_chord);
+        // Along the way back, the tangent decides nothing: the chord does.
+        let tan = if angle(at.back, x.out) < TIE + at.back_slack + x.out_slack {
+            chord
+        } else {
+            fan.key(x_tan, b_tan)
+        };
+        let better = match best {
+            None => true,
+            Some((_, _, bc, bo, bs)) if angle(bo, x.out) < TIE + bs + x.out_slack => chord < bc,
+            Some((_, bt, ..)) => tan < bt,
+        };
+        if better {
+            best = Some((c, tan, chord, x.out, x.out_slack));
+        }
+    }
+    best.map(|(c, ..)| c).or_else(|| {
+        cand.iter()
+            .copied()
+            .find(|&c| halves.get(c).is_some_and(twin))
+    })
 }
 
 /// Points on `lp`'s exact pcurves in uv: each use's middle, then its quarters, so a test

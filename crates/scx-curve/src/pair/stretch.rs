@@ -1,0 +1,420 @@
+// Written for solidcorex. Apache-2.0.
+
+//! Stretches of answers of [`Curve::pair_zeros`](crate::Curve::pair_zeros): two curves with
+//! a line of answers (parallel stretches, concentric circles in one plane) are answered as
+//! the stretch the pin's `RangeOfValues` gives, not by running out of the budget.
+//!
+//! A pair of ranges the Krawczyk test cannot settle, whose Jacobian may be singular there, is
+//! tested as a stretch: one curve's parameter `u` runs over its range, the other's `v` over
+//! its range widened by the width of `u`'s (within the same limits as the widening of a
+//! small pair). It is a stretch where
+//!
+//! - the derivative of one equation (the held one) by `v` is of one sign over the box, and
+//!   the held equation is of opposite signs at the two ends of `v`'s range all along `u`:
+//!   for each `u` it holds at exactly one `v(u)`, and every answer in the box is on that
+//!   curve;
+//! - the other equation along the curve, `g(u_m, v(u_m)) + (g_u + g_v v′) (u − u_m)` with
+//!   `v′ = −h_u / h_v` over the box and `v(u_m)` enclosed by interval Newton, is within the
+//!   tolerance times the equation's scale: the lengths of the tangents for `Normal` (so the
+//!   tolerance is a length: the gap along a tangent), `|B′|` and `|W| + d` for `AtDistance`,
+//!   `|A′||N||B′|` (a sine) and `|along × N|` for `Directed`, `|A′||N|` and `|B′||N|` for
+//!   `Tangent` (the gap off each tangent seen along the view), `|N|(r_A + r_B)` and
+//!   `|N|²r_A|A′||B′|` for `Pivot`, `r` the distance from the axis (a radius gap, and the
+//!   radius times the sine between the tangents' angles to the radii).
+//!
+//! That bound closes as the square of the box. Where it is too wide, the other equation is
+//! bounded to second order, `g(u_m, v(u_m)) + g′(u_m)(u − u_m) + ½ g″ (u − u_m)²`, with the
+//! slope `g′` at the middle's enclosed `v` and the second derivative along the curve over the
+//! box (`k_uu + 2k_uv v′ + k_vv v′² + k_v v″`, `v″` from the held equation's second
+//! derivatives): on a stretch `g′` and `g″` are nought, so this bound closes as the cube of
+//! the box and the pieces are about `∛tol` long rather than `√tol`. Pieces that meet are
+//! joined, and small unproved pairs touching a stretch are its ends.
+
+use std::cmp::Ordering;
+
+use scx_num::interval::Ivl;
+use scx_num::jet::CurveJet;
+use scx_num::vector3d::Point3;
+
+use super::diff::{self, Dual2, derivs3};
+use super::{
+    POLISH_STEPS, PairEquations, PairZero, Seen, Sys, cross, dot, extents, holds_zero, ivl3, meet,
+    pt, square, square_pair, sub, sum_sq, vc,
+};
+
+/// A stretch proved in one box.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Piece {
+    /// Whether `s` runs (and `t` is the function of it), or `t`.
+    by_s: bool,
+    /// Its ends, `(s, t)`, `from` at the low end of the running parameter.
+    from: [f64; 2],
+    to: [f64; 2],
+    /// The box it lies in.
+    within: [[f64; 2]; 2],
+}
+
+impl Sys<'_> {
+    /// Each equation's scale, enclosed (module docs).
+    fn scales(&self, a: &CurveJet<2, Ivl>, b: &CurveJet<2, Ivl>) -> [Ivl; 2] {
+        let len = |v: [Ivl; 3]| {
+            let r = sum_sq(v).sqrt();
+            Ivl::outward_ulp(r.lo, r.hi)
+        };
+        let (a1, b1) = (len(vc(a.d[0])), len(vc(b.d[0])));
+        match self.equations {
+            PairEquations::Normal(Seen::Whole) => [a1, b1],
+            PairEquations::Normal(Seen::Along(v)) => {
+                let n = ivl3(v);
+                let nn = dot(n, n);
+                [nn.mul_ulp(a1), nn.mul_ulp(b1)]
+            }
+            PairEquations::AtDistance(d) => {
+                [b1, len(sub(pt(a.point), pt(b.point))).add_ulp(Ivl::from(d))]
+            }
+            PairEquations::Directed { normal, along } => [
+                a1.mul_ulp(len(ivl3(normal))).mul_ulp(b1),
+                len(ivl3(along.cross(normal))),
+            ],
+            PairEquations::Tangent { view } => {
+                let n = len(ivl3(view));
+                [a1.mul_ulp(n), b1.mul_ulp(n)]
+            }
+            PairEquations::Pivot { view, pivot } => {
+                // `|N × R| = |N|·r`, r the distance from the axis.
+                let nv = ivl3(view);
+                let (n, c) = (len(nv), ivl3(pivot - Point3::ORIGIN));
+                let off = |p: Point3<Ivl>| len(cross(sub(pt(p), c), nv));
+                let (ra, rb) = (off(a.point), off(b.point));
+                [
+                    n.mul_ulp(ra.add_ulp(rb)),
+                    n.mul_ulp(n).mul_ulp(ra).mul_ulp(a1).mul_ulp(b1),
+                ]
+            }
+            PairEquations::Crossing { view } => {
+                let (u, v) = square_pair(view);
+                [len(ivl3(u)), len(ivl3(v))]
+            }
+            PairEquations::Sighted { eye, normal } => {
+                // a move of B across the ray turns the cross by |A − E| per unit, of A by
+                // |B − E|
+                let (u, v) = square_pair(normal);
+                let e = ivl3(eye - Point3::ORIGIN);
+                let r = len(sub(pt(a.point), e)).add_ulp(len(sub(pt(b.point), e)));
+                [r.mul_ulp(len(ivl3(u))), r.mul_ulp(len(ivl3(v)))]
+            }
+            PairEquations::Turned { point, axis } => {
+                let nv = ivl3(axis);
+                let (n, c) = (len(nv), ivl3(point - Point3::ORIGIN));
+                let off = |p: Point3<Ivl>| len(cross(sub(pt(p), c), nv));
+                let (ra, rb) = (off(a.point), off(b.point));
+                // |N × R|² = |N|² r²: |N|² (r_A + r_B) per unit of r_A − r_B
+                [n, n.mul_ulp(n).mul_ulp(ra.add_ulp(rb))]
+            }
+        }
+    }
+
+    /// The second derivative along the curve `h = 0` of the other equation `k` over `ranges`,
+    /// `u` running (`s` where `by_s`) and `h` the first equation where `first`:
+    /// `k_uu + 2k_uv v′ + k_vv v′² + k_v v″`, with `v′ = −h_u / h_v` and
+    /// `v″ = −(h_uu + 2h_uv v′ + h_vv v′²) / h_v`.
+    fn curvature(&self, ranges: [[f64; 2]; 2], by_s: bool, first: bool) -> Ivl {
+        let [[a0, a1], [b0, b1]] = ranges;
+        let [a, b] = self.curves;
+        let ja = a.enclose_derivs_over::<3>(Ivl::new(a0, a1));
+        let jb = b.enclose_derivs_over::<3>(Ivl::new(b0, b1));
+        let [g0, g1] = diff::equations::<Dual2>(self.equations, &derivs3(&ja), &derivs3(&jb));
+        let (h, k) = if first { (g0, g1) } else { (g1, g0) };
+        let parts = |g: Dual2| {
+            if by_s {
+                (g.d.s, g.d.t, g.ss, g.st, g.tt)
+            } else {
+                (g.d.t, g.d.s, g.tt, g.st, g.ss)
+            }
+        };
+        let (hu, hv, huu, huv, hvv) = parts(h);
+        let (_, kv, kuu, kuv, kvv) = parts(k);
+        let vp = hu.div_ulp(hv).times_point(-1.0);
+        let vp2 = square(vp);
+        let vpp = huu
+            .add_ulp(huv.mul_ulp(vp).times_point(2.0))
+            .add_ulp(hvv.mul_ulp(vp2))
+            .div_ulp(hv)
+            .times_point(-1.0);
+        kuu.add_ulp(kuv.mul_ulp(vp).times_point(2.0))
+            .add_ulp(kvv.mul_ulp(vp2))
+            .add_ulp(kv.mul_ulp(vpp))
+    }
+
+    /// The jets of the two curves over `ranges` (a point where a range is one).
+    fn jets(&self, ranges: [[f64; 2]; 2]) -> (CurveJet<2, Ivl>, CurveJet<2, Ivl>) {
+        let [[a0, a1], [b0, b1]] = ranges;
+        let [a, b] = self.curves;
+        (
+            a.enclose_derivs_over::<2>(Ivl::new(a0, a1)),
+            b.enclose_derivs_over::<2>(Ivl::new(b0, b1)),
+        )
+    }
+}
+
+/// `(held, other)` of a pair: the first first where `first`.
+const fn pick(x: [Ivl; 2], first: bool) -> (Ivl, Ivl) {
+    let [x0, x1] = x;
+    if first { (x0, x1) } else { (x1, x0) }
+}
+
+/// The stretch in `ranges`, if one is proved there (module docs).
+pub(super) fn stretch(
+    sys: &Sys<'_>,
+    ranges: [[f64; 2]; 2],
+    limits: [[f64; 2]; 2],
+    tol: f64,
+) -> Option<Piece> {
+    let (ja, jb) = sys.jets(ranges);
+    let (_, [[j00, j01], [j10, j11]]) = sys.equations(&ja, &jb);
+    // a regular Jacobian leaves the box to the Krawczyk test
+    if !holds_zero(j00.mul_ulp(j11).sub_ulp(j01.mul_ulp(j10))) {
+        return None;
+    }
+    [(true, true), (true, false), (false, true), (false, false)]
+        .into_iter()
+        .find_map(|(by_s, first)| along(sys, ranges, limits, tol, by_s, first))
+}
+
+fn along(
+    sys: &Sys<'_>,
+    ranges: [[f64; 2]; 2],
+    limits: [[f64; 2]; 2],
+    tol: f64,
+    by_s: bool,
+    first: bool,
+) -> Option<Piece> {
+    let [rs, rt] = ranges;
+    let [ls, lt] = limits;
+    let (u, v, lv) = if by_s { (rs, rt, lt) } else { (rt, rs, ls) };
+    let place = |uu: [f64; 2], vv: [f64; 2]| if by_s { [uu, vv] } else { [vv, uu] };
+    let w = u[1] - u[0];
+    let vw = [(v[0] - w).max(lv[0]), (v[1] + w).min(lv[1])];
+    let boxed = place(u, vw);
+    // the equations' values, derivatives by u and by v, held first
+    let at = |r: [[f64; 2]; 2]| {
+        let (ja, jb) = sys.jets(r);
+        let (e, [[j00, j01], [j10, j11]]) = sys.equations(&ja, &jb);
+        let (du, dv) = if by_s {
+            ([j00, j10], [j01, j11])
+        } else {
+            ([j01, j11], [j00, j10])
+        };
+        (
+            pick(e, first),
+            pick(du, first),
+            pick(dv, first),
+            sys.scales(&ja, &jb),
+        )
+    };
+    let (_, (hu, ku), (hv, kv), scales) = at(boxed);
+    if holds_zero(hv) {
+        return None;
+    }
+    let ((low, _), ..) = at(place(u, [vw[0], vw[0]]));
+    let ((high, _), ..) = at(place(u, [vw[1], vw[1]]));
+    let opposite = (low.lo > 0.0 && high.hi < 0.0) || (low.hi < 0.0 && high.lo > 0.0);
+    if !opposite {
+        return None;
+    }
+    // v at the middle of u, enclosed by interval Newton on the held equation
+    let um = u[0] + (u[1] - u[0]) / 2.0;
+    let mut vi = vw;
+    for _ in 0..POLISH_STEPS {
+        let c = vi[0] + (vi[1] - vi[0]) / 2.0;
+        let ((value, _), ..) = at(place([um, um], [c, c]));
+        let (_, _, (slope, _), _) = at(place([um, um], vi));
+        let n = Ivl::from(c).sub_ulp(value.div_ulp(slope));
+        let next = [n.lo.max(vi[0]), n.hi.min(vi[1])];
+        if matches!(
+            next[0].partial_cmp(&next[1]),
+            None | Some(Ordering::Greater)
+        ) {
+            return None;
+        }
+        if next == vi {
+            break;
+        }
+        vi = next;
+    }
+    let ((_, other), ..) = at(place([um, um], vi));
+    // along the curve: d(other)/du = k_u + k_v v′, v′ = −h_u / h_v
+    let total = ku.sub_ulp(kv.mul_ulp(hu.div_ulp(hv)));
+    let du = Ivl::new(u[0], u[1]).sub_ulp(Ivl::from(um));
+    let bound = other.add_ulp(total.mul_ulp(du));
+    let (_, scale) = pick(scales, first);
+    let allowed = Ivl::from(tol).mul_ulp(Ivl::from(scale.lo)).lo;
+    let within = |b: Ivl| scale.lo > 0.0 && b.lo >= -allowed && b.hi <= allowed;
+    if !within(bound) {
+        // to second order: the slope at the middle and the curvature along the curve over
+        // the box, so the bound closes as the cube of the box
+        let (_, (hum, kum), (hvm, kvm), _) = at(place([um, um], vi));
+        let slope = kum.sub_ulp(kvm.mul_ulp(hum.div_ulp(hvm)));
+        let taylor = other.add_ulp(slope.mul_ulp(du)).add_ulp(
+            sys.curvature(boxed, by_s, first)
+                .mul_ulp(square(du))
+                .times_point(0.5),
+        );
+        if !within(meet(bound, taylor)) {
+            return None;
+        }
+    }
+    // the ends: Newton on the held equation from the middle's v, kept in the box
+    let end = |uu: f64| {
+        let mut vv = vi[0] + (vi[1] - vi[0]) / 2.0;
+        for _ in 0..POLISH_STEPS {
+            let ((value, _), _, (slope, _), _) = at(place([uu, uu], [vv, vv]));
+            let (g, d) = (value.mid(), slope.mid());
+            if !(d.is_finite() && d != 0.0) {
+                break;
+            }
+            let next = (vv - g / d).clamp(vw[0], vw[1]);
+            if next == vv || next.is_nan() {
+                break;
+            }
+            vv = next;
+        }
+        let [[s, _], [t, _]] = place([uu, uu], [vv, vv]);
+        [s, t]
+    };
+    Some(Piece {
+        by_s,
+        from: end(u[0]),
+        to: end(u[1]),
+        within: boxed,
+    })
+}
+
+/// The pieces joined where they connect, each group one stretch, and the small unproved pairs
+/// `near` holding a stretch's end taken as its ends; the rest of `near` as they are.
+pub(super) fn settle(mut pieces: Vec<Piece>, near: Vec<PairZero>) -> Vec<PairZero> {
+    // a small pair on a piece's curve is part of it
+    let near: Vec<PairZero> = near
+        .into_iter()
+        .filter(|z| !pieces.iter().any(|p| across(p, z)))
+        .collect();
+    // union-find over the pieces, swept in order of `s` so only pieces whose `s` ranges
+    // overlap are compared
+    pieces.sort_by(|p, q| p.within[0][0].total_cmp(&q.within[0][0]));
+    let mut root: Vec<usize> = (0..pieces.len()).collect();
+    let find = |root: &mut Vec<usize>, mut i: usize| {
+        while let Some(&r) = root.get(i) {
+            if r == i {
+                break;
+            }
+            let up = root.get(r).copied().unwrap_or(r);
+            if let Some(slot) = root.get_mut(i) {
+                *slot = up;
+            }
+            i = r;
+        }
+        i
+    };
+    let mut active: Vec<usize> = Vec::new();
+    for (i, p) in pieces.iter().enumerate() {
+        active.retain(|&j| {
+            pieces
+                .get(j)
+                .is_some_and(|q| q.within[0][1] >= p.within[0][0])
+        });
+        for &j in &active {
+            if pieces.get(j).is_some_and(|q| connected(p, q)) {
+                let (ri, rj) = (find(&mut root, i), find(&mut root, j));
+                if let Some(slot) = root.get_mut(ri) {
+                    *slot = rj;
+                }
+            }
+        }
+        active.push(i);
+    }
+    let mut stretches: Vec<(usize, Piece)> = Vec::new();
+    for (i, p) in pieces.iter().enumerate() {
+        let r = find(&mut root, i);
+        match stretches.iter_mut().find(|(k, _)| *k == r) {
+            Some((_, group)) => {
+                *group = join(*group, p.from, p.within);
+                *group = join(*group, p.to, p.within);
+            }
+            None => stretches.push((r, *p)),
+        }
+    }
+    let mut stretches: Vec<Piece> = stretches.into_iter().map(|(_, p)| p).collect();
+    let mut out = Vec::new();
+    for z in near {
+        let r = z.within.map(|e| [e.min(), e.max()]);
+        // a small pair holding a stretch's end continues it
+        let holds = |x: [f64; 2]| {
+            let [[s0, s1], [t0, t1]] = r;
+            s0 <= x[0] && x[0] <= s1 && t0 <= x[1] && x[1] <= t1
+        };
+        match stretches.iter_mut().find(|p| holds(p.from) || holds(p.to)) {
+            Some(p) => *p = join(*p, z.at, r),
+            None => out.push(z),
+        }
+    }
+    for p in stretches {
+        let [[a0, a1], [b0, b1]] = p.within;
+        if let Some(within) = extents([[a0, a1], [b0, b1]]) {
+            out.push(PairZero {
+                at: p.from,
+                within,
+                proved: true,
+                to: Some(p.to),
+            });
+        }
+    }
+    out
+}
+
+/// Whether an end of either piece lies on the other's curve: within its box along the
+/// running parameter and strictly inside it across, where the held equation has one zero
+/// for each value of the running parameter (and none at the box's ends across).
+fn connected(p: &Piece, q: &Piece) -> bool {
+    on(p, q.from) || on(p, q.to) || on(q, p.from) || on(q, p.to)
+}
+
+/// Whether the small pair `z` meets `p`'s box along the running parameter and its middle
+/// lies strictly inside it across.
+fn across(p: &Piece, z: &PairZero) -> bool {
+    let [[s0, s1], [t0, t1]] = p.within;
+    let [zs, zt] = z.within;
+    let [s, t] = z.at;
+    if p.by_s {
+        zs.min() <= s1 && s0 <= zs.max() && t0 < t && t < t1
+    } else {
+        zt.min() <= t1 && t0 <= zt.max() && s0 < s && s < s1
+    }
+}
+
+/// Whether `x` lies within `p`'s box along the running parameter and strictly inside it
+/// across.
+fn on(p: &Piece, x: [f64; 2]) -> bool {
+    let [[s0, s1], [t0, t1]] = p.within;
+    let [s, t] = x;
+    if p.by_s {
+        s0 <= s && s <= s1 && t0 < t && t < t1
+    } else {
+        t0 <= t && t <= t1 && s0 < s && s < s1
+    }
+}
+
+/// `p` grown to the box `r`, and to the point `x` where it lies past an end along the
+/// running parameter.
+fn join(mut p: Piece, x: [f64; 2], r: [[f64; 2]; 2]) -> Piece {
+    let run = |y: [f64; 2]| if p.by_s { y[0] } else { y[1] };
+    if run(x) < run(p.from) {
+        p.from = x;
+    }
+    if run(x) > run(p.to) {
+        p.to = x;
+    }
+    let [[a0, a1], [b0, b1]] = p.within;
+    let [[c0, c1], [d0, d1]] = r;
+    p.within = [[a0.min(c0), a1.max(c1)], [b0.min(d0), b1.max(d1)]];
+    p
+}

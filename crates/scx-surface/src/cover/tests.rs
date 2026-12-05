@@ -145,3 +145,36 @@ fn a_sphere_covers_its_nurbs_form() {
         Cover::Within { .. }
     ));
 }
+
+/// The pin's sweep turns (#23441, `sweeps_in_closed_form`, `sweep_turn_window`,
+/// `cover_step_inversion_in`): the other half of a cone split along a generator, at angles
+/// -pi to 0 below the surface's own seam, and a torus's quarter across its seam, are covered
+/// by the same surface. The pin grows its search to every turn holding the surface's angles;
+/// here a drop is onto the whole surface, every turn, so they cover as any region does.
+#[test]
+fn a_region_across_or_below_the_seam_of_a_sweep_is_covered() {
+    use crate::{Cone, Torus};
+    use core::f64::consts::{FRAC_PI_2, PI};
+    let f = frame(Point3::new(3.0, -1.0, 2.0), Vec3::new(1.0, 0.2, 0.1));
+    let cone = Surface::Cone(Cone::new(f, Length::from_mm(4.0), 0.3, Sense::Forward).unwrap());
+    for r in [region(-PI, -1.0, 0.0, 2.0), region(-0.5, 0.0, 0.5, 1.0)] {
+        let Cover::Within { max, .. } = covers(&cone, &cone, &r) else {
+            panic!("{r:?} not covered");
+        };
+        assert!(max <= 1e-9, "{max}");
+    }
+    let torus = Surface::Torus(
+        Torus::new(
+            f,
+            Length::from_mm(6.0),
+            Length::from_mm(2.0),
+            Sense::Forward,
+        )
+        .unwrap(),
+    );
+    let Cover::Within { max, .. } = covers(&torus, &torus, &region(-FRAC_PI_2, -0.4, 0.3, 0.4))
+    else {
+        panic!("not covered");
+    };
+    assert!(max <= 1e-9, "{max}");
+}

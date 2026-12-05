@@ -18,6 +18,7 @@
 
 use std::sync::Arc;
 
+use scx_num::budget::{Budget, Stop};
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath::{self, hypot};
 use scx_num::frame::{Frame, Sense};
@@ -25,10 +26,11 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector};
+use scx_nurbs_surface::Boundary;
 use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
 use scx_surface::{
-    Cone, Continuity, Cylinder, Joint, Plane, Sphere, Surface, SurfaceError, Torus, extend,
-    extend_by_margin,
+    Cone, ContinueAs, Continuity, Cylinder, Joint, Plane, Sphere, Surface, SurfaceError, Torus,
+    extend, extend_by_distance, extend_by_margin, extend_offset_by_distance,
 };
 
 fn frame() -> Frame {
@@ -349,4 +351,475 @@ fn a_closed_net_is_continued_past_its_rims_only() {
     let (_, to) = extend_by_margin(&s, boxed(0.0, 0.0, 1.0, 1.0), 1.0);
     assert_eq!(to.x_interval(), n.domain().x_interval());
     assert!(to.y_interval().min() < 0.0 && 1.0 < to.y_interval().max());
+}
+
+/// The parabola `y = x^2`, `x` in `[0, 1]` along u, extruded along z over `[0, 1]` in v (the
+/// pin's `parabola`).
+fn parabola() -> Surface {
+    let points = [[0.0, 0.0], [0.5, 0.0], [1.0, 1.0]]
+        .iter()
+        .flat_map(|&[x, y]| [[x, y, 0.0], [x, y, 1.0]])
+        .collect();
+    let n = NurbsSurface::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        Net::new(3, 2, points).unwrap(),
+        None,
+    )
+    .unwrap();
+    Surface::Nurbs(Arc::new(n))
+}
+
+/// The parabola's arc length from `x = 0` to `x`.
+fn parabola_arc(x: f64) -> f64 {
+    let t = 2.0 * x;
+    0.5 * x * (1.0 + t * t).sqrt() + 0.25 * fmath::ln(t + (t * t + 1.0).sqrt())
+}
+
+/// The extension's points along u at the middle v, from the old side to the new one.
+fn past(s: &Surface, from: f64, to: f64) -> Vec<Point3> {
+    (0..=8)
+        .map(|i| s.point(Point2::new(from + (to - from) * f64::from(i) / 8.0, 0.5)))
+        .collect()
+}
+
+/// Ported from the pin (`natural_continues_the_parabola_on_itself_at_both_ends`): Natural by
+/// 0.75 past either end of the parabola stays on it, and the arc from the old end to the new
+/// one is 0.75 in closed form.
+#[test]
+fn natural_by_a_distance_continues_the_parabola_on_itself_at_both_ends() {
+    let s = parabola();
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    let d = 0.75;
+    let e = extend_by_distance(&s, dom, Boundary::UMax, d, ContinueAs::Natural).unwrap();
+    assert!(e.bound <= 1e-9 * d, "{}", e.bound);
+    let pts = past(&e.extended.surface, 1.0, e.to.x_interval().max());
+    for p in &pts {
+        assert!((p.y - p.x * p.x).abs() < 1e-12, "{p:?}");
+    }
+    let end = pts.last().unwrap().x;
+    assert!(
+        (parabola_arc(end) - parabola_arc(1.0) - d).abs() < 1e-7,
+        "{end}"
+    );
+    let e = extend_by_distance(&s, dom, Boundary::UMin, d, ContinueAs::Natural).unwrap();
+    let pts = past(&e.extended.surface, 0.0, e.to.x_interval().min());
+    for p in &pts {
+        assert!((p.y - p.x * p.x).abs() < 1e-12, "{p:?}");
+    }
+    assert!((parabola_arc(-pts.last().unwrap().x) - d).abs() < 1e-7);
+    // The other box sides are where they were.
+    assert_eq!(e.to.y_interval(), dom.y_interval());
+}
+
+/// Ported from the pin (`bad_asks_are_refused`, the parts that reach a NURBS surface): a
+/// distance not finite and positive is refused; a mirror past a side that is not the net's
+/// end is refused; an analytic kind is not grown by a distance here.
+#[test]
+fn bad_asks_by_a_distance_are_refused() {
+    let s = parabola();
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    for x in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let err = extend_by_distance(&s, dom, Boundary::UMax, x, ContinueAs::Natural).unwrap_err();
+        assert!(matches!(err, SurfaceError::NotReached { .. }), "{err:?}");
+    }
+    let inner = boxed(0.0, 0.0, 0.5, 1.0);
+    for how in [
+        ContinueAs::Tangent,
+        ContinueAs::Curvature,
+        ContinueAs::Ruled,
+    ] {
+        let err = extend_by_distance(&s, inner, Boundary::UMax, 0.5, how).unwrap_err();
+        assert_eq!(err, SurfaceError::SideNotAtFormEnd { at: 0.5, end: 1.0 });
+    }
+    let plane = Surface::Plane(Plane::new(frame()));
+    let err =
+        extend_by_distance(&plane, dom, Boundary::UMax, 0.5, ContinueAs::Natural).unwrap_err();
+    assert!(matches!(err, SurfaceError::NotExtendable { .. }), "{err:?}");
+}
+
+/// A quarter of the circle of radius 2 about the z axis as a rational quadratic along u,
+/// extruded along z over `[0, 1]` in v (the pin's `quarter`).
+fn quarter() -> Surface {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [[2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+        .iter()
+        .flat_map(|&[x, y]| [[x, y, 0.0], [x, y, 1.0]])
+        .collect();
+    let n = NurbsSurface::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        Net::new(3, 2, points).unwrap(),
+        Some(Net::new(3, 2, vec![1.0, 1.0, h, h, 1.0, 1.0]).unwrap()),
+    )
+    .unwrap();
+    Surface::Nurbs(Arc::new(n))
+}
+
+/// Ported from the pin (`a_circle_continues_on_itself_and_mirrors_tangent_and_curvature_continuous`,
+/// its Natural part; row PF1036): the rational quarter circle continued by an arc of 1 stays on
+/// the circle and ends at angle 90 degrees + 0.5 radians, the length across met to `1e-9` of
+/// the distance. Its Tangent and Curvature parts are
+/// `a_circle_mirrors_tangent_and_curvature_continuous` below.
+#[test]
+fn natural_by_a_distance_continues_a_rational_circle_on_itself() {
+    let s = quarter();
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    let d = 1.0;
+    let e = extend_by_distance(&s, dom, Boundary::UMax, d, ContinueAs::Natural).unwrap();
+    assert!(e.bound <= 1e-9 * d, "{}", e.bound);
+    let pts = past(&e.extended.surface, 1.0, e.to.x_interval().max());
+    for p in &pts {
+        assert!((hypot(p.x, p.y) - 2.0).abs() < 1e-12, "{p:?}");
+    }
+    let end = pts.last().unwrap();
+    let want = std::f64::consts::FRAC_PI_2 + 0.5;
+    assert!((fmath::atan2(end.y, end.x) - want).abs() < 1e-7, "{end:?}");
+}
+
+/// A mirror or ruled extension met within the stop: its bound at most `1e-9` of the distance
+/// (or the rounding that held its bracket, at most `1e-6` of it), its construction's bound at
+/// most `1e-6` of it, the source kept (the pin's `meets`).
+fn meets(e: &scx_surface::ByDistance, d: f64) {
+    assert!(e.bound <= 1e-6 * d, "bound {} for {d}", e.bound);
+    let x = e.extension.unwrap();
+    assert!((0.0..=1e-6 * d).contains(&x), "extension bound {x} for {d}");
+    assert_eq!(e.source, 0.0);
+}
+
+/// The unit tangent and the curvature vector of the u iso curve at `v`, either side of `u`.
+fn jets(s: &Surface, u: f64, v: f64) -> [(Vec3, Vec3); 2] {
+    let Surface::Nurbs(n) = s else { panic!() };
+    let c = n.iso(ParamAxis::V, v).unwrap();
+    [Approach::Below, Approach::Above].map(|side| {
+        let [d1, d2] = c.derivs::<2>(u, side).unwrap();
+        let (d1, d2) = (Vec3::from_array(d1), Vec3::from_array(d2));
+        let t = d1 / d1.length();
+        let kappa = (d2 - t * d2.dot(t)) / d1.dot(d1);
+        (t, kappa)
+    })
+}
+
+/// Ported from the pin (`curvature_on_a_quadratic_is_its_natural_continuation`): a quadratic
+/// row matched in value, slope and second derivative is the same quadratic, so Curvature past
+/// the parabola stays on it.
+#[test]
+fn curvature_by_a_distance_on_a_quadratic_is_its_natural_continuation() {
+    let s = parabola();
+    let e = extend_by_distance(
+        &s,
+        boxed(0.0, 0.0, 1.0, 1.0),
+        Boundary::UMax,
+        0.4,
+        ContinueAs::Curvature,
+    )
+    .unwrap();
+    meets(&e, 0.4);
+    assert_eq!(e.extended.joints[0].continuity, Continuity::Curvature);
+    for p in past(&e.extended.surface, 1.0, e.to.x_interval().max()) {
+        assert!((p.y - p.x * p.x).abs() < 1e-12, "{p:?}");
+    }
+}
+
+/// Ported from the pin (`tangent_is_the_mirror_of_the_boundary_piece`): Tangent past the
+/// parabola's end at 1 + t is C(1 - t) mirrored in the plane through (1, 1) normal to the
+/// tangent (1, 2).
+#[test]
+fn tangent_by_a_distance_is_the_mirror_of_the_boundary_piece() {
+    let s = parabola();
+    let e = extend_by_distance(
+        &s,
+        boxed(0.0, 0.0, 1.0, 1.0),
+        Boundary::UMax,
+        0.4,
+        ContinueAs::Tangent,
+    )
+    .unwrap();
+    meets(&e, 0.4);
+    assert_eq!(e.extended.joints[0].continuity, Continuity::Tangent);
+    let ext = e.to.x_interval().max() - 1.0;
+    let n = Vec3::new(1.0, 2.0, 0.0) / 5f64.sqrt();
+    let o = Point3::new(1.0, 1.0, 0.5);
+    for i in 1..=4 {
+        let t = ext * f64::from(i) / 4.0;
+        let c = Point3::new(1.0 - t, (1.0 - t) * (1.0 - t), 0.5);
+        let m = c - n * (2.0 * (c - o).dot(n));
+        let got = e.extended.surface.point(Point2::new(1.0 + t, 0.5));
+        assert!((got - m).length() < 1e-12, "{got:?} vs {m:?}");
+    }
+}
+
+/// Ported from the pin (`a_circle_continues_on_itself_and_mirrors_tangent_and_curvature_continuous`,
+/// its mirror parts): Curvature within the quarter circle's boundary span is the circle's own
+/// homogeneous quadratic, so it stays on the circle; Tangent is another conic, tangent
+/// continuous at the joint.
+#[test]
+fn a_circle_mirrors_tangent_and_curvature_continuous() {
+    let s = quarter();
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    let e = extend_by_distance(&s, dom, Boundary::UMax, 1.0, ContinueAs::Curvature).unwrap();
+    meets(&e, 1.0);
+    for p in past(&e.extended.surface, 1.0, e.to.x_interval().max()) {
+        assert!((hypot(p.x, p.y) - 2.0).abs() < 1e-11, "{p:?}");
+    }
+    let e = extend_by_distance(&s, dom, Boundary::UMax, 1.0, ContinueAs::Tangent).unwrap();
+    meets(&e, 1.0);
+    let [(tl, _), (tr, _)] = jets(&e.extended.surface, 1.0, 0.5);
+    assert!((tl - tr).length() < 1e-12, "{tl:?} {tr:?}");
+}
+
+/// Ported from the pin (`curvature_is_curvature_continuous_across_interior_knots`): a cubic
+/// row with an interior knot, Curvature by 2 (past more than its last span) is tangent and
+/// curvature continuous at the joint; Tangent by 30, past the surface's range, mirrors in
+/// steps and stays tangent continuous.
+#[test]
+fn curvature_by_a_distance_is_curvature_continuous_across_interior_knots() {
+    let points = [[0.0, 0.0], [1.0, 2.0], [2.0, -1.0], [3.0, 1.0], [4.0, 0.5]]
+        .iter()
+        .flat_map(|&[x, y]| [[x, y, 0.0], [x, y, 1.0]])
+        .collect();
+    let n = NurbsSurface::new(
+        KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        Net::new(5, 2, points).unwrap(),
+        None,
+    )
+    .unwrap();
+    let s = Surface::Nurbs(Arc::new(n));
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    let e = extend_by_distance(&s, dom, Boundary::UMax, 2.0, ContinueAs::Curvature).unwrap();
+    meets(&e, 2.0);
+    let [(tl, kl), (tr, kr)] = jets(&e.extended.surface, 1.0, 0.5);
+    assert!((tl - tr).length() < 1e-12, "{tl:?} {tr:?}");
+    assert!(
+        (kl - kr).length() < 1e-9 * kl.length().max(1.0),
+        "{kl:?} {kr:?}"
+    );
+    // longer than the surface's range, mirrored in steps: met, as the pin's
+    let e = extend_by_distance(&s, dom, Boundary::UMax, 30.0, ContinueAs::Tangent).unwrap();
+    assert!(e.to.x_interval().max() > 2.0, "{:?}", e.to);
+    meets(&e, 30.0);
+    let [(tl, _), (tr, _)] = jets(&e.extended.surface, 1.0, 0.5);
+    assert!((tl - tr).length() < 1e-12, "{tl:?} {tr:?}");
+}
+
+/// Ported from the pin (`ruled_on_a_rational_row_is_the_straight_tangent_line_at_any_distance`):
+/// the quarter cylinder of radius 2 ends at (0, 2) heading -x; Ruled by 50 past either end is
+/// its tangent line, equally spaced, C1 at the joint, its construction's bound rounding only.
+#[test]
+fn ruled_by_a_distance_on_a_rational_row_is_the_straight_tangent_line() {
+    let s = quarter();
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    for (side, end, u) in [
+        (Boundary::UMax, [0.0, 2.0], 1.0),
+        (Boundary::UMin, [2.0, 0.0], 0.0),
+    ] {
+        let e = extend_by_distance(&s, dom, side, 50.0, ContinueAs::Ruled).unwrap();
+        meets(&e, 50.0);
+        assert!(e.extension.unwrap() < 1e-12 * 50.0, "{:?}", e.extension);
+        let to = if side == Boundary::UMax {
+            e.to.x_interval().max()
+        } else {
+            e.to.x_interval().min()
+        };
+        for (i, p) in past(&e.extended.surface, u, to).iter().enumerate() {
+            let t = 50.0 * f64::from(u32::try_from(i).unwrap()) / 8.0;
+            let want = if side == Boundary::UMax {
+                Point3::new(end[0] - t, end[1], 0.5)
+            } else {
+                Point3::new(end[0], end[1] - t, 0.5)
+            };
+            assert!(
+                (*p - want).length() < 1e-7,
+                "{side:?} {i}: {p:?} vs {want:?}"
+            );
+        }
+        let [(tl, _), (tr, _)] = jets(&e.extended.surface, u, 0.5);
+        assert!((tl - tr).length() < 1e-12, "{tl:?} {tr:?}");
+    }
+}
+
+/// Ported from the pin (`ruled_on_a_polynomial_row_is_the_elevated_tangent_line`): the
+/// parabola ends at (1, 1) with tangent (1, 2); Ruled by 3 is the line (1, 1) + s (1, 2) / sqrt
+/// 5, its end 3 along it.
+#[test]
+fn ruled_by_a_distance_on_a_polynomial_row_is_the_tangent_line() {
+    let s = parabola();
+    let d = 3.0;
+    let e = extend_by_distance(
+        &s,
+        boxed(0.0, 0.0, 1.0, 1.0),
+        Boundary::UMax,
+        d,
+        ContinueAs::Ruled,
+    )
+    .unwrap();
+    meets(&e, d);
+    let pts = past(&e.extended.surface, 1.0, e.to.x_interval().max());
+    for p in &pts {
+        let off = (p.y - 1.0) - 2.0 * (p.x - 1.0);
+        assert!(off.abs() < 1e-12, "{p:?}");
+    }
+    let end = pts.last().unwrap();
+    assert!(((end.x - 1.0) * 5f64.sqrt() - d).abs() < 1e-8, "{end:?}");
+}
+
+/// Ported from the pin (`ruled_with_end_weight_ratios_that_differ_is_c1_straight_and_reaches_any_distance`):
+/// a rational net whose rows' last two weights differ in ratio. Within the rows' reach (0.1)
+/// the source's net is kept; past it (1e3) the ruled surface itself, the source written in its
+/// product form within its rounding; straight past the joint and C1 there either way.
+#[test]
+fn ruled_with_end_weight_ratios_that_differ_reaches_any_distance() {
+    let points = vec![
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.5, 0.0, 0.0],
+        [0.5, 0.0, 1.0],
+        [1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0],
+    ];
+    let n = NurbsSurface::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        Net::new(3, 2, points).unwrap(),
+        Some(Net::new(3, 2, vec![1.0, 1.0, 1.0, 2.0, 1.0, 1.0]).unwrap()),
+    )
+    .unwrap();
+    let s = Surface::Nurbs(Arc::new(n));
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    for d in [0.1, 10.0, 1e3] {
+        let e = extend_by_distance(&s, dom, Boundary::UMax, d, ContinueAs::Ruled).unwrap();
+        assert!(e.bound <= 1e-6 * d, "{} for {d}", e.bound);
+        assert!(e.source <= 1e-12, "{}", e.source);
+        if d == 0.1 {
+            assert_eq!(e.source, 0.0);
+        } else if d == 1e3 {
+            assert!(e.source > 0.0);
+        }
+        let g = &e.extended.surface;
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            for v in [0.0, 0.3, 0.5, 0.9, 1.0] {
+                let uv = Point2::new(u, v);
+                assert!((s.point(uv) - g.point(uv)).length() <= e.source, "{u} {v}");
+            }
+        }
+        let end = e.to.x_interval().max();
+        for v in [0.0, 0.3, 0.5, 0.9, 1.0] {
+            let [(tl, _), (tr, _)] = jets(g, 1.0, v);
+            assert!((tl - tr).length() < 1e-12, "{v}: {tl:?} {tr:?}");
+            let p0 = g.point(Point2::new(1.0, v));
+            let chord = g.point(Point2::new(end, v)) - p0;
+            for i in 1..=8 {
+                let u = 1.0 + (end - 1.0) * f64::from(i) / 8.0;
+                let off = (g.point(Point2::new(u, v)) - p0).cross(chord).length() / chord.length();
+                assert!(off <= 1e-9 * chord.length(), "{v} {u}: off {off}");
+            }
+        }
+    }
+}
+
+/// A distance the side's least step is proved past is below the side's resolution: refused
+/// by name (the pin's `a_rounding_sized_distance_leaves_a_b_spline_side_unchanged`, which
+/// answers none).
+#[test]
+fn a_rounding_sized_mirror_is_below_the_least_step() {
+    let s = parabola();
+    let err = extend_by_distance(
+        &s,
+        boxed(0.0, 0.0, 1.0, 1.0),
+        Boundary::UMax,
+        1e-14,
+        ContinueAs::Tangent,
+    )
+    .unwrap_err();
+    assert_eq!(err, SurfaceError::BelowLeastStep { distance: 1e-14 });
+}
+
+/// The offset by `d` of [`parabola`] at `(x, z)`: `(x, x^2, z) + d (2x, -1, 0) / sqrt(1 + 4x^2)`
+/// (the base's normal `B_u x B_v`).
+fn parabola_offset(x: f64, z: f64, d: f64) -> Point3 {
+    let r = hypot(1.0, 2.0 * x);
+    Point3::new(x + d * 2.0 * x / r, x * x - d / r, z)
+}
+
+/// Ported from the pin (`offset_extended`'s rule): an offset extended by a distance is the
+/// offset of its base extended by that distance, measured across the base. The parabola's
+/// offset by 0.2, past either end of `u` by 0.75 Natural, and again with its `u` reversed: the
+/// grown part is on the offset of the continued parabola (closed form), the new end is 0.75
+/// of the base's arc from the old one, and the joint is the base's.
+#[test]
+fn an_offset_extended_by_a_distance_is_the_offset_of_its_base_extended() {
+    let d = 0.2;
+    let dom = boxed(0.0, 0.0, 1.0, 1.0);
+    let made = scx_surface::Offset::new(
+        parabola(),
+        Length::from_mm(d),
+        dom,
+        1e-9,
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap();
+    let off = Surface::Procedural(Arc::new(scx_surface::Procedural::new(made).unwrap()));
+    let grow = |s: &Surface, dom: Extent2d, side| {
+        extend_offset_by_distance(
+            s,
+            dom,
+            side,
+            0.75,
+            ContinueAs::Natural,
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+        .unwrap()
+    };
+    // As made, past u = 1 and past u = 0.
+    let e = grow(&off, dom, Boundary::UMax);
+    let end = e.to.x_interval().max();
+    assert!(
+        (parabola_arc(end) - parabola_arc(1.0) - 0.75).abs() < 1e-7,
+        "{end}"
+    );
+    assert_eq!(e.extended.joints.len(), 1);
+    assert_eq!(e.extended.joints[0].at, 1.0);
+    for i in 0..=8 {
+        let x = 1.0 + (end - 1.0) * f64::from(i) / 8.0;
+        let got = e.extended.surface.point(Point2::new(x, 0.5));
+        assert!(
+            got.distance(parabola_offset(x, 0.5, d)) < 1e-8,
+            "{x}: {got:?}"
+        );
+    }
+    let e = grow(&off, dom, Boundary::UMin);
+    let end = e.to.x_interval().min();
+    assert!((parabola_arc(-end) - 0.75).abs() < 1e-7, "{end}");
+    let got = e.extended.surface.point(Point2::new(end, 0.25));
+    assert!(
+        got.distance(parabola_offset(end, 0.25, d)) < 1e-8,
+        "{got:?}"
+    );
+    // Reversed in u: the offset's u max is the base's u min.
+    let (rev, _) = off.reversed(ParamAxis::U);
+    let e = grow(&rev, boxed(-1.0, 0.0, 0.0, 1.0), Boundary::UMax);
+    let end = e.to.x_interval().max();
+    assert!((parabola_arc(end) - 0.75).abs() < 1e-7, "{end}");
+    assert_eq!(e.extended.joints[0].at, 0.0);
+    let got = e.extended.surface.point(Point2::new(end, 0.5));
+    assert!(
+        got.distance(parabola_offset(-end, 0.5, d)) < 1e-8,
+        "{got:?}"
+    );
+    // Not an offset: refused.
+    assert!(matches!(
+        extend_offset_by_distance(
+            &parabola(),
+            dom,
+            Boundary::UMax,
+            0.75,
+            ContinueAs::Natural,
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        ),
+        Err(SurfaceError::NotExtendable { .. })
+    ));
 }

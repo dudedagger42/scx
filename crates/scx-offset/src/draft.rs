@@ -24,6 +24,7 @@ use std::collections::BTreeSet;
 use scx_brep::op::{Cx, Done};
 use scx_brep::{Brep, FaceId};
 use scx_local::{DeleteRefusal, DraftRefusal, Drafted, LocalError, LocalRefusal};
+use scx_num::units::Length;
 use scx_num::vector3d::UnitVec3;
 use scx_surface::Plane;
 
@@ -66,7 +67,8 @@ pub fn draft_faces(
     let asked: BTreeSet<FaceId> = faces.iter().copied().collect();
     if let Some((round, on)) = over_round(body, &asked, cx)? {
         let refuse = || refused(round);
-        return without(body, &on.ok_or_else(refuse)?, cx, follow)?.ok_or_else(refuse);
+        return without(body, &on.ok_or_else(refuse)?, Length::ZERO, cx, follow)?
+            .ok_or_else(refuse);
     }
     let e = match follow(body, cx) {
         Err(e) => e,
@@ -86,7 +88,7 @@ pub fn draft_faces(
     };
     match holding(body, &asked, face) {
         Some(on) if on.closed_below(body, &asked, (neutral, pull.as_vec(), angle)) => Err(e),
-        Some(on) => match without(body, &on, cx, follow) {
+        Some(on) => match without(body, &on, Length::ZERO, cx, follow) {
             Ok(Some(done)) => Ok(done),
             Err(OffsetError::Stopped) => Err(OffsetError::Stopped),
             // Without it the draft fails too, or it does not come off: the body's own refusal.

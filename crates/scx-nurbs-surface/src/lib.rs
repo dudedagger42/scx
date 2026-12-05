@@ -40,22 +40,39 @@
 //! - [`sweeps`]: the swung surface, the translational sweep and the derivative strip of a
 //!   vector field, exact nets of curves (R10K5);
 //! - [`NurbsSurface::certify_no_fold`]: a continued surface proved not to fold past its
-//!   natural domain (PT66).
+//!   natural domain (PT66);
+//! - [`NurbsSurface::remove_knot`], [`NurbsSurface::remove_knots`], [`NurbsSurface::joined`]:
+//!   knots removed within a certified bound ([`SurfaceRemoval`]), two surfaces joined along a
+//!   side, and [`NurbsSurface::distance_along`], a certified bound on how far apart two
+//!   surfaces with paired lines are, and [`NurbsSurface::distance`] for any two;
+//! - [`NurbsSurface::extended_side`]: a side extended by a G1, G2 or ruled continuation.
+//! - [`constants`]: a surface's size constants for a mesher, chord heights and turning
+//!   angles from its control net ([`NurbsSurface::net_constants`]) or a grid of evaluations;
+//! - [`NurbsSurface::length_across_side`]: how far a surface runs past one side of a box,
+//!   as a certified enclosure ([`across`], PT47).
 //!
 //! The by-value edits (insertion, elevation, splitting, reversal, swapping, transformation)
 //! and the enclosures build on these types (research 63 §2.5 and §2.6, NS3 and NS4).
 
+pub mod across;
+#[cfg(test)]
+mod across_tests;
 mod bernstein;
 pub mod closure;
 mod collapse;
 mod compatible;
+pub mod constants;
 #[cfg(test)]
 mod construct_tests;
+pub mod coons;
+mod deviation;
 mod edit;
 mod enclose;
 mod error;
 mod eval;
 mod eval_over;
+mod extend_exact;
+mod extend_side;
 pub mod fair;
 #[cfg(test)]
 mod fair_tests;
@@ -69,7 +86,12 @@ mod jets;
 pub mod matching;
 mod net;
 pub mod net_edit;
+pub mod parameter_line;
 pub mod patch_tree;
+pub mod planar_chart;
+pub mod pole_factor;
+mod removal;
+pub mod rim_coincidence;
 mod seconds;
 pub mod skin;
 #[cfg(test)]
@@ -81,16 +103,22 @@ pub mod sweeps;
 mod sweeps_tests;
 mod toward;
 
+pub use across::{Across, AcrossError, SideDiameter};
 pub use bernstein::BernsteinForm;
-pub use collapse::{Collapse, PoleNormal};
+pub use collapse::{Collapse, ON_RANGE_SLACK, OntoKnots, PoleNormal, RATIONAL_BOUND_LEVELS};
 pub use compatible::CompatibleSurfaces;
 pub use enclose::{About, Expansion};
 pub use error::{
-    CollapseCause, EnclosureCause, NetCause, NurbsSurfaceError, RestrictCause, WeightCause,
+    CollapseCause, EnclosureCause, ExtendCause, NetCause, NurbsSurfaceError, RestrictCause,
+    WeightCause,
 };
-pub use fold::{FoldCertificate, NotProvedReason};
+pub use extend_exact::{ExactContinuity, Growth, MAX_MIRROR_STEPS, SideExtension, SideRows};
+pub use extend_side::{EXTEND_REMOVAL, KNOT_SNAP, MAX_EXTEND_DEPTH, SideContinuity};
+pub use fold::{FoldCertificate, MAX_REGULARITY_PATCHES, NotProvedReason, Regularity};
 pub use jets::Jets;
 pub use net::Net;
+pub use pole_factor::PoleFactor;
+pub use removal::SurfaceRemoval;
 pub use surface::{Boundary, NurbsSurface, ParamAxis};
 pub use toward::PoleParam;
 
@@ -125,4 +153,6 @@ const _: () = {
     ok::<skin::Skinned<3>>();
     ok::<skin::SkinError>();
     ok::<sweeps::SweepError>();
+    ok::<constants::NetConstants>();
+    ok::<constants::ConstantsRequest>();
 };

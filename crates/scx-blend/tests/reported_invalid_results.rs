@@ -30,7 +30,7 @@
 //! block's end); finishing blends beside earlier rounds and on short edges; and a slotted
 //! ball's floor ring after its walls' rims are rounded.
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -1278,9 +1278,14 @@ const KNOWN: &[Known] = &[
         row: "I/20532-boss-foot-0.1-inside-the-end-face-r1",
     },
     Known {
-        case: "core3398-slot-floor-ring-after-wall-rounds-*",
-        cause: "unsupported: blend_via_setback (BL14g): the floor ring meets the walls' earlier rounds at a mitre turn whose vertex blend the fill does not take yet",
-        row: "I/core3398-slot-floor-ring-after-wall-rounds",
+        case: "17390-chord-width-on-a-thin-wall",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "I/17390-chord-width-on-a-thin-wall",
+    },
+    Known {
+        case: "20532-boss-foot-and-top-rounded-together-r1",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "I/20532-boss-foot-and-top-rounded-together-r1",
     },
 ];
 

@@ -9,8 +9,8 @@
 //! planes have their heights, a round of length `l` has `2 a l` with `a` the area its section
 //! cuts off (the circle's, `4 - pi`), and the fill's is a Gauss quadrature of its six patches.
 //!
-//! **Circles of two sizes on the two convex edges**, the concave one sharp: the front face's
-//! rails end past the sharp edges' lines, on the face.
+//! Circles of two sizes on the two convex edges, the concave one sharp, are a turn and
+//! mitred (row `PF933`, `unequal_turn.rs`).
 
 #![allow(
     clippy::unwrap_used,
@@ -272,38 +272,4 @@ fn the_fill_s_seams_are_curvature_continuous() {
     assert!(worst[0] < 1e-9 && worst[1] < 1e-7, "{worst:?}");
     // 3 sections, 6 spring halves and 9 inner edges twice
     assert_eq!(seen, 27);
-}
-
-#[test]
-fn unequal_rounds_beside_a_reflex_angle_end_on_the_face() {
-    let body = step();
-    let [x, _, z] = corner(&body);
-    for r in [[2.0, 1.0], [1.0, 2.0]] {
-        let asks = [ask(x, r[0], Section::Circle), ask(z, r[1], Section::Circle)];
-        let got = run(&body, &asks).unwrap();
-        let b = &got.done.body;
-        sound(b);
-        assert_eq!((b.faces().len(), got.fills.len()), (14, 1));
-        // the rounds' own ends: each rail of the front face lies `r` inside it, so below the
-        // lower box's top (the x round) and inside the upper box's side (the upright one)
-        let ends: Vec<Point3> = b.vertices().map(scx_brep::Vertex::point).collect();
-        let on = |q: &&Point3| q.y.abs() < 1e-9 && q.x > 1.0 && q.x < 29.0;
-        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
-        let low = ends
-            .iter()
-            .filter(on)
-            .find(|q| near(q.z, 10.0 - r[0]) && q.x > 15.0);
-        let up = ends
-            .iter()
-            .filter(on)
-            .find(|q| near(q.x, 15.0 - r[1]) && q.z > 10.0);
-        let (low, up) = (low.unwrap(), up.unwrap());
-        // the fill takes away more than nothing and less than the rounds run on to the corner
-        let cut = 1.0 - core::f64::consts::FRAC_PI_4;
-        let area = r.map(|r| r * r * cut);
-        let gone = 9000.0 - vol(b);
-        let least = area[0] * (30.0 - low.x) + area[1] * (20.0 - up.z);
-        let most = area[0] * 15.0 + area[1] * 10.0;
-        assert!(least < gone && gone < most, "{gone} of {least} to {most}");
-    }
 }

@@ -12,29 +12,53 @@
 //! support ([`Joint::root_box`]). A segment's stations then solve their feet from the proved
 //! pieces ([`Joint::piece_foot`]), checked against the box the proof holds the foot in.
 //!
+//! A shaped end's zone is proved by the same proof under its leg law ([`LegLaw`], the pin's
+//! `prove_law`, row PF591): each piece's leg enclosed between its ends' (the law is monotone
+//! over the zone), over the part of the zone from its whole section to where the legs have
+//! fallen to [`PROOF_LEG_SHARE`] of the weld's ([`LegLaw::proved`]). Nearer the tip the feet
+//! close on the root and the pieces, a share of the leg, on nothing: those stations are
+//! searched, sampled and owed (`Owed::FootRamp`), as in the pin.
+//!
+//! Where a piece's leg holds over it, the chain from the root to its foot is proved too
+//! ([`Joint::prove_chain`], the pin's `prove_chain`): boxes up the leg, each Krawczyk's test
+//! with the distance from the root a range ([`Joint::prove_box`]), so the foot is on the
+//! branch of the support's section that leaves the root along the face, the toe a leg gauge
+//! finds. In a shaped end's zone, where the leg changes, the feet alone are proved, as in
+//! the pin.
+//!
 //! The pin runs the proof on each support's NURBS form, placing the feet on it; here each
 //! support is enclosed natively over its own parameters ([`Surface::jet1_over`]), and the
-//! feet's parameters are the stations' own, unwrapped across a periodic seam. The pin's
-//! chain from the root to the toe (`prove_chain`, `prove_box`: the foot is on the branch
-//! that leaves the root along the face) is not ported yet.
+//! feet's parameters are the stations' own, unwrapped across a periodic seam. So the chain
+//! reads the side's sense as the support's own, where the pin checks its form's normal
+//! against the support's.
 
-use scx_algo::krawczyk::{Invert, krawczyk_region};
+use scx_algo::krawczyk::{Invert, ProvedRoot, krawczyk_by_component, krawczyk_region};
 use scx_brep::op::Cx;
 use scx_num::budget::Budget;
 use scx_num::domain::ParamDomain;
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::interval::Ivl;
+use scx_num::jet::SurfaceJet;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
+use scx_nurbs::{Approach, KnotVector};
+use scx_nurbs_surface::{About, NurbsSurface, ParamAxis};
 use scx_surface::Surface;
-use scx_surface::patch::Jet1;
+use scx_surface::patch::{Jet, Jet1};
+use std::sync::Arc;
 
-use super::{Joint, Miss, Newton, dropped, newton, normal_at, partials};
+use super::{Joint, Miss, Newton, Support, dropped, newton, normal_at, partials};
+
+mod strip;
+
 use crate::error::{BeadError, BeadRefusal, BeadUnsupported};
+use crate::run::Ramp;
+use strip::StripCover;
+pub(super) use strip::{Strip, strip_margin};
 
 /// The times a piece not proved is halved before the side is not certified.
-const PROOF_HALVINGS: usize = 4;
+pub(super) const PROOF_HALVINGS: usize = 4;
 /// The longest piece, as a share of the smaller leg: over a piece the toe moves along the
 /// joint as the root does, and the box encloses the two apart.
 const PIECE_OF_LEG: f64 = 0.125;
@@ -42,18 +66,85 @@ const PIECE_OF_LEG: f64 = 0.125;
 const MAX_PIECES: f64 = 1024.0;
 /// The times a piece of the rise not decided is halved.
 const RISE_HALVINGS: usize = 10;
+/// The share of the weld's legs down to which a shaped end's zone is proved (the pin's
+/// `PROOF_LEG_SHARE`, 0.25): nearer the tip the feet close on the root.
+const PROOF_LEG_SHARE: f64 = 0.25;
+
+/// The first of [`Joint::prove_chain`]'s steps up the leg ends at this share of it: one
+/// eighth, as a piece is of the leg along the joint (the pin's `CHAIN_FIRST`).
+const CHAIN_FIRST: f64 = 0.125;
+
+/// Each of [`Joint::prove_chain`]'s further steps ends this many times as far from the root
+/// as it starts: a step of a quarter of its distance, over which the box's centred form
+/// spreads its rate in `ρ` by that share (the pin's `CHAIN_GROWTH`).
+const CHAIN_GROWTH: f64 = 1.25;
+
+/// How far from the root [`Joint::prove_chain`] starts, in bounds on the gap between the
+/// support's point on the root's path and the root: there the gap moves the branch's
+/// direction by at most one part in this many (the pin's `ROOT_GAP`).
+const ROOT_GAP: f64 = 64.0;
+
+/// The most Krawczyk steps one of [`Joint::prove_chain`]'s boxes gets, widening one unknown
+/// at a time (the pin's `CHAIN_KRAWCZYK_STEPS`).
+const CHAIN_KRAWCZYK_STEPS: usize = 16;
+
+/// The legs along a segment (the pin's `LegLaw`): the weld's at every parameter, or in a
+/// shaped end's zone (`ramp`) the weld's times the zone's share there ([`Ramp::share`]).
+/// What the feet's proof takes ([`Joint::prove_law`]), so a zone is proved by the same proof
+/// as the rest of a span.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct LegLaw {
+    pub(super) legs: [f64; 2],
+    pub(super) ramp: Option<Ramp>,
+}
+
+impl LegLaw {
+    /// The same legs at every parameter.
+    pub(super) const fn whole(legs: [f64; 2]) -> Self {
+        Self { legs, ramp: None }
+    }
+
+    /// The legs at `t`.
+    pub(super) fn at(&self, t: f64) -> [f64; 2] {
+        match self.ramp {
+            Some(r) => {
+                let share = r.share(t);
+                self.legs.map(|z| z * share)
+            }
+            None => self.legs,
+        }
+    }
+
+    /// Side `i`'s leg at `t` (0 for no side).
+    fn leg(&self, i: usize, t: f64) -> f64 {
+        self.at(t).get(i).copied().unwrap_or(0.0)
+    }
+
+    /// The part of the segment `a..b` the feet are proved over: all of it, or of a shaped
+    /// end's zone the part from its whole section to where the legs have fallen to
+    /// [`PROOF_LEG_SHARE`] of the weld's.
+    pub(super) fn proved(&self, a: f64, b: f64) -> [f64; 2] {
+        let Some(r) = self.ramp else {
+            return [a, b];
+        };
+        let edge = r.at_share(PROOF_LEG_SHARE);
+        [r.full.min(edge), r.full.max(edge)]
+    }
+}
 
 /// No error: the enclosures here answer `None`, never fail.
 type Never = core::convert::Infallible;
 
 /// The path a foot's piece is proved about ([`Joint::prove_piece`]): `x(t) = mid + slope
 /// (t − t̃) + δ` on the support's parameters, `t̃` the piece's middle, `held` the box of `δ`
-/// the test proved the foot in, the only one there, for every `t` of the piece.
+/// the test proved the foot in and `region` the box it ran on, in which that foot is the
+/// only one, for every `t` of the piece.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PiecePath {
     pub(super) mid: [f64; 2],
     pub(super) slope: [f64; 2],
     pub(super) held: [Ivl; 2],
+    pub(super) region: [Ivl; 2],
 }
 
 /// A piece `from..to` of the joint one side's foot is proved over, and its path.
@@ -64,23 +155,29 @@ pub(super) struct SidePiece {
     pub(super) path: PiecePath,
 }
 
-/// What [`Joint::prove_segment`] proved: each side's pieces in order along the joint, the
-/// halvings they took and the stations they started from with the halved pieces' middles.
+/// What [`Joint::prove_law`] proved: each side's pieces in order along the joint, the
+/// halvings they took, the chains from the root proved ([`Joint::prove_chain`]: one per
+/// piece, none in a shaped end's zone) and the stations they started from with the halved
+/// pieces' middles.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SegmentProof {
+    /// The part of the segment proved ([`LegLaw::proved`]): all of it but in a shaped end's
+    /// zone, whose stations nearer the tip are searched.
+    pub(super) within: [f64; 2],
     pub(super) sides: [Vec<SidePiece>; 2],
     pub(super) halvings: usize,
+    pub(super) chains: usize,
     pub(super) stations: usize,
 }
 
 /// One side's foot alone at `t` ([`Joint::side_toe`]).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Toe {
-    t: f64,
+    pub(super) t: f64,
     root: Point3,
     tangent: Vec3,
-    foot: Point3,
-    uv: Point2,
+    pub(super) foot: Point3,
+    pub(super) uv: Point2,
     root_uv: Point2,
 }
 
@@ -115,13 +212,166 @@ fn extent(u: Ivl, v: Ivl) -> Option<Extent2d> {
     Extent2d::from_bounds(u.lo, v.lo, u.hi, v.hi)
 }
 
-/// The point and first partials of `surface` over `u × v`.
-fn jet1(surface: &Surface, u: Ivl, v: Ivl) -> Option<Jet1> {
-    surface.jet1_over(extent(u, v)?)
+/// The exact NURBS form a support's proof encloses it through, where it has one there (the
+/// pin's `ProofSupport::of`, which reads every support's NURBS form): a sphere's or a
+/// torus's over its whole domain ([`Surface::to_nurbs`]). Their own enclosures
+/// ([`Surface::jet1_over`]) are the rational arcs' formulas in intervals, several times
+/// wider over the proof's small boxes than the form's piece about its middle; the other
+/// kinds keep their own (a plane's are exact, and a cylinder's or a cone's domain has no
+/// ends to make a form over).
+pub(super) fn nurbs_form(surface: &Surface) -> Option<Arc<NurbsSurface<3>>> {
+    if !matches!(surface, Surface::Sphere(_) | Surface::Torus(_)) {
+        return None;
+    }
+    let range = |d: &ParamDomain| match d {
+        ParamDomain::Periodic { period, base, .. } => Some((*base, base + period)),
+        ParamDomain::Bounded(e) => Some((e.min(), e.max())),
+        _ => None,
+    };
+    let domain = surface.domain();
+    let ((u0, u1), (v0, v1)) = (range(&domain.u)?, range(&domain.v)?);
+    let over = Extent2d::from_bounds(u0, v0, u1, v1)?;
+    surface.to_nurbs(&over).ok().map(Arc::new)
+}
+
+/// One direction of a box `t` on a form's pieces (the pin's `ProofSupport::partials`): in a
+/// periodic direction (`period`) a box past the knots' range moved by whole periods into
+/// it, and cut at the seam where it runs across; then cut at the knot lines inside the
+/// range, each part with its piece's span; a part past the range on the end piece,
+/// continued. `None` where the box spans a period or is not finite.
+fn form_parts(kv: &KnotVector, t: Ivl, period: Option<f64>) -> Option<Vec<(Ivl, usize)>> {
+    if !(t.lo.is_finite() && t.hi.is_finite() && t.lo <= t.hi) {
+        return None;
+    }
+    let d = kv.domain();
+    let (first, last) = (d.min(), d.max());
+    let mut ranges = vec![(t.lo, t.hi)];
+    if let Some(p) = period.filter(|p| *p > 0.0)
+        && (t.lo < first || t.hi > last)
+    {
+        if t.hi - t.lo >= p {
+            return None;
+        }
+        let shift = -p * ((t.lo - first) / p).floor();
+        let (a, b) = (t.lo + shift, t.hi + shift);
+        ranges = if b <= last {
+            vec![(a, b)]
+        } else {
+            vec![(a, last), (first, b - p)]
+        };
+    }
+    let span = |x: f64| {
+        let side = if x >= last {
+            Approach::Below
+        } else {
+            Approach::Above
+        };
+        kv.span(x, side).ok()
+    };
+    let mut out = Vec::new();
+    for (a, b) in ranges {
+        if a < first {
+            out.push((Ivl::new(a, b.min(first)), span(first)?));
+        }
+        let (ca, cb) = (a.max(first), b.min(last));
+        if ca <= cb {
+            let mut lo = ca;
+            for &k in kv.knots().iter().filter(|&&k| k > ca && k < cb) {
+                if k > lo {
+                    out.push((Ivl::new(lo, k), span(0.5 * (lo + k))?));
+                    lo = k;
+                }
+            }
+            out.push((Ivl::new(lo, cb), span(0.5 * (lo + cb))?));
+        }
+        if b > last {
+            out.push((Ivl::new(a.max(last), b), span(last)?));
+        }
+    }
+    Some(out)
+}
+
+/// The partials to order `N` of the form `n` over `u × v` ([`form_parts`] in each
+/// direction, the periods `domain`'s), each part on its own piece
+/// ([`NurbsSurface::partials_over_piece`]: the homogeneous Taylor polynomial at the part's
+/// middle, then the quotient in intervals), and the hull.
+fn form_jet<const N: usize>(
+    n: &NurbsSurface<3>,
+    domain: &scx_num::domain::UvDomain,
+    u: Ivl,
+    v: Ivl,
+) -> Option<SurfaceJet<[Ivl; 3], N>> {
+    let us = form_parts(n.knot_vector(ParamAxis::U), u, period(&domain.u))?;
+    let vs = form_parts(n.knot_vector(ParamAxis::V), v, period(&domain.v))?;
+    let mut out: Option<SurfaceJet<[Ivl; 3], N>> = None;
+    for &(ur, ku) in &us {
+        for &(vr, kv) in &vs {
+            let p = n
+                .partials_over_piece::<N>([ku, kv], [ur, vr], About::Origin)
+                .ok()?;
+            out = Some(match out {
+                None => p,
+                Some(h) => SurfaceJet::from_fn(|i, j| match (h.get(i, j), p.get(i, j)) {
+                    (Some([a0, a1, a2]), Some([b0, b1, b2])) => {
+                        [a0.hull(b0), a1.hull(b1), a2.hull(b2)]
+                    }
+                    _ => [Ivl::new(f64::NEG_INFINITY, f64::INFINITY); 3],
+                }),
+            });
+        }
+    }
+    out
+}
+
+/// The partial `(i, j)` of a form's jet as a vector.
+fn form_at<const N: usize>(j: &SurfaceJet<[Ivl; 3], N>, i: usize, k: usize) -> Option<Vec3<Ivl>> {
+    j.get(i, k).map(|[x, y, z]| Vec3::new(x, y, z))
+}
+
+/// The point and first partials of support `sup` over `u × v`: through its NURBS form
+/// where it has one ([`nurbs_form`]), else its surface's own ([`Surface::jet1_over`]).
+pub(super) fn jet1(sup: &Support<'_>, u: Ivl, v: Ivl) -> Option<Jet1> {
+    match &sup.form {
+        Some(n) => {
+            let j = form_jet::<1>(n, &sup.domain, u, v)?;
+            Some(Jet1 {
+                p: form_at(&j, 0, 0)?,
+                su: form_at(&j, 1, 0)?,
+                sv: form_at(&j, 0, 1)?,
+            })
+        }
+        None => sup.surface.jet1_over(extent(u, v)?),
+    }
+}
+
+/// The point and partials to order 2 of support `sup` over `u × v`, as [`jet1`].
+pub(super) fn jet2(sup: &Support<'_>, u: Ivl, v: Ivl) -> Option<Jet> {
+    match &sup.form {
+        Some(n) => {
+            let j = form_jet::<2>(n, &sup.domain, u, v)?;
+            Some(Jet {
+                p: form_at(&j, 0, 0)?,
+                su: form_at(&j, 1, 0)?,
+                sv: form_at(&j, 0, 1)?,
+                suu: form_at(&j, 2, 0)?,
+                suv: form_at(&j, 1, 1)?,
+                svv: form_at(&j, 0, 2)?,
+            })
+        }
+        None => sup.surface.jet_over(extent(u, v)?),
+    }
+}
+
+/// The point of support `sup` over `u × v`, as [`jet1`].
+fn point_of(sup: &Support<'_>, u: Ivl, v: Ivl) -> Option<Vec3<Ivl>> {
+    match &sup.form {
+        Some(n) => form_at(&form_jet::<0>(n, &sup.domain, u, v)?, 0, 0),
+        None => point_over(sup.surface, u, v),
+    }
 }
 
 /// The point of `surface` over `u × v`.
-fn point_over(surface: &Surface, u: Ivl, v: Ivl) -> Option<Vec3<Ivl>> {
+pub(super) fn point_over(surface: &Surface, u: Ivl, v: Ivl) -> Option<Vec3<Ivl>> {
     let b = surface.box_over(extent(u, v)?)?;
     let (lo, hi) = (b.min(), b.max());
     Some(Vec3::new(
@@ -164,20 +414,71 @@ fn unwrap(x: f64, near: f64, p: Option<f64>) -> f64 {
 
 /// Krawczyk's test about `δ = 0` for the equations `value` and their Jacobian by columns
 /// `jacobian`, preconditioned by the Jacobian's middle at 0 inverted: the box holding the
-/// root (the only one in the box the test ran on).
+/// root and the box the test ran on, in which it is the only one.
 fn krawczyk_zero(
     value: impl Fn([Ivl; 2]) -> Option<[Ivl; 2]>,
     jacobian: impl Fn([Ivl; 2]) -> Option<[[Ivl; 2]; 2]>,
-) -> Option<[Ivl; 2]> {
+) -> Option<ProvedRoot<2>> {
     let j = jacobian([Ivl::from(0.0); 2])?;
     let c = j.map(|col| col.map(Ivl::mid)).inverse_of_columns()?;
     let proved =
         krawczyk_region::<Never, _, _, 2>([0.0; 2], c, |d| Ok(value(d)), |d| Ok(jacobian(d)));
     let Ok(p) = proved;
-    p.map(|p| p.root)
+    p
+}
+
+/// Krawczyk's test about `mid` for the chain's boxes ([`Joint::prove_chain`], the pin's
+/// `krawczyk_about`): preconditioned by the Jacobian's middle at `mid` inverted, widening
+/// only the unknowns whose `K` is not inside, for at most [`CHAIN_KRAWCZYK_STEPS`] steps
+/// ([`krawczyk_by_component`]).
+fn krawczyk_chain(
+    mid: [f64; 2],
+    value: impl Fn([Ivl; 2]) -> Option<[Ivl; 2]>,
+    jacobian: impl Fn([Ivl; 2]) -> Option<[[Ivl; 2]; 2]>,
+) -> Option<ProvedRoot<2>> {
+    let j = jacobian(mid.map(Ivl::from))?;
+    let c = j.map(|col| col.map(Ivl::mid)).inverse_of_columns()?;
+    let proved = krawczyk_by_component::<Never, _, _, 2>(
+        mid,
+        c,
+        |d| Ok(value(d)),
+        |d| Ok(jacobian(d)),
+        CHAIN_KRAWCZYK_STEPS,
+    );
+    let Ok(p) = proved;
+    p
+}
+
+/// The joint's edge over a piece `lo..hi` about its middle `t̃`, as the chain's boxes read
+/// it: `t − t̃` over the piece, `e(t̃)` and `e′(t̃)`, `e`, `e′` and `e″` over the piece.
+#[derive(Clone, Copy)]
+struct EdgeOver {
+    dt: Ivl,
+    /// `e` over the piece.
+    e: Vec3<Ivl>,
+    em: Vec3<Ivl>,
+    dm: Vec3<Ivl>,
+    d: Vec3<Ivl>,
+    dd: Vec3<Ivl>,
 }
 
 impl Joint<'_> {
+    /// The edge's enclosures over `lo..hi` about `tm` ([`EdgeOver`]).
+    fn edge_over(&self, lo: f64, hi: f64, tm: f64) -> EdgeOver {
+        let at_mid = self.curve.enclose_derivs_over::<1>(Ivl::from(tm));
+        let over = self.curve.enclose_derivs_over::<2>(Ivl::new(lo, hi));
+        let [dm] = at_mid.d;
+        let [d, dd] = over.d;
+        EdgeOver {
+            dt: Ivl::new(lo, hi) - Ivl::from(tm),
+            e: over.point.to_vec(),
+            em: at_mid.point.to_vec(),
+            dm,
+            d,
+            dd,
+        }
+    }
+
     /// The parameters the proofs over `a..b` start from: its ends and the joint's breaks
     /// inside it, each stretch split evenly so there are at least four, the first stations
     /// [`Joint::segment`] makes its net through.
@@ -187,9 +488,10 @@ impl Joint<'_> {
         super::spread(&breaks, 3_usize.div_ceil(spans).max(1))
     }
 
-    /// Proves the feet at the joint's legs over the segment `a..b`: each side on its own,
-    /// then the corner's rise. The definition's, not the net's: it reads the joint, the
-    /// legs and the segment only.
+    /// Proves the feet under the leg law `law` over the segment `a..b` (the pin's
+    /// `prove_law`; the joint's whole legs: its `prove_segment`): each side on its own over
+    /// the part [`LegLaw::proved`] gives, then the corner's rise over all of `a..b`. The
+    /// definition's, not the net's: it reads the joint, the law and the segment only.
     ///
     /// # Errors
     ///
@@ -198,34 +500,44 @@ impl Joint<'_> {
     /// else [`BeadUnsupported::NotCertified`]; [`BeadRefusal::NotInsideCorner`] where the
     /// rise is proved of two signs, [`BeadUnsupported::NotCertified`] where its sign is not
     /// decided; budget and stop.
-    pub(super) fn prove_segment(
+    pub(super) fn prove_law(
         &self,
+        law: LegLaw,
         a: f64,
         b: f64,
         budget: &mut Budget,
         cx: &Cx<'_>,
     ) -> Result<SegmentProof, BeadError> {
-        let legs = self.legs();
+        let legs = law.legs;
+        let within = law.proved(a, b);
+        let [lo, hi] = within;
         // both sides' stations first, then their pieces: a station not made is refused
         // before a piece not proved
         let mut works = Vec::with_capacity(2);
         for i in 0..2 {
-            match self.side_pieces(i, a, b, budget, cx)? {
+            match self.side_pieces(i, law, lo, hi, budget, cx)? {
                 Ok(work) => works.push(work),
-                Err(miss) => return Err(self.side_refusal(i, miss, legs)),
+                Err(miss) => return Err(self.side_refusal(i, miss, legs, budget, cx)?),
             }
         }
-        let mut proof = SegmentProof::default();
+        let mut proof = SegmentProof {
+            within,
+            ..SegmentProof::default()
+        };
         for (i, work) in works.into_iter().enumerate() {
-            match self.prove_work(i, work, budget, cx)? {
+            match self.prove_work(i, law, work, budget, cx)? {
                 Ok((pieces, halvings, stations)) => {
                     proof.halvings += halvings;
+                    // (a zone's pieces are proved without their chains)
+                    if law.ramp.is_none() {
+                        proof.chains += pieces.len();
+                    }
                     proof.stations += stations;
                     if let Some(side) = proof.sides.get_mut(i) {
                         *side = pieces;
                     }
                 }
-                Err(miss) => return Err(self.side_refusal(i, miss, legs)),
+                Err(miss) => return Err(self.side_refusal(i, miss, legs, budget, cx)?),
             }
         }
         self.prove_rise(a, b, budget, cx)?;
@@ -244,15 +556,27 @@ impl Joint<'_> {
     }
 
     /// The refusal of side `i`'s feet not proved for `miss`.
-    fn side_refusal(&self, i: usize, miss: SideMiss, legs: [f64; 2]) -> BeadError {
+    fn side_refusal(
+        &self,
+        i: usize,
+        miss: SideMiss,
+        legs: [f64; 2],
+        budget: &mut Budget,
+        cx: &Cx<'_>,
+    ) -> Result<BeadError, BeadError> {
         match miss {
-            SideMiss::Foot { t, miss } => self.refusal(t, i, legs, miss),
-            SideMiss::Unproved { graze: Some(t), .. } => self.refusal(t, i, legs, Miss::NoToe),
+            SideMiss::Foot { t, miss } => self.refusal(t, i, legs, miss, budget, cx),
+            SideMiss::Unproved { graze: Some(t), .. } => {
+                self.refusal(t, i, legs, Miss::NoToe, budget, cx)
+            }
             SideMiss::Unproved {
                 halvings,
                 stations,
                 graze: None,
-            } => BeadError::Unsupported(BeadUnsupported::NotCertified { halvings, stations }),
+            } => Ok(BeadError::Unsupported(BeadUnsupported::NotCertified {
+                halvings,
+                stations,
+            })),
         }
     }
 
@@ -285,40 +609,42 @@ impl Joint<'_> {
 
     /// Side `i`'s toes at the segment's [`Joint::proof_stations`], each from the one before,
     /// and its pieces between them ([`Joint::side_work`]); or the toe not made.
-    fn side_pieces(
+    pub(super) fn side_pieces(
         &self,
         i: usize,
+        law: LegLaw,
         a: f64,
         b: f64,
         budget: &mut Budget,
         cx: &Cx<'_>,
     ) -> Result<Result<SideWork, SideMiss>, BeadError> {
-        let z = self.legs().get(i).copied().unwrap_or(0.0);
         let mut solved: Vec<Toe> = Vec::new();
         for t in self.proof_stations(a, b) {
-            match self.side_toe(i, t, z, solved.last(), budget, cx)? {
+            match self.side_toe(i, t, law.leg(i, t), solved.last(), budget, cx)? {
                 Ok(s) => solved.push(s),
                 Err(miss) => return Ok(Err(SideMiss::Foot { t, miss })),
             }
         }
-        self.side_work(i, &solved, budget, cx)
+        self.side_work(i, law, &solved, budget, cx)
     }
 
     /// Side `i`'s pieces between its toes `solved`: each stretch cut into pieces no longer
-    /// than [`PIECE_OF_LEG`] of the smaller leg, their ends side `i`'s own toes.
+    /// than [`PIECE_OF_LEG`] of the smaller leg under `law` at either end, their ends side
+    /// `i`'s own toes, each at its leg under `law`.
     pub(super) fn side_work(
         &self,
         i: usize,
+        law: LegLaw,
         solved: &[Toe],
         budget: &mut Budget,
         cx: &Cx<'_>,
     ) -> Result<Result<SideWork, SideMiss>, BeadError> {
-        let legs = self.legs();
-        let z = legs.get(i).copied().unwrap_or(0.0);
-        let reach = legs[0].min(legs[1]) * PIECE_OF_LEG;
+        // the smaller leg at a parameter: the weld's, or in a zone the law's there
+        let least = |t: f64| law.at(t).iter().fold(f64::INFINITY, |m, leg| m.min(*leg));
         let mut work: Vec<(Toe, Toe, usize)> = Vec::new();
         for pair in solved.windows(2) {
             let &[a, b] = pair else { continue };
+            let reach = least(a.t).min(least(b.t)) * PIECE_OF_LEG;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let count = (a.root.distance(b.root) / reach)
                 .ceil()
@@ -329,7 +655,7 @@ impl Joint<'_> {
                     b
                 } else {
                     let t = a.t + (b.t - a.t) * j as f64 / count as f64;
-                    match self.side_toe(i, t, z, Some(&from), budget, cx)? {
+                    match self.side_toe(i, t, law.leg(i, t), Some(&from), budget, cx)? {
                         Ok(s) => s,
                         Err(miss) => return Ok(Err(SideMiss::Foot { t, miss })),
                     }
@@ -342,24 +668,38 @@ impl Joint<'_> {
         Ok(Ok((work, solved.len())))
     }
 
-    /// Proves side `i`'s feet over its pieces `work` ([`Joint::prove_piece`]), halving a
-    /// piece not proved at most [`PROOF_HALVINGS`] times: its pieces, the halvings and the
-    /// stations, or the miss.
+    /// Proves side `i`'s feet over its pieces `work` ([`Joint::prove_piece`]) under `law`,
+    /// each piece's leg enclosed between its ends' (the law is monotone over a zone), and
+    /// where the leg holds over the piece the chain from the root to its foot
+    /// ([`Joint::prove_chain`]), halving a piece not proved at most [`PROOF_HALVINGS`]
+    /// times: its pieces, the halvings and the stations, or the miss.
     pub(super) fn prove_work(
         &self,
         i: usize,
+        law: LegLaw,
         work: SideWork,
         budget: &mut Budget,
         cx: &Cx<'_>,
     ) -> Result<Result<SideProved, SideMiss>, BeadError> {
-        let z = self.legs().get(i).copied().unwrap_or(0.0);
         let (mut work, mut stations) = work;
         let mut pieces = Vec::with_capacity(work.len());
         let mut halvings = 0;
         while let Some((a, b, depth)) = work.pop() {
             cx.stop.check()?;
             budget.charge(1)?;
-            if let Some(path) = self.prove_piece(i, &a, &b, z) {
+            let (za, zb) = (law.leg(i, a.t), law.leg(i, b.t));
+            let z = Ivl::new(za.min(zb), za.max(zb));
+            let mut proved = self.prove_piece(i, &a, &b, z);
+            // the chain where the leg holds over the piece; in a shaped end's zone, where it
+            // changes, the feet alone are proved
+            if let Some(path) = proved.filter(|_| za == zb)
+                && self
+                    .prove_chain(i, &a, &b, za, &path, None, budget, cx)?
+                    .is_none()
+            {
+                proved = None;
+            }
+            if let Some(path) = proved {
                 pieces.push(SidePiece {
                     from: a.t.min(b.t),
                     to: a.t.max(b.t),
@@ -375,7 +715,7 @@ impl Joint<'_> {
                 }));
             }
             let m = 0.5 * (a.t + b.t);
-            let mid = match self.side_toe(i, m, z, Some(&a), budget, cx)? {
+            let mid = match self.side_toe(i, m, law.leg(i, m), Some(&a), budget, cx)? {
                 Ok(s) => s,
                 Err(miss) => return Ok(Err(SideMiss::Foot { t: m, miss })),
             };
@@ -402,16 +742,15 @@ impl Joint<'_> {
         })
     }
 
-    /// Krawczyk's test for side `i`'s foot over the piece from `a` to `b` at the leg `z`,
+    /// Krawczyk's test for side `i`'s foot over the piece from `a` to `b` at every leg of `z`,
     /// about the straight path between the ends' feet on the support's parameters plus a
     /// correction `δ`; `w(t) = S(x(t)) − e(t)` in its centred form `w(t̃) + w′ (t − t̃)`, `w′
     /// = S_u s_u + S_v s_v − e′` (the root and the toe move together, and the centred form
     /// keeps them together). The equations `G₁ = w·e′`, `G₂ = |w|² − z²` in their centred
     /// form along the path. The path, or `None` where the test does not pass or its box does
     /// not hold the ends' feet (`δ = 0`).
-    pub(super) fn prove_piece(&self, i: usize, a: &Toe, b: &Toe, z: f64) -> Option<PiecePath> {
+    pub(super) fn prove_piece(&self, i: usize, a: &Toe, b: &Toe, z: Ivl) -> Option<PiecePath> {
         let sup = self.supports.get(i)?;
-        let surface = sup.surface;
         let ua = a.uv;
         let pu = period(&sup.domain.u);
         let pv = period(&sup.domain.v);
@@ -435,14 +774,14 @@ impl Joint<'_> {
         // first partials over the box x(T) + δ; and w at t̃
         let centred = |delta: [Ivl; 2]| {
             let [d0, d1] = delta;
-            let here = point_over(surface, m0 + d0, m1 + d1)?;
-            let p = jet1(surface, m0 + d0 + s0 * dt, m1 + d1 + s1 * dt)?;
+            let here = point_of(sup, m0 + d0, m1 + d1)?;
+            let p = jet1(sup, m0 + d0 + s0 * dt, m1 + d1 + s1 * dt)?;
             let rate = p.su * s0 + p.sv * s1 - d;
             let wm = here - em;
             let w = wm + rate * dt;
             Some((w, rate, p.su, p.sv, wm))
         };
-        let zz = Ivl::from(z) * Ivl::from(z);
+        let zz = z * z;
         let two = Ivl::from(2.0);
         // G(t̃) + G′(T) (t − t̃), G′ the total rate along the path (w′·e′ + w·e″, 2 w·w′),
         // which nearly vanishes where the path follows the foot
@@ -460,9 +799,324 @@ impl Joint<'_> {
         };
         // proved: one foot in the box for every t, and the box holds the path's ends (the
         // toes, δ = 0 there), so that foot is theirs
-        let held = krawczyk_zero(value, jacobian)
-            .filter(|h| h.iter().all(|x| x.lo <= 0.0 && x.hi >= 0.0))?;
-        Some(PiecePath { mid, slope, held })
+        let ProvedRoot { root: held, region } = krawczyk_zero(value, jacobian)
+            .filter(|p| p.root.iter().all(|x| x.lo <= 0.0 && x.hi >= 0.0))?;
+        Some(PiecePath {
+            mid,
+            slope,
+            held,
+            region,
+        })
+    }
+
+    /// The chain from the root to side `i`'s foot over the piece from `a` to `b`, the foot
+    /// proved about `foot` ([`Joint::prove_piece`]) at the leg `z` (the pin's
+    /// `prove_chain`): for every `t` of the piece, the points of the support's section in
+    /// the station's plane at each distance `ρ` from the root, `ρ` from near the root to
+    /// `z`, are one branch, one point at each `ρ`, that leaves the root along the face (on
+    /// the side the support's `side` names) and ends in the foot. So the foot is the first
+    /// point of that branch at the leg: the toe a leg gauge finds, not a point of the
+    /// section that curves back, or of another sheet of it.
+    ///
+    /// The leg is climbed in steps from [`CHAIN_FIRST`] of it, each [`CHAIN_GROWTH`] times
+    /// as far from the root as the one before, each a box ([`Joint::prove_box`]: Krawczyk's
+    /// test with `t` over the piece and `ρ` over the step), the last about the foot's own
+    /// path. Below the first step, where the equations' two rows meet at the root (`|S −
+    /// e|² = ρ²` loses its rank), the points are taken as `x = r(t) + ρ y` about the root's
+    /// path `r(t)` (the stations' roots on the support, joined), and the test runs on `y`
+    /// with the equations divided by `ρ` and `ρ²` (`W = (S(x) − e)/ρ`: `W·e′ = 0`, `|W|² =
+    /// 1`), from `ρ` = [`ROOT_GAP`] times the bound on the gap `S(r(t)) − e(t)`. There `W`
+    /// leaves along the face: `W·b > 0`, `b` the side times `n × e′`. Where two boxes meet,
+    /// the branch's point at the piece's middle `t̃` is proved to rounding (a box of no
+    /// extent in `t` and `ρ`) and lies strictly inside the regions of both, each of which
+    /// holds one root only; the toe's lies so in the last box's and in the foot's own. Each
+    /// box's root is continuous in `t` and `ρ` (its Jacobian is regular over its region), so
+    /// the boxes' roots are one branch over all of the piece.
+    ///
+    /// `Some(n)` where it is proved, `n` the support's normal `S_u × S_v` over the root's
+    /// path; `None` where any of it is not proved. With `cover`, each box's points of the
+    /// branch are enclosed and added to it (the support over the box's region of the
+    /// parameters, at the box's `t` and `ρ`), with a ball of the first's reach about the
+    /// joint's piece for the points nearer the root ([`StripCover`]).
+    ///
+    /// # Errors
+    ///
+    /// Budget and stop.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn prove_chain(
+        &self,
+        i: usize,
+        a: &Toe,
+        b: &Toe,
+        z: f64,
+        foot: &PiecePath,
+        mut cover: Option<&mut StripCover>,
+        budget: &mut Budget,
+        cx: &Cx<'_>,
+    ) -> Result<Option<Vec3<Ivl>>, BeadError> {
+        let Some(sup) = self.supports.get(i) else {
+            return Ok(None);
+        };
+        let span = b.t - a.t;
+        if span == 0.0 || z <= 0.0 || !z.is_finite() {
+            return Ok(None);
+        }
+        budget.charge(1)?;
+        let (lo, hi) = (a.t.min(b.t), a.t.max(b.t));
+        let tm = 0.5 * (lo + hi);
+        // the edge over the piece and at t̃, once for all the boxes
+        let edge = self.edge_over(lo, hi, tm);
+        let at_tm = self.edge_over(tm, tm, tm);
+        let EdgeOver {
+            dt, em, dm, d, dd, ..
+        } = edge;
+        // the roots on the support, on the foot's side of a seam
+        let (pu, pv) = (period(&sup.domain.u), period(&sup.domain.v));
+        let near = |p: Point2, n: Point2| Point2::new(unwrap(p.x, n.x, pu), unwrap(p.y, n.y, pv));
+        let [fm0, fm1] = foot.mid;
+        let ra = near(a.root_uv, Point2::new(fm0, fm1));
+        let rb = near(b.root_uv, ra);
+        let mr = [0.5 * (ra.x + rb.x), 0.5 * (ra.y + rb.y)];
+        let [mr0, mr1] = mr;
+        let sr = [(rb.x - ra.x) / span, (rb.y - ra.y) / span];
+        let [m0, m1] = mr.map(Ivl::from);
+        let [s0, s1] = sr.map(Ivl::from);
+        let path = [m0 + s0 * dt, m1 + s1 * dt];
+        let [p0, p1] = path;
+        let (Some(pm), Some(pr)) = (jet1(sup, m0, m1), jet2(sup, p0, p1)) else {
+            return Ok(None);
+        };
+        // the gap S(r(t)) − e(t), to second order about t̃ (to first, the root's travel along
+        // the joint would enter it at its full size)
+        let two = Ivl::from(2.0);
+        let g0 = pm.p - em;
+        let g1 = pm.su * s0 + pm.sv * s1 - dm;
+        let g2 = pr.suu * (s0 * s0) + pr.suv * (two * s0 * s1) + pr.svv * (s1 * s1) - dd;
+        let h = Ivl::from(dt.mag());
+        let dt2 = Ivl::new(0.0, (h * h).hi);
+        let gap = g0 + g1 * dt + g2 * (Ivl::from(0.5) * dt2);
+        let mut steps: Vec<f64> = Vec::new();
+        let mut up = z * CHAIN_FIRST;
+        steps.push(up);
+        while up < z {
+            up = (up * CHAIN_GROWTH).min(z);
+            steps.push(up);
+        }
+        let Some(&first) = steps.first() else {
+            return Ok(None);
+        };
+        let start = (ROOT_GAP * gap.norm().hi).max(f64::MIN_POSITIVE);
+        if !start.is_finite() || start >= first {
+            return Ok(None);
+        }
+        // the branch's points at t̃ at each step's leg (the station's foot there); the boxes
+        // are anchored at them, the last at the foot's path's middle
+        let Some((root, tangent)) = self.root_at(tm) else {
+            return Ok(None);
+        };
+        let mut x: Vec<[f64; 2]> = Vec::with_capacity(steps.len());
+        let mut at = Point2::new(mr0, mr1);
+        for &rho in &steps {
+            let Ok((_, uv, _)) = self.foot(i, root, tangent, rho, None, budget, cx)? else {
+                return Ok(None);
+            };
+            at = near(uv, at);
+            x.push([at.x, at.y]);
+        }
+        // each of them proved at its own (t̃, ρ), to rounding: where two boxes meet, this point
+        // in the regions of both (each the only root there) makes their roots one
+        let mut held: Vec<[Ivl; 2]> = Vec::with_capacity(steps.len());
+        for (&rho, &[u, v]) in steps.iter().zip(&x) {
+            let Some(p) = Self::prove_box(sup, &at_tm, [rho, rho], rho, [u, v], [0.0; 2], [0.0; 2])
+            else {
+                return Ok(None);
+            };
+            let [k0, k1] = p.root;
+            held.push([Ivl::from(u) + k0, Ivl::from(v) + k1]);
+        }
+        if let Some(last) = x.last_mut() {
+            *last = foot.mid;
+        }
+        let normal = pr.su.cross(pr.sv);
+        // below the first step: y = (x − r(t))/ρ about the first point, W = gap/ρ + S̄_x y
+        // (S̄_x the support's partials over the segment from r(t) to x, in r(T) + [0, ρ₁] Y)
+        let Some(&[x1u, x1v]) = x.first() else {
+            return Ok(None);
+        };
+        let y_mid = [(x1u - mr0) / first, (x1v - mr1) / first];
+        let lifted_gap = gap * (Ivl::from(1.0) / Ivl::new(start, first));
+        let reach = Ivl::new(0.0, first);
+        let lift = |y: [Ivl; 2]| {
+            let [y0, y1] = y;
+            let p = jet1(sup, p0 + reach * y0, p1 + reach * y1)?;
+            let w = lifted_gap + (p.su * y0 + p.sv * y1);
+            Some((w, p.su, p.sv))
+        };
+        let value = |y: [Ivl; 2]| lift(y).map(|(w, ..)| [w.dot(d), w.dot(w) - Ivl::from(1.0)]);
+        let jacobian = |y: [Ivl; 2]| {
+            lift(y).map(|(w, su, sv)| [[su.dot(d), two * w.dot(su)], [sv.dot(d), two * w.dot(sv)]])
+        };
+        let Some(ProvedRoot { root: ky, region }) = krawczyk_chain(y_mid, value, jacobian) else {
+            return Ok(None);
+        };
+        // it leaves along the face
+        let Some((w, ..)) = lift(ky) else {
+            return Ok(None);
+        };
+        let into = w.dot(normal.cross(d)) * Ivl::from(sup.side);
+        if into.lo <= 0.0 {
+            return Ok(None);
+        }
+        // the strip's points below the first step, `x = r(t) + ρ y` with `ρ` from `start` to
+        // the first step and `y` in Krawczyk's box: their enclosure; and those nearer the
+        // root than `start`, in the ball of that radius about the joint's piece
+        if let Some(c) = cover.as_deref_mut() {
+            let [ky0, ky1] = ky;
+            let Some(q) = point_of(sup, p0 + reach * ky0, p1 + reach * ky1) else {
+                return Ok(None);
+            };
+            c.boxes.push(([lo, hi], q));
+            let ball = Ivl::new(-start, start);
+            let e = edge.e;
+            c.boxes
+                .push(([lo, hi], Vec3::new(e.x + ball, e.y + ball, e.z + ball)));
+        }
+        // the point at (t̃, ρ₁) in its region: y = (x − r(t̃))/ρ₁
+        let inside = |e: Ivl, r: Ivl| e.lo > r.lo && e.hi < r.hi;
+        let Some(&[p0u, p0v]) = held.first() else {
+            return Ok(None);
+        };
+        let [g0r, g1r] = region;
+        let lift1 = Ivl::from(1.0) / Ivl::from(first);
+        if !inside((p0u - m0) * lift1, g0r) || !inside((p0v - m1) * lift1, g1r) {
+            return Ok(None);
+        }
+        let tops = steps.len().saturating_sub(1);
+        for (q, ((r, p), h)) in steps
+            .windows(2)
+            .zip(x.windows(2))
+            .zip(held.windows(2))
+            .enumerate()
+        {
+            cx.stop.check()?;
+            let (&[r0, r1], &[[u0, v0], [u1, v1]], &[[a0, a1], [b0, b1]]) = (r, p, h) else {
+                return Ok(None);
+            };
+            let top = q + 1 == tops;
+            // along the joint, the root's slope moved toward the foot's with the leg; the
+            // last step the foot's own
+            let along = if top {
+                foot.slope
+            } else {
+                let [fs0, fs1] = foot.slope;
+                let [rs0, rs1] = sr;
+                [rs0 + (fs0 - rs0) * r1 / z, rs1 + (fs1 - rs1) * r1 / z]
+            };
+            let out = [(u1 - u0) / (r1 - r0), (v1 - v0) / (r1 - r0)];
+            let Some(ProvedRoot {
+                root: kq,
+                region: yq,
+            }) = Self::prove_box(sup, &edge, [r0, r1], r1, [u1, v1], along, out)
+            else {
+                return Ok(None);
+            };
+            // the strip's points over the step: `x = mid + along (t − t̃) + out (ρ − r1) + δ`,
+            // `δ` in Krawczyk's box, and their enclosure
+            if let Some(c) = cover.as_deref_mut() {
+                let [o0, o1] = out;
+                let [l0, l1] = along;
+                let [d0, d1] = kq;
+                let back = Ivl::new(r0, r1) - Ivl::from(r1);
+                let x0 = Ivl::from(u1) + Ivl::from(l0) * dt + Ivl::from(o0) * back + d0;
+                let x1 = Ivl::from(v1) + Ivl::from(l1) * dt + Ivl::from(o1) * back + d1;
+                let Some(q) = point_of(sup, x0, x1) else {
+                    return Ok(None);
+                };
+                c.boxes.push(([lo, hi], q));
+            }
+            // the points at (t̃, r0) and (t̃, r1) in this box's region there
+            let [y0, y1] = yq;
+            let [o0, o1] = out;
+            let down = Ivl::from(r0) - Ivl::from(r1);
+            if !inside(a0, Ivl::from(u1) + Ivl::from(o0) * down + y0)
+                || !inside(a1, Ivl::from(v1) + Ivl::from(o1) * down + y1)
+                || !inside(b0, Ivl::from(u1) + y0)
+                || !inside(b1, Ivl::from(v1) + y1)
+            {
+                return Ok(None);
+            }
+            // and the toe at (t̃, z) in the foot's own region, about the same path
+            if top {
+                let [f0, f1] = foot.region;
+                if !inside(b0, Ivl::from(u1) + f0) || !inside(b1, Ivl::from(v1) + f1) {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(normal))
+    }
+
+    /// Krawczyk's test for support `sup`'s points at the distances `r` from the root
+    /// over the piece `t` of the joint (the pin's `prove_box`): the point of the support in
+    /// the plane square to the joint through `e(t)` at the distance `ρ` from it, for every
+    /// `t` in `t` and `ρ` in `r`, about the path `x(t, ρ) = mid + along (t − tm) + out (ρ −
+    /// rm) + δ` ([`Joint::prove_piece`]'s test with the distance a range too, its equations
+    /// centred in both: `G₁ = w·e′`, `G₂ = |w|² − ρ²`, their rates in `ρ` `w_ρ·e′` and `2
+    /// w·w_ρ − 2ρ`, `w_ρ = S_u out_u + S_v out_v`). Proved, Krawczyk's box of `δ` (one point
+    /// in it for every `t` and `ρ`) and the box the test ran on (that point the only one in
+    /// it); `None` where it is not proved.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_box(
+        sup: &Support<'_>,
+        edge: &EdgeOver,
+        r: [f64; 2],
+        rm: f64,
+        mid: [f64; 2],
+        along: [f64; 2],
+        out: [f64; 2],
+    ) -> Option<ProvedRoot<2>> {
+        let [r0, r1] = r;
+        let EdgeOver {
+            dt, em, dm, d, dd, ..
+        } = *edge;
+        let rho = Ivl::new(r0, r1);
+        let dr = rho - Ivl::from(rm);
+        let [m0, m1] = mid.map(Ivl::from);
+        let [s0, s1] = along.map(Ivl::from);
+        let [q0, q1] = out.map(Ivl::from);
+        let two = Ivl::from(2.0);
+        // w over the δ box, the piece and the step, centred at (t̃, rm); its rates along the
+        // joint and out along the leg; S's first partials over the swept box; w at (t̃, rm)
+        let centred = |delta: [Ivl; 2]| {
+            let [d0, d1] = delta;
+            let here = point_of(sup, m0 + d0, m1 + d1)?;
+            let p = jet1(
+                sup,
+                m0 + d0 + s0 * dt + q0 * dr,
+                m1 + d1 + s1 * dt + q1 * dr,
+            )?;
+            let rate = p.su * s0 + p.sv * s1 - d;
+            let outward = p.su * q0 + p.sv * q1;
+            let wm = here - em;
+            let w = wm + rate * dt + outward * dr;
+            Some((w, rate, outward, p.su, p.sv, wm))
+        };
+        let rr = Ivl::from(rm) * Ivl::from(rm);
+        let value = |delta: [Ivl; 2]| {
+            centred(delta).map(|(w, rate, outward, _, _, wm)| {
+                let g1 = wm.dot(dm) + (rate.dot(d) + w.dot(dd)) * dt + outward.dot(d) * dr;
+                let g2 = wm.dot(wm) - rr
+                    + two * w.dot(rate) * dt
+                    + (two * w.dot(outward) - two * rho) * dr;
+                [g1, g2]
+            })
+        };
+        let jacobian = |delta: [Ivl; 2]| {
+            centred(delta).map(|(w, _, _, su, sv, _)| {
+                [[su.dot(d), two * w.dot(su)], [sv.dot(d), two * w.dot(sv)]]
+            })
+        };
+        krawczyk_chain([0.0; 2], value, jacobian)
     }
 
     /// Proves that the corner's rise `(n₁ × n₂)·e′` keeps one sign over `a..b`, each normal
@@ -565,7 +1219,7 @@ impl Joint<'_> {
         };
         Ok(self
             .root_box(i, ua, ub, lo, hi)
-            .and_then(|[u, v]| jet1(sup.surface, u, v))
+            .and_then(|[u, v]| jet1(sup, u, v))
             .map(|j| j.su.cross(j.sv)))
     }
 
@@ -578,7 +1232,6 @@ impl Joint<'_> {
     /// does not pass.
     fn root_box(&self, i: usize, ua: Point2, ub: Point2, lo: f64, hi: f64) -> Option<[Ivl; 2]> {
         let sup = self.supports.get(i)?;
-        let surface = sup.surface;
         let ub = Point2::new(
             unwrap(ub.x, ua.x, period(&sup.domain.u)),
             unwrap(ub.y, ua.y, period(&sup.domain.v)),
@@ -598,12 +1251,12 @@ impl Joint<'_> {
             .to_vec();
         let [rate_e] = self.curve.enclose_derivs_over::<1>(Ivl::new(lo, hi)).d;
         // the two fixed directions: the partials at the path's middle
-        let here = jet1(surface, m0, m1)?;
+        let here = jet1(sup, m0, m1)?;
         let (along_u, along_v) = (middle(here.su), middle(here.sv));
         let centred = |delta: [Ivl; 2]| {
             let [d0, d1] = delta;
-            let at = point_over(surface, m0 + d0, m1 + d1)?;
-            let p = jet1(surface, m0 + d0 + s0 * dt, m1 + d1 + s1 * dt)?;
+            let at = point_of(sup, m0 + d0, m1 + d1)?;
+            let p = jet1(sup, m0 + d0 + s0 * dt, m1 + d1 + s1 * dt)?;
             let rate = p.su * s0 + p.sv * s1 - rate_e;
             Some((at - em, rate, p.su, p.sv))
         };
@@ -623,7 +1276,7 @@ impl Joint<'_> {
                 ]
             })
         };
-        let [d0, d1] = krawczyk_zero(value, jacobian)?;
+        let [d0, d1] = krawczyk_zero(value, jacobian)?.root;
         Some([m0 + d0 + s0 * dt, m1 + d1 + s1 * dt])
     }
 
@@ -671,7 +1324,7 @@ impl Joint<'_> {
         let [s0, s1] = piece.path.slope.map(Ivl::from);
         let [h0, h1] = piece.path.held;
         let (u, v) = (m0 + s0 * dt + h0, m1 + s1 * dt + h1);
-        let Some(held) = point_over(sup.surface, u, v) else {
+        let Some(held) = point_of(sup, u, v) else {
             return Ok(Err(Miss::NotProved));
         };
         let start = Point2::new(u.mid(), v.mid());
@@ -711,11 +1364,18 @@ mod tests {
     /// The x axis from 0 to 10, the floor z = 0 (natural normal +z, its face toward +y) and
     /// the wall y = 0 (natural normal −y, its face toward +z): a square inside corner.
     fn surfaces() -> (Curve, Surface, Surface) {
+        surfaces_at(core::f64::consts::FRAC_PI_2)
+    }
+
+    /// As [`surfaces`], the wall at `angle` from the floor about the x axis (its natural
+    /// normal `(0, −sin, cos)`, its face toward `(0, cos, sin)`).
+    fn surfaces_at(angle: f64) -> (Curve, Surface, Surface) {
         let o = Point3::new(0.0, 0.0, 0.0);
         let curve = Curve::Line(Line::new(o, Vec3::new(1.0, 0.0, 0.0)).unwrap());
         let floor = Surface::Plane(Plane::new(Frame::WORLD));
+        let (sin, cos) = fmath::sin_cos(angle);
         let wall = Surface::Plane(Plane::new(
-            Frame::new(o, Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0)).unwrap(),
+            Frame::new(o, Vec3::new(0.0, -sin, cos), Vec3::new(1.0, 0.0, 0.0)).unwrap(),
         ));
         (curve, floor, wall)
     }
@@ -752,6 +1412,7 @@ mod tests {
             side: 1.0,
             solid_front: false,
             leg: 5.0,
+            form: None,
         };
         Joint {
             edge: Some(EdgeId::from_raw(0)),
@@ -761,6 +1422,8 @@ mod tests {
             closed: false,
             supports: [support(0, floor), support(1, wall)],
             breaks: vec![0.0, 10.0],
+            within: vec![[0.0, 10.0]],
+            cuts: Vec::new(),
             owed: Owed::FootNet,
         }
     }
@@ -783,6 +1446,7 @@ mod tests {
         let (curve, floor, wall) = surfaces();
         let body = body(doc);
         let j = joint(&body, &curve, &floor, &wall);
+        let law = LegLaw::whole([5.0; 2]);
         let mut toes: Vec<Toe> = Vec::new();
         for t in [0.0, 2.5, 5.0] {
             let toe = j
@@ -790,17 +1454,23 @@ mod tests {
                 .unwrap();
             toes.push(toe.unwrap());
         }
-        let work = j.side_work(0, &toes, &mut budget, &cx).unwrap().unwrap();
-        let proved = j.prove_work(0, work, &mut budget, &cx).unwrap();
+        let work = j
+            .side_work(0, law, &toes, &mut budget, &cx)
+            .unwrap()
+            .unwrap();
+        let proved = j.prove_work(0, law, work, &mut budget, &cx).unwrap();
         assert!(proved.as_ref().is_ok_and(|p| p.0.len() >= 2), "{proved:?}");
         let last = toes.last_mut().unwrap();
         last.foot = last.root - (last.foot - last.root);
         last.uv = Point2::new(last.foot.x, last.foot.y);
-        let work = j.side_work(0, &toes, &mut budget, &cx).unwrap().unwrap();
-        let moved = j.prove_work(0, work, &mut budget, &cx).unwrap();
+        let work = j
+            .side_work(0, law, &toes, &mut budget, &cx)
+            .unwrap()
+            .unwrap();
+        let moved = j.prove_work(0, law, work, &mut budget, &cx).unwrap();
         assert!(matches!(moved, Err(SideMiss::Unproved { .. })), "{moved:?}");
 
-        let mut proof = j.prove_segment(0.0, 10.0, &mut budget, &cx).unwrap();
+        let mut proof = j.prove_law(law, 0.0, 10.0, &mut budget, &cx).unwrap();
         let t = 3.7;
         let made = j
             .try_station(t, [5.0; 2], None, Some(&proof), &mut budget, &cx)
@@ -819,6 +1489,55 @@ mod tests {
         assert!(matches!(off, Err((0, Miss::NotProved))), "{off:?}");
     }
 
+    /// Between planes at 60, 90 and 120 degrees, with equal and unequal legs, every piece of
+    /// each side's feet is joined to the root by a proved chain of boxes up the leg (the
+    /// pin's `the_feet_are_proved_between_the_stations`: one chain per piece, at least
+    /// three pieces a side). Read with the first side's sense turned, the same toes' chains
+    /// leave the root away from the face and are not proved.
+    #[test]
+    fn each_piece_s_foot_is_chained_to_the_root() {
+        let doc = Document::default();
+        let settings = Settings::new();
+        let mut scratch = Scratch::new();
+        let stop = Stop::new();
+        let cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let mut budget = cx.budget();
+        let body = body(doc);
+        for deg in [60.0_f64, 90.0, 120.0] {
+            let (curve, floor, wall) = surfaces_at(deg.to_radians());
+            let j = joint(&body, &curve, &floor, &wall);
+            for legs in [[5.0, 5.0], [4.0, 8.0]] {
+                let proof = j
+                    .prove_law(LegLaw::whole(legs), 0.0, 10.0, &mut budget, &cx)
+                    .unwrap();
+                let pieces = proof.sides.iter().map(Vec::len).sum::<usize>();
+                assert!(pieces >= 6, "{deg} {legs:?}: {proof:?}");
+                assert_eq!(proof.chains, pieces, "{deg} {legs:?}: {proof:?}");
+            }
+        }
+        let (curve, floor, wall) = surfaces();
+        let j = joint(&body, &curve, &floor, &wall);
+        let mut toes: Vec<Toe> = Vec::new();
+        for t in [0.0, 1.0] {
+            let toe = j
+                .side_toe(0, t, 5.0, toes.last(), &mut budget, &cx)
+                .unwrap();
+            toes.push(toe.unwrap());
+        }
+        let (a, b) = (&toes[0], &toes[1]);
+        let path = j.prove_piece(0, a, b, Ivl::from(5.0)).unwrap();
+        let chain = j
+            .prove_chain(0, a, b, 5.0, &path, None, &mut budget, &cx)
+            .unwrap();
+        assert!(chain.is_some());
+        let mut turned = j.clone();
+        turned.supports[0].side = -1.0;
+        let chain = turned
+            .prove_chain(0, a, b, 5.0, &path, None, &mut budget, &cx)
+            .unwrap();
+        assert!(chain.is_none(), "{chain:?}");
+    }
+
     /// The rise of a square inside corner is proved of one sign over the whole joint.
     #[test]
     fn the_rise_of_a_square_corner_is_proved() {
@@ -832,5 +1551,63 @@ mod tests {
         let body = body(doc);
         let j = joint(&body, &curve, &floor, &wall);
         j.prove_rise(0.0, 10.0, &mut budget, &cx).unwrap();
+    }
+
+    /// A shaped end's zone is proved under its leg law (PF591, the pin's `prove_law`): a
+    /// taper from its whole section at 4 to its tip at 0 is proved from 4 to where the legs
+    /// are a quarter of the weld's (1), each side's pieces covering that part; a station
+    /// there is solved from the pieces, at the law's legs (the closed form: the leg along
+    /// each face), and one nearer the tip than the proof reaches is searched, not refused. A
+    /// round's proof reaches `1 - sqrt(1 - 1/16)` of the zone from the tip.
+    #[test]
+    fn a_shaped_end_s_zone_is_proved_under_its_leg_law() {
+        use crate::BeadEnd;
+        let doc = Document::default();
+        let settings = Settings::new();
+        let mut scratch = Scratch::new();
+        let stop = Stop::new();
+        let cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let mut budget = cx.budget();
+        let (curve, floor, wall) = surfaces();
+        let body = body(doc);
+        let j = joint(&body, &curve, &floor, &wall);
+        let ramp = Ramp {
+            full: 4.0,
+            tip: 0.0,
+            shape: BeadEnd::Taper,
+        };
+        let law = LegLaw {
+            legs: [5.0; 2],
+            ramp: Some(ramp),
+        };
+        let proof = j.prove_law(law, 0.0, 4.0, &mut budget, &cx).unwrap();
+        assert_eq!(proof.within, [1.0, 4.0]);
+        for side in &proof.sides {
+            let from = side.iter().map(|p| p.from).fold(f64::INFINITY, f64::min);
+            let to = side.iter().map(|p| p.to).fold(f64::NEG_INFINITY, f64::max);
+            assert_eq!([from, to], [1.0, 4.0]);
+        }
+        for t in [2.5, 0.5] {
+            let z = law.at(t)[0];
+            let made = j
+                .try_station(t, law.at(t), None, Some(&proof), &mut budget, &cx)
+                .unwrap()
+                .unwrap();
+            let want = [Point3::new(t, z, 0.0), Point3::new(t, 0.0, z)];
+            for (foot, want) in made.feet.iter().zip(want) {
+                assert!(foot.distance(want) < 1e-9, "{t}: {foot:?} {want:?}");
+            }
+        }
+        let round = LegLaw {
+            legs: [5.0; 2],
+            ramp: Some(Ramp {
+                shape: BeadEnd::Round,
+                ..ramp
+            }),
+        };
+        let [lo, hi] = round.proved(0.0, 4.0);
+        assert_eq!(hi, 4.0);
+        assert!((lo - 4.0 * (1.0 - (1.0 - 1.0 / 16.0_f64).sqrt())).abs() < 1e-15);
+        assert!((round.at(lo)[0] - 1.25).abs() < 1e-12);
     }
 }

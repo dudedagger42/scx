@@ -13,8 +13,8 @@
 use core::f64::consts::PI;
 
 use scx_boolean::{
-    BooleanError, BooleanRefusal, BooleanUnsupported, Cut, CutRefusal, CutUnsupported, Imprinted,
-    imprint_curves,
+    BooleanError, BooleanOp, BooleanRefusal, BooleanUnsupported, Cut, CutRefusal, CutUnsupported,
+    Imprinted, boolean, imprint_curves,
 };
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, FaceId};
@@ -343,6 +343,40 @@ fn a_cylinder_wall_is_split_by_a_circle_round_it() {
     let r = run(&can, wall, &[circle([0.0, 0.0, 0.5], 1.0)]).unwrap();
     assert_areas(&r, &[PI, PI]);
     assert!((volume(&r.done.body) - PI).abs() <= 1e-9);
+}
+
+/// The wall of radius 1 and height 1 with its upper half gone from asin 0.3 round to a
+/// quarter turn. A line up the wall to the notch there runs on in the notch's side: the two
+/// share an end and nothing else, so the line cuts the wall (`PF937`; `Undecided` before).
+/// One that goes on along the side shares a stretch with it and stays undecided.
+#[test]
+fn a_line_that_a_boundary_edge_carries_on_cuts_a_wall() {
+    let doc = Document::default();
+    let (can, _) = can();
+    let tool = block(&frame([0.0, 0.3, 0.5]), [2.0; 3].map(Length::from_mm), &doc).unwrap();
+    let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let notched = boolean(&can, &tool.body, BooleanOp::Subtract, &mut cx)
+        .unwrap()
+        .body;
+    let wall = notched
+        .faces()
+        .find(|f| matches!(f.surface(), scx_surface::Surface::Cylinder(_)))
+        .unwrap()
+        .id();
+    let up = |x: f64, y: f64, top: f64| {
+        let l = Line::through(Point3::new(x, y, 0.0), Point3::new(x, y, 1.0)).unwrap();
+        Cut::over(Curve::Line(l), Extent1d::new(0.0, top).unwrap())
+    };
+    let r = run(&notched, wall, &[up(0.0, 1.0, 0.5), up(-1.0, 0.0, 1.0)]).unwrap();
+    let gone = 0.5 * (0.5 * PI - fmath::asin(0.3));
+    // the wall's seam at angle 0 bounds too
+    assert_areas(&r, &[0.5 * PI - gone, 0.5 * PI, PI]);
+    assert!((volume(&r.done.body) - volume(&notched)).abs() <= 1e-9);
+    assert_eq!(
+        run(&notched, wall, &[up(0.0, 1.0, 0.75)]).unwrap_err(),
+        BooleanError::Unsupported(BooleanUnsupported::Cut(CutUnsupported::Undecided(0)))
+    );
 }
 
 /// A 10 by 10 by 1 block turned `deg` degrees about z, and its top face; and the point of

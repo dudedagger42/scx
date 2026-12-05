@@ -5,7 +5,9 @@
 //! a wedge-shaped tool sheet cuts, whose straight sides are the same rulings, since the
 //! slot's dropped round ends belong to `BO16b`), `:627` (a cut that ends on another cut's line; here
 //! the tool is a T of three faces), and `trim_sheet`'s own `:147` (a bent cutter, 35 to 65)
-//! and `:250` (refusals).
+//! and `:250` (refusals). [`split_sheet`] the same way: its `:256` (every region of a
+//! sheet), `:322` (a closed body's open halves) and `:348` (refusals; the same sheet twice
+//! is one value here, not two operands).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -16,7 +18,7 @@
 use core::f64::consts::PI;
 use std::collections::BTreeMap;
 
-use scx_boolean::{BooleanError, BooleanRefusal, NoItems, TrimRefusal, trim};
+use scx_boolean::{BooleanError, BooleanRefusal, NoItems, TrimRefusal, split_sheet, trim};
 use scx_brep::op::{Cx, Done, NoTrace, Scratch, Settings};
 use scx_brep::{
     Brep, Document, Draft, EdgeGeom, EdgeId, EdgeShape, Entity, FaceRecord, Operand, Origin,
@@ -206,6 +208,14 @@ impl SheetDraft {
 
     fn finish(self) -> Brep {
         self.draft.finish(&self.doc).unwrap().0
+    }
+
+    /// The faces from here on in a shell of their own.
+    fn new_shell(&mut self) {
+        self.outside = self
+            .draft
+            .add_shell(ShellRecord::new(RegionId::OUTSIDE))
+            .unwrap();
     }
 }
 
@@ -576,4 +586,160 @@ fn lineage_names_the_tool_and_answers_repeat() {
     assert!(from_target, "the kept face comes from the target's");
     assert_eq!(a.body.faces().len(), b.body.faces().len());
     close(area(&a.body), 30.0, "kept");
+}
+
+fn split(target: &Brep, tool: &Brep) -> Result<Vec<Done<NoItems>>, BooleanError> {
+    run(|cx| split_sheet(target, tool, cx))
+}
+
+/// The pieces' areas, smallest first, and their face counts in the same order.
+fn pieces(target: &Brep, tool: &Brep) -> Vec<(f64, usize)> {
+    let mut got: Vec<(f64, usize)> = split(target, tool)
+        .unwrap()
+        .iter()
+        .map(|d| (area(&d.body), d.body.faces().len()))
+        .collect();
+    got.sort_by(|a, b| a.0.total_cmp(&b.0));
+    got
+}
+
+fn box10() -> Brep {
+    let doc = Document::default();
+    let size = [10.0, 10.0, 10.0].map(Length::from_mm);
+    block(&frame([0.0; 3], [0.0, 0.0, 1.0]), size, &doc)
+        .unwrap()
+        .body
+}
+
+/// A split keeps every region, each its own body: the bent cutter cuts the square [0, 10]^2
+/// into 35 below and 65 above, one face each; two separate walls cut by z = 4 make four
+/// rectangles, 40 and 60 of each.
+#[test]
+fn a_sheet_splits_into_every_region() {
+    let target = square(0.0, 10.0, 0.0);
+    let bent = polygons(&[
+        (
+            &[
+                [-5.0, 3.0, -5.0],
+                [5.0, 3.0, -5.0],
+                [5.0, 3.0, 5.0],
+                [-5.0, 3.0, 5.0],
+            ],
+            [0.0, -1.0, 0.0],
+        ),
+        (
+            &[
+                [5.0, 3.0, -5.0],
+                [15.0, 7.0, -5.0],
+                [15.0, 7.0, 5.0],
+                [5.0, 3.0, 5.0],
+            ],
+            [4.0, -10.0, 0.0],
+        ),
+    ]);
+    let got = pieces(&target, &bent);
+    assert_eq!(got.len(), 2, "{got:?}");
+    for ((a, n), want) in got.iter().zip([35.0, 65.0]) {
+        close(*a, want, "bent");
+        assert_eq!(*n, 1);
+    }
+    let mut apart = SheetDraft::new();
+    apart.polygon(
+        &[
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [10.0, 0.0, 10.0],
+            [0.0, 0.0, 10.0],
+        ],
+        [0.0, -1.0, 0.0],
+    );
+    apart.new_shell();
+    apart.polygon(
+        &[
+            [0.0, 5.0, 0.0],
+            [10.0, 5.0, 0.0],
+            [10.0, 5.0, 10.0],
+            [0.0, 5.0, 10.0],
+        ],
+        [0.0, -1.0, 0.0],
+    );
+    let walls = apart.finish();
+    let level = polygons(&[(
+        &[
+            [-5.0, -5.0, 4.0],
+            [15.0, -5.0, 4.0],
+            [15.0, 10.0, 4.0],
+            [-5.0, 10.0, 4.0],
+        ],
+        [0.0, 0.0, 1.0],
+    )]);
+    let got = pieces(&walls, &level);
+    assert_eq!(got.len(), 4, "{got:?}");
+    for ((a, n), want) in got.iter().zip([40.0, 40.0, 60.0, 60.0]) {
+        close(*a, want, "walls");
+        assert_eq!(*n, 1);
+    }
+}
+
+/// A closed body splits into open regions: the box [0, 10]^3 cut by z = 4 gives the bottom
+/// and the walls' lower 40 each, 260, and the top and the walls' upper 60 each, 340, each
+/// five faces and a sheet. The pieces come in the order of their lowest face, carry the
+/// tool's face on their cut lines, and together are the box.
+#[test]
+fn a_closed_body_splits_into_open_sheets() {
+    let closed = box10();
+    let level = polygons(&[(
+        &[
+            [-5.0, -5.0, 4.0],
+            [15.0, -5.0, 4.0],
+            [15.0, 15.0, 4.0],
+            [-5.0, 15.0, 4.0],
+        ],
+        [0.0, 0.0, 1.0],
+    )]);
+    let got = pieces(&closed, &level);
+    assert_eq!(got.len(), 2, "{got:?}");
+    for ((a, n), want) in got.iter().zip([260.0, 340.0]) {
+        close(*a, want, "halves");
+        assert_eq!(*n, 5);
+    }
+    let tool_face = level.faces().next().unwrap().id();
+    let done = split(&closed, &level).unwrap();
+    for d in &done {
+        assert!(!d.body.regions().any(scx_brep::Region::is_solid), "a sheet");
+        let cut = d.body.edges().filter(|e| {
+            d.changes.edges.origins(e.id()).is_some_and(|os| {
+                os.contains(Origin::Operand(
+                    Operand::from_raw(1),
+                    Entity::Face(tool_face),
+                ))
+            })
+        });
+        assert_eq!(cut.count(), 4, "the rim is the cut");
+    }
+}
+
+/// A split refuses what a trim does: a tool that misses a sheet or a box, a solid tool, and
+/// the sheet itself.
+#[test]
+fn a_split_refuses_non_cuts_and_solid_tools() {
+    let target = square(0.0, 10.0, 0.0);
+    let far = square(0.0, 10.0, 20.0);
+    for (name, a) in [("sheet", &target), ("box", &box10())] {
+        match split(a, &far) {
+            Err(BooleanError::Refused(BooleanRefusal::Trim(TrimRefusal::DoesNotCut))) => {}
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    match split(&target, &box10()) {
+        Err(BooleanError::Refused(BooleanRefusal::Trim(TrimRefusal::NotSheet(o)))) => {
+            assert_eq!(o, Operand::from_raw(1));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The same sheet twice lies along itself: no cut line separates two regions.
+    match split(&target, &target) {
+        Err(BooleanError::Refused(BooleanRefusal::Trim(TrimRefusal::DoesNotCut))) => {}
+        other => panic!("itself: {other:?}"),
+    }
 }

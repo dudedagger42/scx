@@ -10,10 +10,11 @@
 use core::fmt;
 
 use scx_brep::{EdgeId, Entity, FaceId, FinishCause, GeometryCause, PcurveWriteError, VertexId};
+use scx_check::Finding;
 use scx_make::PatchError;
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
-use scx_surface::{Bracket, SurfaceError};
+use scx_surface::{Bracket, GapError, SurfaceError};
 
 /// Why a repair did not finish.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,7 +56,7 @@ pub enum RepairCause {
     OtherDocument,
     /// A heal item cannot be done.
     Heal(HealCause),
-    /// A sew's gap is not finite, not above zero, or not below `limit` (the ratio limit:
+    /// A sew's or a hold's gap is not finite, not above zero, or not below `limit` (the ratio limit:
     /// an accuracy that large is a finding of the check's).
     Gap {
         /// The gap given.
@@ -77,6 +78,8 @@ pub enum RepairCause {
     Patch(PatchCause),
     /// A centre item: a wide vertex not moved (PT30).
     Centre(CentreCause),
+    /// A hold item: an edge off its face or a use off its edge whose gap is not held.
+    Hold(HoldCause),
 }
 
 /// Why a hole is not patched. Edges are the input body's, in the hole's loop order.
@@ -344,6 +347,172 @@ impl fmt::Display for CentreCause {
             Self::NotFinite { vertex } => write!(f, "{vertex}: an end cannot be enclosed"),
             Self::Finish { vertex, cause } => {
                 write!(f, "{vertex}: the centred body does not check: {cause}")
+            }
+        }
+    }
+}
+
+/// Why [`hold_gaps`](crate::hold_gaps) does not hold an edge's gaps (the pin's
+/// `heal::bad_gaps::GapRefusal`); the edge and its uses are left as they were.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum HoldCause {
+    /// A gap is certified past `max_gap` (the pin's `ExceedsMaxGap`).
+    TooFar {
+        /// The edge.
+        edge: EdgeId,
+        /// The gap.
+        gap: Bracket,
+        /// The caller's limit.
+        max_gap: Length,
+    },
+    /// A gap is not certified within `max_gap`: its bracket straddles it, or the search
+    /// ended short (the pin's `NotCertifiedWithinMaxGap`).
+    Undecided {
+        /// The edge.
+        edge: EdgeId,
+        /// The bracket reached, where there is one.
+        gap: Option<Bracket>,
+        /// The caller's limit.
+        max_gap: Length,
+    },
+    /// A gap has no bracket: a range or a value not finite, or a procedural surface with no
+    /// exact net (the pin's `UncertifiedSurface`).
+    Unmeasured {
+        /// The edge.
+        edge: EdgeId,
+        /// The gap's cause (boxed: the cause stays small).
+        cause: Box<GapError>,
+    },
+    /// The edge's reach would be at or past the ratio limit (the pin's `ExceedsRatioLimit`
+    /// and `ExceedsMaxZone`).
+    Limit {
+        /// The edge.
+        edge: EdgeId,
+        /// The reach needed.
+        need: Length,
+        /// The ratio limit.
+        limit: Length,
+    },
+    /// The edge is not proved longer than its new reach (the pin's `ExceedsEdgeLength`,
+    /// `SmEdge::Test #7`).
+    TooShort {
+        /// The edge.
+        edge: EdgeId,
+        /// The reach needed.
+        need: Length,
+        /// The curve's length, where it is bracketed.
+        length: Option<Bracket>,
+    },
+    /// The raised edge's tube is not proved clear of an entity it does not bound (the pin's
+    /// `TubeReachesOtherTopology`): the check's finding, `None` where it is undecided.
+    NotClear {
+        /// The edge.
+        edge: EdgeId,
+        /// The contact found (boxed: the cause stays small).
+        finding: Option<Box<Finding>>,
+    },
+    /// The edge, or a use off it, is collapsed to its vertex: no curve or pcurve to hold
+    /// (the pin's `MissingGeometry`).
+    Collapsed {
+        /// The edge.
+        edge: EdgeId,
+    },
+    /// The body with the raise does not pass finish.
+    Finish {
+        /// The edge.
+        edge: EdgeId,
+        /// Finish's cause.
+        cause: Box<FinishCause>,
+    },
+}
+
+impl HoldCause {
+    /// The kind: [`ErrorKind::Unsupported`] for a gap with no bracket or a collapsed edge,
+    /// otherwise [`ErrorKind::Refused`].
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Unmeasured { .. } | Self::Collapsed { .. } => ErrorKind::Unsupported,
+            _ => ErrorKind::Refused,
+        }
+    }
+
+    /// A stable name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::TooFar { .. } => "hold_too_far",
+            Self::Undecided { .. } => "hold_undecided",
+            Self::Unmeasured { .. } => "hold_unmeasured",
+            Self::Limit { .. } => "hold_limit",
+            Self::TooShort { .. } => "hold_too_short",
+            Self::NotClear { .. } => "hold_not_clear",
+            Self::Collapsed { .. } => "hold_collapsed",
+            Self::Finish { .. } => "hold_finish",
+        }
+    }
+
+    /// The edge.
+    #[must_use]
+    pub const fn edge(&self) -> EdgeId {
+        match self {
+            Self::TooFar { edge, .. }
+            | Self::Undecided { edge, .. }
+            | Self::Unmeasured { edge, .. }
+            | Self::Limit { edge, .. }
+            | Self::TooShort { edge, .. }
+            | Self::NotClear { edge, .. }
+            | Self::Collapsed { edge }
+            | Self::Finish { edge, .. } => *edge,
+        }
+    }
+}
+
+impl fmt::Display for HoldCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooFar { edge, gap, max_gap } => {
+                write!(f, "{edge}: its gap is past the gap to hold: ")?;
+                bracket(f, gap, *max_gap)
+            }
+            Self::Undecided { edge, gap, max_gap } => match gap {
+                Some(b) => {
+                    write!(
+                        f,
+                        "{edge}: its gap is not certified within the gap to hold: "
+                    )?;
+                    bracket(f, b, *max_gap)
+                }
+                None => write!(
+                    f,
+                    "{edge}: its gap is not certified within {:e} mm",
+                    max_gap.mm()
+                ),
+            },
+            Self::Unmeasured { edge, cause } => {
+                write!(f, "{edge}: its gap has no bracket: {cause}")
+            }
+            Self::Limit { edge, need, limit } => write!(
+                f,
+                "{edge}: holding its gap needs {:e} mm, at or past the ratio limit {:e} mm",
+                need.mm(),
+                limit.mm()
+            ),
+            Self::TooShort { edge, need, .. } => write!(
+                f,
+                "{edge}: not proved longer than the {:e} mm its gap needs",
+                need.mm()
+            ),
+            Self::NotClear { edge, .. } => {
+                write!(f, "{edge}: its raised tube is not proved clear of the body")
+            }
+            Self::Collapsed { edge } => write!(f, "{edge}: collapsed, no curve to hold"),
+            Self::Finish { edge, cause } => {
+                write!(
+                    f,
+                    "{edge}: the body with its gap held does not check: {cause}"
+                )
             }
         }
     }
@@ -636,6 +805,7 @@ impl RepairCause {
             Self::Stitch(e) => e.kind(),
             Self::Patch(c) => c.kind(),
             Self::Centre(c) => c.kind(),
+            Self::Hold(c) => c.kind(),
         }
     }
 
@@ -651,6 +821,7 @@ impl RepairCause {
             Self::Stitch(e) => e.name(),
             Self::Patch(c) => c.name(),
             Self::Centre(c) => c.name(),
+            Self::Hold(c) => c.name(),
             Self::NothingToRepair => "nothing_to_repair",
         }
     }
@@ -801,9 +972,10 @@ impl fmt::Display for RepairCause {
             Self::Heal(c) => c.fmt(f),
             Self::Rebuild(c) => c.fmt(f),
             Self::Centre(c) => c.fmt(f),
+            Self::Hold(c) => c.fmt(f),
             Self::Gap { gap, limit } => write!(
                 f,
-                "a sew's gap of {:e} mm is not above zero and below {:e} mm",
+                "a gap of {:e} mm is not above zero and below {:e} mm",
                 gap.mm(),
                 limit.mm()
             ),

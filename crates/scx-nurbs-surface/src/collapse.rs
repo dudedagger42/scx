@@ -39,7 +39,7 @@
 //! | `Surface::get_singularities`, `find_singularities` (p3: sampled sides, two tolerances) | [`NurbsSurface::boundary_collapsed`] at reach 0 and at the tolerance; pole points are [`NurbsSurface::point`] |
 //! | `Surface::evaluate_normal_at_singularity` (p5: the mean of 17 sampled normals beside it) | [`NurbsSurface::pole_normal`]: the exact limit |
 //! | `Surface::is_singularity` (p5: a short first derivative or a point near a pole) | [`NurbsSurface::collapse`] at `uv` |
-//! | `iso_within`, `collapse_near`, `onto_range`, `partial_bound`, `rational_partial_bound`, `strip_shift_bound`, `pcurve_onto_knots` | not ported in PT64: a pcurve's end past the knot range (88 PT64 as built) |
+//! | `iso_within`, `collapse_near`, `collapse_near_certified`, `onto_range`, `partial_bound`, `bezier_piece`, `rational_partial_bound`, `strip_shift_bound`, `pcurve_onto_knots` | the `near` module: [`NurbsSurface::iso_within`], [`NurbsSurface::collapse_near`], [`NurbsSurface::partial_bound`], [`NurbsSurface::strip_shift_bound`], [`NurbsSurface::pcurve_onto_knots`] |
 //! | `EvalError::Refused`, `Malformed`, `Degenerate` | [`CollapseCause`] under [`NurbsSurfaceError::Collapse`] |
 
 use scx_num::certified::{UNIT, above, gamma};
@@ -554,6 +554,10 @@ impl NurbsSurface<3> {
         Err(refused(CollapseCause::HighOrderPole { uv, dir }))
     }
 }
+
+mod near;
+
+pub use near::{ON_RANGE_SLACK, OntoKnots, RATIONAL_BOUND_LEVELS};
 
 #[cfg(test)]
 mod tests;

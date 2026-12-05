@@ -11,7 +11,7 @@
 //!    smooth or convex has nothing to round: `B2`'s piece between the rails' crossing and the
 //!    vertex) is grown into a tangent chain by the concave edges on the first pass's faces
 //!    that run on from it (the pin's `concave_chain`): `B1`'s end arc on `B2`'s other face.
-//! 3. That chain is blended at `B2`'s size and section, one plain pass: the cusp has no cliff,
+//! 3. That chain is blended at `B2`'s size and section, one plain pass: a cusp has no cliff,
 //!    so nothing overflows (the pin's `RollOverStep::No` where the chain has no cliff end).
 //!
 //! Where a pass refuses, the chain's sizes differ, or a cusp is not found, the caller's
@@ -29,15 +29,19 @@ use scx_brep::{Brep, Changes, EdgeId, FaceId, Origin, VertexId};
 use scx_num::budget::{Budget, Stop};
 use scx_num::consts::PARALLEL_ANGLE_RAD;
 use scx_num::error::ErrorKind;
+use scx_num::units::Length;
+use scx_num::vector2d::Point2;
+use scx_num::vector3d::Vec3;
 use scx_surface::Surface;
 
 use crate::corner::{CornerEvent, CornerRoute};
 use crate::plan::{Character, character};
 use crate::{Bend, BlendAsk, BlendOptions, Blended, InsertError, Plan};
 
-/// A cusp: the convex round `B1`'s edge and the concave round `B2`'s.
+/// A corner blended in two passes, at a cusp or at a ledge ([`super::ledge`]): the convex
+/// round `B1`'s edge and the concave round `B2`'s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Cusp {
+pub(crate) struct RollOver {
     pub(crate) convex: EdgeId,
     pub(crate) concave: EdgeId,
 }
@@ -58,7 +62,7 @@ pub(crate) fn cusps(
     tol: f64,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Vec<Cusp>, InsertError> {
+) -> Result<Vec<RollOver>, InsertError> {
     let mut found = Vec::new();
     for corner in plan.corners() {
         let at = corner.vertex();
@@ -70,54 +74,27 @@ pub(crate) fn cusps(
                 )
         });
         // a corner with an edge beyond the seam (the end face split along a line through the
-        // cusp, a boss's cylinder in two halves) is not rolled over: the pin takes such a
-        // split out first by its cover test (#23441, not ported), and without that the first
-        // pass leaves the convex round's end in an extra piece the second pass does not close.
-        // Refused before either pass, by the corner's topology alone.
+        // cusp, a boss's cylinder in two halves) is not rolled over: the first pass would
+        // leave the convex round's end in an extra piece the second pass does not close. Where
+        // the split is of one surface, [`splits_out`] took it out before (#23441); any other
+        // is refused before either pass, by the corner's topology alone.
         if !refused || corner.others().len() > 1 {
             continue;
         }
-        let Some([a, b]) =
+        if let Some(ring) =
             crate::corner::mixed_rounds(body, plan, asks, corner, tol, budget, stop)?
-        else {
-            continue;
-        };
-        let cusp = match (
-            crate::corner::bend_of(plan, a),
-            crate::corner::bend_of(plan, b),
-        ) {
-            (Some(Bend::Convex), Some(Bend::Concave)) => Cusp {
-                convex: a,
-                concave: b,
-            },
-            (Some(Bend::Concave), Some(Bend::Convex)) => Cusp {
-                convex: b,
-                concave: a,
-            },
-            _ => continue,
-        };
-        // the second pass traces `B1`'s end arc on `B2`'s other face against the first
-        // pass's convex round; where that face is not a plane or a cylinder (a drafted boss's
-        // cone) the round there is a net, which the trace does not read as a support
-        // (`TraceError::Procedural`, research 75 §13.27). Refused before either pass, by the
-        // faces' forms alone.
-        let analytic = body.edge(cusp.concave).is_some_and(|e| {
-            e.fins().all(|f| {
-                body.face(f.face).is_some_and(|face| {
-                    matches!(face.surface(), Surface::Plane(_) | Surface::Cylinder(_))
-                })
-            })
-        });
-        if !analytic {
-            continue;
+        {
+            found.push(RollOver {
+                convex: ring.convex,
+                concave: ring.concave,
+            });
         }
-        found.push(cusp);
     }
     Ok(found)
 }
 
 /// Whether `e` stands for an answer to pass on: a spent budget or a stop.
-fn passes_on(e: &InsertError) -> bool {
+pub(crate) fn passes_on(e: &InsertError) -> bool {
     matches!(e.kind(), ErrorKind::Exhausted | ErrorKind::Cancelled)
 }
 
@@ -130,7 +107,8 @@ pub(crate) enum Rolled {
     Refused(Option<Box<InsertError>>),
 }
 
-/// `body` with `asks` blended as the cusps' Roll-over (module docs). Each [`crate::MadeFace`] is named by the chain
+/// `body` with `asks` blended as the Roll-over of `corners` (module docs; at a ledge the second
+/// pass ends at the cliff, [`super::ledge`]). Each [`crate::MadeFace`] is named by the chain
 /// and the ask of `plan` (the plan of `asks` on `body`): the second pass's by `B2`'s.
 ///
 /// # Errors
@@ -140,12 +118,12 @@ pub(crate) fn roll(
     body: &Brep,
     plan: &Plan,
     asks: &[BlendAsk],
-    cusps: &[Cusp],
+    corners: &[RollOver],
     opts: &BlendOptions,
     budget: &mut Budget,
     cx: &mut Cx<'_>,
 ) -> Result<Rolled, InsertError> {
-    let concave: BTreeSet<EdgeId> = cusps.iter().map(|c| c.concave).collect();
+    let concave: BTreeSet<EdgeId> = corners.iter().map(|c| c.concave).collect();
     // the second pass's size and section: one, the concave rounds' (the pin refuses a
     // roll-over's concave rounds of different sizes)
     let mut second_ask: Option<(&crate::Size, scx_surface::blend::Section)> = None;
@@ -181,7 +159,7 @@ pub(crate) fn roll(
         Err(e) => return Ok(Rolled::Refused(Some(Box::new(e)))),
     };
     let at = &first.done.body;
-    let ball = size.radius().map_or(0.0, scx_num::Length::mm);
+    let ball = size.radius().map_or(0.0, Length::mm);
     // what is left of each B2, where it is still concave
     let mut remnants = Vec::new();
     for e in at.edges() {
@@ -222,7 +200,7 @@ pub(crate) fn roll(
     let work = first.done.report.work + report.work;
     let changes: Changes = first.done.changes.then(next, &out, |o| o);
     let mut made = first.made;
-    let named = cusps.first().map(|c| c.concave);
+    let named = corners.first().map(|c| c.concave);
     made.extend(second_made.into_iter().map(|mut m| {
         if let Some(b2) = named {
             m.edge = b2;
@@ -329,4 +307,122 @@ fn g1(body: &Brep, a: EdgeId, b: EdgeId, v: VertexId) -> bool {
         return false;
     };
     p.cross(q).length() <= scx_num::fmath::sin(PARALLEL_ANGLE_RAD)
+}
+
+/// The body with the splits of one surface taken out at each cusp with an edge beyond (pin
+/// #23441, `roll_over`'s `remove_splits_of_one_sweep`), and its changes; `None` where there is
+/// none. A cusp is a corner [`cusps`] would roll over but for its edges beyond the seam: the
+/// mixed rounds' ring holds, and an edge at the vertex that is not asked lies between two
+/// faces on one surface ([`scx_surface::same_surface`] over the two faces' boxes), the end
+/// face split along a line through the cusp. Each such pair is put on one face's surface and
+/// merged across that edge ([`scx_brep::Draft::merge_faces_across`]): the edge at the cusp
+/// goes and the pair's other edge stays as the merged face's seam, as the pin's merge keeps
+/// it. The cusp is then the corner of three edges the roll-over takes. Where a put or a merge
+/// is refused, or the draft does not finish, the body stays as given.
+///
+/// # Errors
+///
+/// A spent budget or a stop while the ring's faces are read.
+pub(crate) fn splits_out(
+    body: &Brep,
+    plan: &Plan,
+    asks: &[BlendAsk],
+    routes: &[(VertexId, CornerRoute)],
+    cx: &Cx<'_>,
+    budget: &mut Budget,
+) -> Result<Option<(Brep, Changes)>, InsertError> {
+    let res = cx.doc.resolution();
+    let picked: BTreeSet<EdgeId> = asks.iter().flat_map(|a| a.edges.iter().copied()).collect();
+    let mut splits: Vec<(EdgeId, FaceId, FaceId)> = Vec::new();
+    for corner in plan.corners() {
+        let at = corner.vertex();
+        let refused = routes.iter().any(|(v, r)| {
+            *v == at
+                && matches!(
+                    r,
+                    CornerRoute::RailsCross { .. } | CornerRoute::Built(CornerEvent::Mixed)
+                )
+        });
+        if !refused || corner.others().len() < 2 {
+            continue;
+        }
+        let one = |e: &scx_brep::Edge<'_>| -> Option<(FaceId, FaceId)> {
+            let mut fins = e.fins().map(|f| f.face);
+            let (a, b) = (fins.next()?, fins.next()?);
+            let (fa, fb) = (body.face(a)?, body.face(b)?);
+            let over = fa.bounding_box()?.union(fb.bounding_box()?);
+            (fins.next().is_none()
+                && a != b
+                && scx_surface::same_surface(fa.surface(), fb.surface(), &over, res)
+                && same_side(fa.surface(), fb.surface()))
+            .then_some((a, b))
+        };
+        let Some(v) = body.vertex(at) else {
+            continue;
+        };
+        let here: Vec<(EdgeId, FaceId, FaceId)> = v
+            .edges()
+            .filter(|e| !picked.contains(&e.id()))
+            .filter_map(|e| one(&e).map(|(a, b)| (e.id(), a, b)))
+            .collect();
+        if here.is_empty()
+            || crate::corner::mixed_rounds(
+                body,
+                plan,
+                asks,
+                corner,
+                res.approx().mm(),
+                budget,
+                cx.stop,
+            )?
+            .is_none()
+        {
+            continue;
+        }
+        for x in here {
+            if !splits.iter().any(|s| s.0 == x.0) {
+                splits.push(x);
+            }
+        }
+    }
+    if splits.is_empty() {
+        return Ok(None);
+    }
+    let mut draft = body.edit();
+    for &(e, a, b) in &splits {
+        // two splits of one pair: the first merge took the pair's faces
+        if draft.edge(e).is_none() || draft.face(a).is_none() || draft.face(b).is_none() {
+            continue;
+        }
+        let Some(onto) = body
+            .face(a)
+            .map(|f| (f.surface().clone(), Length::from_mm(0.0)))
+        else {
+            return Ok(None);
+        };
+        if crate::own_splits::put(&mut draft, body, b, &onto, cx).is_none()
+            || draft
+                .merge_faces_across(e, &BTreeSet::new(), cx.doc)
+                .is_err()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(draft.finish(cx.doc).ok())
+}
+
+/// Whether two surfaces [`scx_surface::same_surface`] calls one have the same side out: that
+/// test reads no sense. A plane's normal, the other kinds' sense.
+fn same_side(a: &Surface, b: &Surface) -> bool {
+    match (a, b) {
+        (Surface::Plane(p), Surface::Plane(q)) => {
+            let n = |s: &scx_surface::Plane| Vec3::from(s.normal(Point2::new(0.0, 0.0)));
+            n(p).dot(n(q)) > 0.0
+        }
+        (Surface::Cylinder(p), Surface::Cylinder(q)) => p.sense() == q.sense(),
+        (Surface::Cone(p), Surface::Cone(q)) => p.sense() == q.sense(),
+        (Surface::Sphere(p), Surface::Sphere(q)) => p.sense() == q.sense(),
+        (Surface::Torus(p), Surface::Torus(q)) => p.sense() == q.sense(),
+        _ => a == b,
+    }
 }

@@ -26,9 +26,21 @@
 //!   bound's far end. Equal slopes on different surfaces never meet:
 //!   [`NoClosure::NoMeet`](crate::NoClosure::NoMeet).
 //!
-//! A reach asked of a support whose closure is not such a ring (other surfaces, other
-//! closures, a meet outside the gap) is [`DeleteUnsupported::Reach`]: those closures do not
-//! measure their extension yet. A loop drop grows nothing and meets any reach.
+//! **The collapse** (`PT39`, blend-removal 9). Each neighbour of a collapse grows over its
+//! spokes' added parts and the new edge between its runs; its reach bounds the distance of
+//! every point of them from the gap edges it had (a branch and bound on their parameters, each
+//! point's distance the certified foot on those edges). Where a neighbour grows past its
+//! reach, the refusal names every neighbour with a reach, each with an upper bound of its
+//! growth within the intersection tolerance.
+//!
+//! The other closures (the corner, the fused pair, the round ends, the band and the rim
+//! round's mouths) measure their growth the same way, over the parts each face grows to; so
+//! does a ring whose supports are not coaxial cylinders or cones meeting inside the gap (a rim
+//! round's plane and cylinder: the pin's annular closure takes only the coaxial pair, and
+//! extends any other ring's supports by the reach, `ext_surface_rebuild`), each support from
+//! its rails to the new closed edge. A loop drop grows nothing and meets any reach; so does a
+//! cap rim, whose face grows over a footprint inside its own outer loop (the pin extends no
+//! surface there).
 //!
 //! **Cost.** Nothing when no reach is given; else, per ring with a reach, a few exact signs
 //! and interval operations.
@@ -42,7 +54,7 @@ use scx_num::units::Length;
 use scx_num::vector3d::Point3;
 use scx_surface::Surface;
 
-use crate::delete::{DeleteRefusal, DeleteUnsupported, NoClosure};
+use crate::delete::{DeleteRefusal, NoClosure};
 use crate::error::LocalError;
 
 /// One support of a ring the reach given cannot close: how far it may grow, and how far is
@@ -71,27 +83,26 @@ struct Side {
     available: f64,
 }
 
-/// Checks a ring's two supports, each with a point of its rim, against `reach`. `shared` is
-/// whether they lie on one surface (the fuse's exact test). `Ok` where neither support has a
-/// reach, or the reaches close the gap.
+/// Checks a ring's two supports, each with a point of its rim, against `reach`, as the pin's
+/// annular closure does. `shared` is whether they lie on one surface (the fuse's exact test).
+/// `Ok(true)` where neither support has a reach, or the reaches close the gap; `Ok(false)`
+/// where the supports are not coaxial cylinders or cones meeting inside the gap, which the
+/// caller measures over the closure it builds.
 ///
 /// # Errors
 ///
 /// [`DeleteRefusal::InsufficientReach`] with the reach that is enough;
-/// [`NoClosure::NoMeet`] where two surfaces' meridians are parallel;
-/// [`DeleteUnsupported::Reach`] where the supports are not coaxial cylinders or cones or
-/// meet outside the gap.
+/// [`NoClosure::NoMeet`] where two surfaces' meridians are parallel.
 pub(crate) fn ring(
     supports: [(FaceId, &Surface, Point3); 2],
     shared: bool,
     faces: &[FaceId],
     reach: &BTreeMap<FaceId, Length>,
     tol: f64,
-) -> Result<(), LocalError> {
-    let Some(asked) = supports.iter().map(|s| s.0).find(|f| reach.contains_key(f)) else {
-        return Ok(());
-    };
-    let unsupported = || -> LocalError { DeleteUnsupported::Reach { face: asked }.into() };
+) -> Result<bool, LocalError> {
+    if !supports.iter().any(|s| reach.contains_key(&s.0)) {
+        return Ok(true);
+    }
     let [(f0, s0, _), (f1, s1, _)] = supports;
     let frame = |s: &Surface| match s {
         Surface::Cylinder(c) => Some((*c.frame(), c.radius().mm(), 0.0)),
@@ -99,10 +110,10 @@ pub(crate) fn ring(
         _ => None,
     };
     let (Some(a), Some(b)) = (frame(s0), frame(s1)) else {
-        return Err(unsupported());
+        return Ok(false);
     };
     if crate::delete::on_axis(&a.0, &b.0).is_none() {
-        return Err(unsupported());
+        return Ok(false);
     }
     let (origin, axis) = (a.0.origin(), *a.0.z());
     let mut sides = Vec::with_capacity(2);
@@ -124,24 +135,24 @@ pub(crate) fn ring(
         });
     }
     let [mut lo, mut hi] = sides[..] else {
-        return Err(unsupported());
+        return Ok(false);
     };
     if hi.height < lo.height {
         core::mem::swap(&mut lo, &mut hi);
     }
     let gap = hi.height - lo.height;
     if !gap.is_finite() || !lo.radius.is_finite() || !hi.radius.is_finite() {
-        return Err(unsupported());
+        return Ok(false);
     }
     if gap <= tol {
         // The rims meet: nothing grows.
-        return Ok(());
+        return Ok(true);
     }
     let [lo_scale, hi_scale] = [hypot(lo.slope, 1.0), hypot(hi.slope, 1.0)];
     let sufficient = if shared {
         let missing = gap - (lo.available / lo_scale + hi.available / hi_scale);
         if missing <= 0.0 {
-            return Ok(());
+            return Ok(true);
         }
         // The pin's split: each keeps its reach and takes half the shortfall.
         let a = lo.available + (0.5 * missing) * lo_scale;
@@ -155,7 +166,7 @@ pub(crate) fn ring(
         }
         if !a.is_finite() || !b.is_finite() {
             // One side unbounded and the other short cannot be: the sum would cover.
-            return Err(unsupported());
+            return Ok(false);
         }
         [a, b]
     } else {
@@ -172,11 +183,11 @@ pub(crate) fn ring(
             / (Ivl::from(lo.slope) - Ivl::from(hi.slope));
         let radius = Ivl::from(lo.radius) + Ivl::from(lo.slope) * t;
         if !(t.lo > 0.0 && t.hi < gap && radius.lo > 0.0) {
-            return Err(unsupported());
+            return Ok(false);
         }
         let need = [t.hi * lo_scale, (gap - t.lo) * hi_scale];
         if need[0] <= lo.available && need[1] <= hi.available {
-            return Ok(());
+            return Ok(true);
         }
         need
     };
@@ -192,7 +203,7 @@ pub(crate) fn ring(
     rims.sort_by_key(|r| r.face);
     Err(DeleteRefusal::InsufficientReach {
         faces: faces.to_vec(),
-        supports: rims,
+        supports: rims.to_vec(),
     }
     .into())
 }

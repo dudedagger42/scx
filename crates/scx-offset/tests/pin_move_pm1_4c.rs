@@ -390,7 +390,6 @@ fn a_pads_corner_on_its_faces_edge_shells_to_its_closed_form() {
 /// or 0.00001 inside it, shelled closed by 0.05: the peg and pad less the void and the pad's
 /// 0.26 square column.
 #[test]
-#[ignore = "Open: scx-boolean cannot build the input, a turned pad whose corner touches a peg's rim (Defect NearWithoutBoundary), research 80 PM1-4-c"]
 fn a_pads_corner_on_a_cylinders_rim_shells_to_its_closed_form() {
     let mut fails = Vec::new();
     for gap in [0.0, 1e-5] {
@@ -653,7 +652,6 @@ fn discs_overlap(r: f64, s: f64, d: f64) -> f64 {
 /// from `z0 = (25 - 7.7) / 0.3`. The frustum to z 58 less the hole: its disc to z0, and above
 /// the part of it inside the side's circle.
 #[test]
-#[ignore = "Open: a topology change on curved faces is not built (Unsupported TopologyChanges), the pin's crossing_loops, research 80 PM1-4-c"]
 fn a_cones_top_moved_up_past_a_holes_reach_opens_the_hole_through_the_side() {
     use scx_offset::offset_faces;
     let cone = scx_make::cone(
@@ -681,6 +679,25 @@ fn a_cones_top_moved_up_past_a_holes_reach_opens_the_hole_through_the_side() {
     let hole = PI * 1.2 * 1.2 * (z0 - 40.0) + gauss(z0, 58.0, |z| discs_overlap(side(z), 1.2, 6.5));
     assert_eq!(class(&done.body), Class::Solid);
     near("cone", vol(&done.body), frustum - hole, 1e-9).unwrap();
+    // As the pin's test: the hole's outermost line near the top opens to the outside, its axis
+    // is void, the material beside it solid.
+    for (p, solid) in [
+        ([7.65, 0.0, 57.9], false),
+        ([6.5, 0.0, 55.0], false),
+        ([6.5, 0.0, 39.0], true),
+        ([4.0, 0.0, 57.9], true),
+    ] {
+        let q = Point3::new(p[0], p[1], p[2]);
+        let at = scx_bodyq::classify_point(&done.body, q, &mut Budget::unlimited(), &Stop::new())
+            .unwrap();
+        let got = match at {
+            scx_bodyq::PointClass::In(r) => {
+                done.body.region(r).is_some_and(scx_brep::Region::is_solid)
+            }
+            other => panic!("{p:?}: {other:?}"),
+        };
+        assert_eq!(got, solid, "{p:?}");
+    }
 }
 
 // ------------------------------------------------------------------- #23246
@@ -794,7 +811,6 @@ fn cubic_at(s: &[[f64; 2]; 4], t: f64) -> ([f64; 2], [f64; 2]) {
 /// outline moved in by `d = z tan 3`, so with A0 and L the outline's area and length the solid
 /// is `A0 h -+ L t h^2 / 2 + pi t^2 h^3 / 3`.
 #[test]
-#[ignore = "Open: the draft of a NURBS face is not built (NotAnalytic), the pin's drafted_extrusion wall, research 80 PM1-4-c"]
 fn a_spline_extrusions_side_drafts() {
     use scx_make::Span;
     use scx_num::vector2d::Point2;

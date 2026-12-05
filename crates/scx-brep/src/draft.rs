@@ -17,6 +17,7 @@
 //! had, which check instances read it, so `finish` checks only those and the records the
 //! draft made (research 63 §6.14).
 
+mod curve_join;
 mod heal;
 mod reverse;
 mod split;

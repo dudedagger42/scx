@@ -55,6 +55,7 @@ use std::sync::Arc;
 use scx_curve::Curve;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
+use scx_num::units::Length;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{KnotVector, NurbsCurve};
@@ -108,7 +109,33 @@ pub(super) fn in_plane(
     let ev = Vec2::new(along.dot(*f.x()), along.dot(*f.y()));
     // The plane uv of `G(u)` (the surface at `v = 0`, `E` added per `v` below).
     let base = |u: f64| uv(s.point(Point2::new(u, 0.0)));
-    let pieces = pieces(&e.generator(), u0, u1, |a, b| {
+    let cuts = joints(&e.generator(), u0, u1);
+    let to_uv = |u: f64, v: f64| clamp(Point2::new(u, v), se);
+    let out = region(&base, &cuts, [u0, u1], (ev, [v0, v1]), &to_uv, pe, tol)?;
+    Some(if out.is_empty() {
+        Intersection::Empty
+    } else {
+        Intersection::Coincident(out)
+    })
+}
+
+/// The coincident pieces of the sweep `base(u) + v ev` (plane uv) over `[a, b] x [v0, v1]`
+/// cut to the plane's extent `pe` (module docs): `[a, b]` cut at `cuts` and halved until the
+/// plane uv at a quarter, the middle and three quarters lies within half of `tol` of the chord,
+/// each piece's parallelogram clipped to `pe` and carried back to the surface's uv by
+/// `to_uv(u, v)` (clamped to its extent there). Pieces that only touch `pe` (within `tol`)
+/// when none crosses it; empty when none meets it. `None` past [`MAX_PIECES`] or a piece
+/// with no area.
+fn region(
+    base: &dyn Fn(f64) -> Point2,
+    cuts: &[f64],
+    [a, b]: [f64; 2],
+    (ev, [v0, v1]): (Vec2, [f64; 2]),
+    to_uv: &dyn Fn(f64, f64) -> Point2,
+    pe: &Extent2d,
+    tol: f64,
+) -> Option<Vec<Overlap>> {
+    let pieces = pieces(cuts, a, b, |a, b| {
         let (qa, qb) = (base(a), base(b));
         [0.25, 0.5, 0.75].into_iter().all(|t| {
             let m = a + (b - a) * t;
@@ -144,16 +171,16 @@ pub(super) fn in_plane(
                     let d = q - q0;
                     let x = (d.x * e3.y - d.y * e3.x) / det;
                     let y = (e1.x * d.y - e1.y * d.x) / det;
-                    clamp(Point2::new(a + (b - a) * x, v0 + (v1 - v0) * y), se)
+                    to_uv(a + (b - a) * x, v0 + (v1 - v0) * y)
                 })
                 .collect();
             out.push(Overlap { on_a, on_b });
         }
         if !out.is_empty() {
-            return Some(Intersection::Coincident(out));
+            return Some(out);
         }
     }
-    Some(Intersection::Empty)
+    Some(out)
 }
 
 /// The section of the extrusion `e` over `se` by `plane` over `pe` where the sweep crosses
@@ -178,10 +205,11 @@ pub(super) fn across(
         along: e.along(),
         u: [se.min().x, se.max().x],
         v: [se.min().y, se.max().y],
+        v_at: 0.0,
         off: 0.0,
         swapped: false,
     };
-    carried(&sweep, plane, pe, tol, order)
+    meet(&sweep, plane, pe, tol, order)
 }
 
 /// A ruled net's pair of control points along the sweep at one generator index, with
@@ -262,10 +290,11 @@ pub(super) fn ruled(
         along,
         u,
         v: v.map(|v| v - lo),
+        v_at: lo,
         off,
         swapped,
     };
-    carried(&sweep, plane, pe, tol, order)
+    meet(&sweep, plane, pe, tol, order)
 }
 
 /// A NURBS generator swept along a vector: `S = G(u) + v along` over `u` and `v`, within
@@ -276,8 +305,26 @@ struct Sweep<'a> {
     along: Vec3,
     u: [f64; 2],
     v: [f64; 2],
+    /// The surface's own sweep parameter at `v = 0`.
+    v_at: f64,
     off: f64,
     swapped: bool,
+}
+
+/// The section of `sweep` by `plane` over `pe`: [`parallel::parallel`] where the sweep runs
+/// along the plane, else [`carried`] (where it crosses).
+fn meet(
+    sweep: &Sweep<'_>,
+    plane: &Plane,
+    pe: &Extent2d,
+    tol: f64,
+    order: Order,
+) -> Option<Intersection> {
+    if parallel::along(sweep, plane) {
+        parallel::parallel(sweep, plane, pe, tol, order)
+    } else {
+        carried(sweep, plane, pe, tol, order)
+    }
 }
 
 /// The section of `sweep` by `plane` over `pe` where the sweep crosses the plane: the point
@@ -380,6 +427,7 @@ fn carried(
             curve: Curve::Nurbs(Arc::new(curve)),
             span,
             contact: Contact::Transversal,
+            near: Length::ZERO,
         }],
         Vec::new(),
     ))
@@ -438,16 +486,10 @@ fn generator_bound(g: &Generator, u0: f64, u1: f64, n: Vec3, p0: Point3) -> Opti
     (h.is_finite() && slack.is_finite()).then_some((h, slack))
 }
 
-/// The pieces `[a, b]` of `[u0, u1]`: cut at the generator's own joints (a NURBS curve's
-/// knots, a conic's quarter arcs) and halved until `flat(a, b)` holds; `None` past
-/// [`MAX_PIECES`] or [`MIN_SPLIT`].
-fn pieces(
-    g: &Generator,
-    u0: f64,
-    u1: f64,
-    flat: impl Fn(f64, f64) -> bool,
-) -> Option<Vec<[f64; 2]>> {
-    let mut cuts = vec![u0];
+/// The generator's own joints strictly inside `[u0, u1]`: a NURBS curve's knots, a conic's
+/// quarter arcs; none for a line.
+fn joints(g: &Generator, u0: f64, u1: f64) -> Vec<f64> {
+    let mut cuts = Vec::new();
     match g {
         Generator::Nurbs(c) => cuts.extend(c.knots().iter().copied().filter(|&k| k > u0 && k < u1)),
         Generator::Conic { .. } => {
@@ -459,6 +501,19 @@ fn pieces(
         }
         _ => {}
     }
+    cuts
+}
+
+/// The pieces `[a, b]` of `[u0, u1]`: cut at `joints` (those strictly inside) and halved
+/// until `flat(a, b)` holds; `None` past [`MAX_PIECES`] or [`MIN_SPLIT`].
+fn pieces(
+    joints: &[f64],
+    u0: f64,
+    u1: f64,
+    flat: impl Fn(f64, f64) -> bool,
+) -> Option<Vec<[f64; 2]>> {
+    let mut cuts = vec![u0];
+    cuts.extend(joints.iter().copied().filter(|&k| k > u0 && k < u1));
     cuts.push(u1);
     cuts.dedup();
     let narrowest = (u1 - u0) * MIN_SPLIT;
@@ -544,6 +599,8 @@ fn dedup(mut poly: Vec<Point2>) -> Vec<Point2> {
     }
     poly
 }
+
+mod parallel;
 
 #[cfg(test)]
 mod tests;

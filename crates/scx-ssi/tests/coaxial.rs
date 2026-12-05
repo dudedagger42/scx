@@ -1153,3 +1153,61 @@ fn two_cones_meeting_on_a_circle_far_below_the_tolerance_touch_at_the_apex() {
         assert!(pt.point.to_vec().length() <= 1e-9, "{pt:?}");
     }
 }
+
+/// Row PF1062 (offset's PF737): a cone drafted 3 degrees (r 20 at its foot, 60 tall) and a
+/// boss cylinder r 2.4 on a parallel axis standing on its top, about 1.7 mm apart (the cone
+/// within rho 16.86 above z 60, the boss outside rho 18.6). The boss's `u` range, a face's,
+/// runs 2.8e-14 past its turn by its ends' rounding; it was refused (`Unresolved` over the
+/// boss's box) as its image over that range was refused. The pair does not meet.
+#[test]
+fn a_drafted_cone_and_a_boss_beside_it_whose_turn_runs_past_by_rounding_do_not_meet() {
+    use scx_num::budget::{Budget, Stop};
+    use scx_num::extent2d::Extent2d;
+    use scx_surface::{Cone, Cylinder, Surface};
+    let cone = Surface::Cone(
+        Cone::new(
+            Frame::WORLD,
+            Length::from_mm(20.0),
+            -0.05235987755982988,
+            Sense::Forward,
+        )
+        .unwrap(),
+    );
+    let ce = Extent2d::from_bounds(
+        -6.661338147750941e-16,
+        -1.1368683772161605e-13,
+        1.0000000000000016,
+        60.00000000000007,
+    )
+    .unwrap();
+    let fr = Frame::new(
+        Point3::new(21.0, 0.0, 60.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let cyl = Surface::Cylinder(Cylinder::new(fr, Length::from_mm(2.4), Sense::Forward).unwrap());
+    for floor in [-2.0000000000000004e-300, 0.0] {
+        let cye = Extent2d::from_bounds(
+            -5.329070518200753e-15,
+            floor,
+            15.07964473723103,
+            4.799999999999999,
+        )
+        .unwrap();
+        let res = Resolution::new(Length::from_mm(1e-5)).unwrap();
+        let t = scx_ssi::general::intersect(
+            &cone,
+            &ce,
+            &cyl,
+            &cye,
+            [Accuracy::ZERO; 2],
+            res,
+            Length::from_mm(1e-5),
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+        .unwrap();
+        assert!(t.branches.is_empty() && t.touches.is_empty(), "{t:?}");
+    }
+}

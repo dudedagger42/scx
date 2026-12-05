@@ -32,6 +32,7 @@ use scx_surface::{Definition, Surface};
 
 use crate::error::{NetWhy, OffsetSurfaceError};
 use crate::margin::extension_margin;
+use crate::moved_round::{MovedRound, moved_round};
 use crate::surface::{Apex, Route, clamped, offset_with};
 
 /// An asked face's surface for the replacement, or why it has none.
@@ -40,6 +41,8 @@ pub(crate) enum Meet {
     Exact(Surface),
     /// The certified net that stands in for the face's offset: the face must end inside it.
     Net(Surface),
+    /// The fitted net of a round moved along its normals, and its rails on it.
+    Round(MovedRound),
     /// No stand-in.
     No(NetWhy),
 }
@@ -62,6 +65,11 @@ pub(crate) fn meet_surface(
     stop: &Stop,
 ) -> Result<Meet, OffsetSurfaceError> {
     let s = face.surface();
+    // The executive lets in no other procedural face (`join::kinds`).
+    if matches!(s, Surface::Procedural(_)) {
+        let made = moved_round(face, along, distances, aim, budget, stop)?;
+        return Ok(made.map_or_else(Meet::No, Meet::Round));
+    }
     let (base, over) = match s {
         Surface::Nurbs(_) if along.mm() != 0.0 => {
             let fb = face.uv_box().ok_or(OffsetSurfaceError::NoBox)?;

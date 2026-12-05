@@ -8,8 +8,14 @@
 //! same support meets it ([`meetings`]), and the support's two loops through the vertex
 //! become one ([`crate::insert`]). A meeting within one vertex's reach of a rail's end is at
 //! that end: that rail is not split, and the other is split at that end. A meeting at an end
-//! of both rails (a corner's, a join's) splits neither; nor does a stretch where two rails
-//! run together.
+//! of both rails (a corner's, a join's) splits neither.
+//!
+//! **Rails that run together** (row `PF833`; tangency-labs/solidcraft#19502): two straight
+//! rails of one line, or two arcs of one circle, may lie on each other over a stretch, as a full
+//! round's do. An end of one inside the other, further than the reach from both its ends, splits
+//! the other there ([`runs_along`]): from there one edge can be both rails. Closed form. Rails
+//! along one B-spline or another conic are not split (row `PF959`, the pin's
+//! `fillet_brep_pieces_along`).
 //!
 //! | pin (`session/touching_rails.rs`) | here |
 //! |---|---|
@@ -58,7 +64,8 @@ use scx_num::vector3d::{Point3, Vec3};
 
 use crate::{BlendFace, FaceRail};
 use scx_brep::FaceId;
-use scx_curve::Curve;
+use scx_curve::proximity::{Overlap, Run};
+use scx_curve::{Curve, CurveError, Inversion};
 use scx_nurbs::Approach;
 use scx_surface::Surface;
 
@@ -90,6 +97,8 @@ pub(crate) struct Meeting {
     pub(crate) gap: f64,
     /// Whether it is proved the pair's only meeting.
     pub(crate) proved: bool,
+    /// Whether the two run together from here ([`runs_along`]).
+    pub(crate) along: bool,
 }
 
 /// What [`meetings`] found.
@@ -209,25 +218,28 @@ pub(crate) fn meetings<'s>(
             }
         }
     }
-    let pairs: Vec<(usize, usize)> = found
-        .iter()
-        .enumerate()
-        .flat_map(|(i, a)| {
-            found
-                .iter()
-                .enumerate()
-                .skip(i + 1)
-                .filter(move |(_, b)| {
-                    a.0 == b.0
-                        && (a.1, a.2) != (b.1, b.2)
-                        && !lines_miss((a.4.curve(), a.4.over()), (b.4.curve(), b.4.over()), reach)
-                        && !one_circle(a.4.curve(), b.4.curve(), reach)
-                })
-                .map(move |(j, _)| (i, j))
-        })
-        .collect();
+    let mut out = Met::default();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, a) in found.iter().enumerate() {
+        for (j, b) in found.iter().enumerate().skip(i + 1) {
+            if a.0 != b.0 || (a.1, a.2) == (b.1, b.2) {
+                continue;
+            }
+            let [x, y] = [a, b].map(|r| ([r.1, r.2, r.3], r.4));
+            if lines_miss((a.4.curve(), a.4.over()), (b.4.curve(), b.4.over()), reach)
+                || one_circle(a.4.curve(), b.4.curve(), reach)
+            {
+                runs_along(x, y, reach, &mut out.at);
+                runs_along(y, x, reach, &mut out.at);
+            } else if let Some(run) = run_together(a.4, b.4, reach, budget, stop)? {
+                run_ends(x, y, &run, reach, &mut out.at);
+            } else {
+                pairs.push((i, j));
+            }
+        }
+    }
     if pairs.is_empty() {
-        return Ok(Met::default());
+        return Ok(out);
     }
     // the pairs not proved to meet nowhere but at ends they share, each with whether it is
     // proved to meet once inside
@@ -260,7 +272,6 @@ pub(crate) fn meetings<'s>(
             *slot = Some(Sampled::of([chain, face, rail], r));
         }
     }
-    let mut out = Met::default();
     for (i, j, once) in near {
         let (Some(Some(a)), Some(Some(b))) = (sampled.get(i), sampled.get(j)) else {
             continue;
@@ -323,6 +334,135 @@ fn one_circle(a: &Curve, b: &Curve, reach: f64) -> bool {
     let tilt = f.z().as_vec().cross(g.z().as_vec()).length();
     let size = r.max(q) + (o - Point3::ORIGIN).length() + (c - Point3::ORIGIN).length();
     (o - c).length() + (r - q).abs() + 2.0 * tilt * r.max(q) + gamma(32) * size <= reach
+}
+
+/// Where `a` and `b`, neither pair of lines nor of arcs [`lines_miss`] and [`one_circle`]
+/// decide, run together over a stretch, proved within `reach` over the whole of it
+/// ([`Curve::proved_overlap`]; the pin's `proved_together` over the pieces, B-splines and
+/// conics, row `PF959`): one ends inside the other or they run on from each other, and meet
+/// at no one point. A pair whose ends lie off each other costs the four drops only. A run
+/// not proved, or one the curves cannot try, is left to the search below.
+fn run_together(
+    a: &FaceRail,
+    b: &FaceRail,
+    reach: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Run>, TouchError> {
+    match a
+        .curve()
+        .proved_overlap(&a.over(), b.curve(), &b.over(), reach, budget, stop)
+    {
+        Ok(Overlap::Proved(run)) => Ok((run.intervals[0].length() > 0.0).then_some(run)),
+        Err(CurveError::Exhausted(e)) => Err(TouchError::Exhausted(e)),
+        Err(CurveError::Stopped) => Err(TouchError::Stopped),
+        Ok(_) | Err(_) => Ok(None),
+    }
+}
+
+/// The ends of the run of `a` and `b` ([`run_together`]) where one rail ends inside the other,
+/// by more than `reach` from either of its ends: each splits the other there, as
+/// [`runs_along`] for one line or circle, the split's parameter the run's own.
+fn run_ends(
+    (on, a): ([usize; 3], &FaceRail),
+    (of, b): ([usize; 3], &FaceRail),
+    run: &Run,
+    reach: f64,
+    out: &mut Vec<Meeting>,
+) {
+    let [mine, theirs] = run.intervals;
+    let (s0, s1) = if run.same_sense {
+        (theirs.min(), theirs.max())
+    } else {
+        (theirs.max(), theirs.min())
+    };
+    let rail = |[chain, face, rail]: [usize; 3], t, end| RailAt {
+        chain,
+        face,
+        rail,
+        t,
+        end,
+    };
+    // the end of `r` within `reach` of `p`, if any, and its parameter
+    let end_at = |r: &FaceRail, p: Point3| {
+        [r.over().min(), r.over().max()]
+            .into_iter()
+            .enumerate()
+            .find(|&(_, t)| (r.curve().point(t) - p).length() <= reach)
+    };
+    for (t, s) in [(mine.min(), s0), (mine.max(), s1)] {
+        let (p, q) = (a.curve().point(t), b.curve().point(s));
+        let gap = (p - q).length();
+        match (end_at(a, p), end_at(b, q)) {
+            (None, Some((k, end))) => out.push(Meeting {
+                a: rail(on, t, None),
+                b: rail(of, end, Some(k)),
+                point: q,
+                gap,
+                proved: true,
+                along: true,
+            }),
+            (Some((k, end)), None) => out.push(Meeting {
+                a: rail(of, s, None),
+                b: rail(on, end, Some(k)),
+                point: p,
+                gap,
+                proved: true,
+                along: true,
+            }),
+            _ => {}
+        }
+    }
+}
+
+/// The ends of `b` inside `a`, two rails of one line or one circle: each splits `a`. An end
+/// within `reach` of one of `a`'s is at that end and splits nothing. From an end inside by more,
+/// `b` runs on along `a` whichever way it goes, so the two lie on each other there. Rails of
+/// parallel lines or clear segments have no end within the reach, and two whole circles are a
+/// ring's ([`crate::insert`]).
+fn runs_along(
+    (on, a): ([usize; 3], &FaceRail),
+    (of, b): ([usize; 3], &FaceRail),
+    reach: f64,
+    out: &mut Vec<Meeting>,
+) {
+    let ends = |r: &FaceRail| [r.over().min(), r.over().max()].map(|t| r.curve().point(t));
+    let (tips, caps) = (ends(a), ends(b));
+    if [tips, caps]
+        .iter()
+        .all(|[p, q]| (*p - *q).length() <= reach)
+    {
+        return;
+    }
+    for (k, p) in caps.into_iter().enumerate() {
+        if tips.iter().any(|q| (*q - p).length() <= reach) {
+            continue;
+        }
+        let foot = match a.curve().invert(p, Some(&a.over())) {
+            Ok(Inversion::Inside(foot)) if foot.distance <= reach => foot,
+            _ => continue,
+        };
+        let rail = |[chain, face, rail]: [usize; 3], t, end| RailAt {
+            chain,
+            face,
+            rail,
+            t,
+            end,
+        };
+        let t = if k == 0 {
+            b.over().min()
+        } else {
+            b.over().max()
+        };
+        out.push(Meeting {
+            a: rail(on, foot.at, None),
+            b: rail(of, t, Some(k)),
+            point: p,
+            gap: foot.distance,
+            proved: true,
+            along: true,
+        });
+    }
 }
 
 /// Whether `a` and `b` are both straight and one lies wholly further than `reach` from the
@@ -682,6 +822,7 @@ fn meet(a: &Sampled<'_>, b: &Sampled<'_>, near: &Near, reach: f64) -> (Option<Me
         point: pa + (pb - pa) * 0.5,
         gap: 0.5 * (pb - pa).length(),
         proved: false,
+        along: false,
     };
     (Some(met), true)
 }
@@ -690,7 +831,7 @@ fn meet(a: &Sampled<'_>, b: &Sampled<'_>, near: &Near, reach: f64) -> (Option<Me
 mod tests {
     use super::{
         Extent1d, FaceId, FaceRail, Meeting, Point3, Sampled, Stop, Surface, Vec3, judge,
-        misses_line, one_circle, only_touch,
+        misses_line, one_circle, only_touch, runs_along,
     };
     use scx_curve::{Circle, Curve, Curve2, Ellipse, Line, Line2};
     use scx_num::frame::{Frame, Sense};
@@ -800,6 +941,68 @@ mod tests {
         assert!(!misses_line(line, [p(3.0, 4.0), p(9.0, 0.0)], 1e-6));
         // a line with no length says nothing
         assert!(!misses_line([p(0.0, 0.0); 2], beside, 1e-6));
+    }
+
+    /// Where `b`'s ends split `a`: each end's number and its parameter on `a`.
+    fn splits(a: &FaceRail, b: &FaceRail) -> Vec<(usize, f64)> {
+        let mut out = Vec::new();
+        runs_along(([0; 3], a), ([1, 0, 0], b), REACH, &mut out);
+        assert!(out.iter().all(|m| m.proved && m.along && m.a.end.is_none()));
+        out.iter().map(|m| (m.b.end.unwrap(), m.a.t)).collect()
+    }
+
+    #[test]
+    fn an_end_inside_a_rail_it_runs_along_splits_it() {
+        let a = line(p(0.0, 0.0), p(10.0, 0.0));
+        let ends = |x: f64, y: f64| splits(&a, &line(p(x, 0.0), p(y, 0.0)));
+        assert_eq!(ends(4.0, 10.0), vec![(0, 0.4)]);
+        assert_eq!(ends(4.0, 8.0), vec![(0, 0.4), (1, 0.8)]);
+        // running on past `a`'s end, where `a`'s own end splits `b`
+        assert_eq!(ends(4.0, 12.0), vec![(0, 0.4)]);
+        assert_eq!(
+            splits(&line(p(4.0, 0.0), p(12.0, 0.0)), &a),
+            vec![(1, 0.75)]
+        );
+        // an end within the reach of `a`'s is that end, past it or short of it
+        for k in [-0.9, 0.0, 0.9] {
+            assert!(ends(k * REACH, 10.0).is_empty(), "{k}");
+        }
+        assert_eq!(ends(1.1 * REACH, 10.0).len(), 1);
+        assert!(ends(-1.1 * REACH, 10.0).is_empty());
+        // running on from `a`, clear of it, or beside it
+        assert!(ends(10.0, 15.0).is_empty() && ends(11.0, 15.0).is_empty());
+        let beside = |d: f64| splits(&a, &line(p(4.0, d), p(10.0, d)));
+        assert_eq!(
+            (beside(0.9 * REACH).len(), beside(1.1 * REACH).len()),
+            (1, 0)
+        );
+    }
+
+    #[test]
+    fn an_end_inside_an_arc_it_runs_along_splits_it() {
+        let a = arc(0.0, 0.5, 2.0);
+        let ends = |x: f64, y: f64| splits(&a, &arc(0.0, x, y));
+        let near = |got: Vec<(usize, f64)>, want: &[(usize, f64)]| {
+            assert_eq!(got.len(), want.len(), "{got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!(g.0 == w.0 && (g.1 - w.1).abs() < 1e-12, "{got:?}");
+            }
+        };
+        near(ends(1.0, 2.0), &[(0, 1.0)]);
+        near(ends(1.0, 1.5), &[(0, 1.0), (1, 1.5)]);
+        // named a turn away
+        let tau = core::f64::consts::TAU;
+        near(ends(1.0 + tau, 2.0 + tau), &[(0, 1.0)]);
+        // the reach as an angle
+        let reach = REACH / 10.0;
+        for k in [-0.9, 0.0, 0.9] {
+            near(ends(0.5 + k * reach, 2.0), &[]);
+        }
+        near(ends(0.5 + 1.1 * reach, 2.0), &[(0, 0.5 + 1.1 * reach)]);
+        near(ends(0.5 - 1.1 * reach, 2.0), &[]);
+        // a whole circle takes both ends of an arc, and two whole circles are a ring's
+        near(splits(&arc(0.0, 0.0, tau), &a), &[(0, 0.5), (1, 2.0)]);
+        near(splits(&arc(0.0, 0.0, tau), &arc(0.0, 1.0, 1.0 + tau)), &[]);
     }
 
     /// Whether `a` and `b` are proved to touch at `at` only, the same in either order.

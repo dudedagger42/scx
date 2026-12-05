@@ -9,7 +9,7 @@
 //!   boss's top rim at two radii, the rim of a bore in the boss, the boss's concave root.
 //! - #13730: a G2 round on a cylinder's rim just short of the full width (r 9.99 on R 10).
 //! - #14427: three G2 rounds at a box corner, set back 3.5595 (the setback the report gives)
-//!   and 4.5, also with the corner's G2 fill demanded; the circular rounds' twin as control.
+//!   and 4.5; the circular rounds' twin as control.
 //! - #21178: a G2 round on the concave edge inside a notch cut in a cylinder, at the radii
 //!   the report's table names, the notch at the top and at the foot.
 //!
@@ -39,14 +39,13 @@
 //! circle's twin bends `±1/r` across there, also a closed form. Both are read at the same
 //! feet, so the probe shows it can tell them apart.
 //!
-//! **The demanded G2 corner** (`ContinuityDemand::RefuseBelowG2`, #14427's rows) is checked
-//! only as far as scx states it: the demand refuses a corner beside a face that is not a
-//! plane, and the box's corner has only planes, so those rows show that the demand does not
-//! refuse a corner scx can fill for G2. The fill's own continuity is scx's
-//! `FillContinuity::G2Unproven`, never asserted and not exposed by `Blended::fills`; it is
-//! not checked here. The rounds' G2 feet beside the fill are (the corner probe).
+//! **The G2 corner** (#14427's rows). scx removed its continuity demand (`ContinuityDemand`,
+//! PF1005, scx `edb010b44`), so the rows that asked for it are gone: the 3.5595 row was the
+//! plain row again, and the 4.5 row now asks the plain setback. The fill's own continuity is
+//! not exposed by `Blended::fills` and is not checked here. The rounds' G2 feet beside the
+//! fill are (the corner probe).
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -58,7 +57,7 @@
 
 use core::f64::consts::{FRAC_PI_2, PI};
 
-use scx_blend::{BlendOptions, ContinuityDemand, SetBack};
+use scx_blend::{BlendOptions, SetBack};
 use scx_boolean::BooleanOp;
 use scx_brep::{Brep, VertexId};
 use scx_num::fmath;
@@ -348,7 +347,7 @@ fn vertex_at(body: &Brep, q: [f64; 3]) -> Result<VertexId, String> {
 /// Each of the corner's three edges set back `s` at the corner, on a fresh build of
 /// [`box40`] (the row's own build: the same calls give the same ids, which
 /// `the_setback_options_name_the_edges_of_the_rows_box` checks).
-fn corner_setbacks(s: f64, continuity: ContinuityDemand) -> BlendOptions {
+fn corner_setbacks(s: f64) -> BlendOptions {
     let b = box40().expect("the box");
     let v = vertex_at(&b, CORNER).expect("the corner");
     BlendOptions {
@@ -360,21 +359,16 @@ fn corner_setbacks(s: f64, continuity: ContinuityDemand) -> BlendOptions {
                 distance: mm(s),
             })
             .collect(),
-        continuity,
         ..BlendOptions::default()
     }
 }
 
 fn sb_reported() -> BlendOptions {
-    corner_setbacks(SB_REPORTED, ContinuityDemand::AcceptG1Fill)
+    corner_setbacks(SB_REPORTED)
 }
 
-fn sb_reported_g2_demanded() -> BlendOptions {
-    corner_setbacks(SB_REPORTED, ContinuityDemand::RefuseBelowG2)
-}
-
-fn sb_45_g2_demanded() -> BlendOptions {
-    corner_setbacks(4.5, ContinuityDemand::RefuseBelowG2)
+fn sb_45() -> BlendOptions {
+    corner_setbacks(4.5)
 }
 
 /// Three rounds 3 (circular or G2) on the edges at the corner, each set back `s > 3` there.
@@ -736,24 +730,12 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "#14427",
         group: "F10",
-        what: "the same with a G2 corner demanded (the report's curvature corners)",
+        what: "the same set back 4.5 (the report's open question: a setback above 3.5595)",
         case: with_opts(
-            "14427-g2-corner-set-back-3.5595-g2-demanded",
+            "14427-g2-corner-set-back-4.5",
             box40,
             &[(CORNER_EDGES, Kind::G2, 3.0)],
-            sb_reported_g2_demanded,
-            bounds(sb_reported_lo, sb_reported_hi),
-        ),
-    },
-    Standin {
-        issue: "#14427",
-        group: "F10",
-        what: "the same set back 4.5, a G2 corner demanded (the report's open question: a setback above 3.5595)",
-        case: with_opts(
-            "14427-g2-corner-set-back-4.5-g2-demanded",
-            box40,
-            &[(CORNER_EDGES, Kind::G2, 3.0)],
-            sb_45_g2_demanded,
+            sb_45,
             bounds(sb_45_lo, sb_45_hi),
         ),
     },
@@ -888,23 +870,11 @@ pub(crate) fn cases() -> Vec<CaseN> {
 }
 
 /// Cases scx does not meet at the commit in the module doc.
-const KNOWN: &[Known] = &[
-    Known {
-        case: "13730-g2-rim-just-short-of-full-width",
-        cause: "unsupported: plan_trace: along the rim the march stalls at t = 4.2412, its step shrunk to 1.6e-5 and the leg takes too many spans (r 9.99 on R 10)",
-        row: "I/13730-g2-rim-just-short-of-full-width",
-    },
-    Known {
-        case: "13730-round-rim-just-short-of-full-width-control",
-        cause: "unsupported: plan_trace: along the rim the march stalls at t = 4.2412, its step shrunk to 1.6e-5 and the leg takes too many spans (the circular round fails as the G2 one does)",
-        row: "I/13730-round-rim-just-short-of-full-width-control",
-    },
-    Known {
-        case: "13730-g2-rim-half-width-control",
-        cause: "defect: built, but the contract's mass check is Unsupported (SignUndecided on shell 0)",
-        row: "I/13730-g2-rim-half-width-control",
-    },
-];
+const KNOWN: &[Known] = &[Known {
+    case: "13730-round-rim-just-short-of-full-width-control",
+    cause: "wrong: volume 5237.779980447482, truth 5237.780520402318: volume off by -1.031e-7 relative; a tolerance artefact, not a wrong body: a mean offset of about 9e-7 mm over the round's 630 mm², inside scx's 1e-5 mm zone (the truth's 1e-9 relative is tighter)",
+    row: "I/13730-round-rim-just-short-of-full-width-control",
+}];
 
 // ---- the tests ----------------------------------------------------------------------------
 

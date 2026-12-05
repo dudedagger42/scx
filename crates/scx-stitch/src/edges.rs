@@ -103,7 +103,7 @@ struct Piece {
 
 /// What a gap test proved.
 #[derive(Clone, Copy)]
-enum Test {
+pub(crate) enum Test {
     /// Within the allowance, the gap at most this.
     Within(f64),
     Beyond,
@@ -112,7 +112,7 @@ enum Test {
 }
 
 /// The test a gap search gives against `allowance`.
-fn test(
+pub(crate) fn test(
     r: Result<Bracket, GapError>,
     allowance: f64,
     operand: Operand,
@@ -140,7 +140,7 @@ fn test(
 /// Runs `f` on the edge's share and charges the main budget what it used.
 /// The test of the larger of two gaps: beyond if either is, else within if both are, else
 /// open between the larger of each bound.
-fn larger(x: Test, y: Test) -> Test {
+pub(crate) fn larger(x: Test, y: Test) -> Test {
     match (x, y) {
         (_, Test::Beyond) | (Test::Beyond, _) => Test::Beyond,
         (Test::Within(a), Test::Within(b)) => Test::Within(a.max(b)),
@@ -151,7 +151,7 @@ fn larger(x: Test, y: Test) -> Test {
     }
 }
 
-fn on_share<T>(
+pub(crate) fn on_share<T>(
     share: &mut Budget,
     budget: &mut Budget,
     f: impl FnOnce(&mut Budget) -> T,
@@ -163,7 +163,7 @@ fn on_share<T>(
 }
 
 /// The share each of `n` edges gets of what is left of `budget`.
-fn share(budget: &Budget, n: usize) -> u64 {
+pub(crate) fn share(budget: &Budget, n: usize) -> u64 {
     budget.remaining() / (n.max(1) as u64)
 }
 

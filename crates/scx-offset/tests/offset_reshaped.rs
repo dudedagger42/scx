@@ -347,3 +347,56 @@ fn a_ledge_frustum_tangent_to_its_walls_shells_with_a_vertex_cap() {
         );
     }
 }
+
+#[test]
+fn a_mirrored_slotted_frustum_with_a_reversed_cone_shells_as_its_mirror() {
+    // PF1061: the slotted frustum mirrored through z = 10 (r 4 at the bottom, r 10 at the
+    // top). Its cone runs `v` down its frame's z (sense reversed); read as the cone of the
+    // frame's z it would be the frustum's mirror, the frustum itself. Truth: the mirror of
+    // the slotted frustum's shell, so the same volume, and the mirror of its independent
+    // construction.
+    let flip =
+        scx_num::math::Affine::reflection(Point3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 0.0, 1.0))
+            .unwrap();
+    let mirrored = |b: &Brep| {
+        let doc = Document::default();
+        let mut d = b.edit();
+        d.transform(&flip, &doc).unwrap();
+        d.finish(&doc).unwrap().0
+    };
+    let b = mirrored(&slotted());
+    let reversed = b.faces().any(
+        |f| matches!(f.surface(), Surface::Cone(c) if c.sense() == scx_num::frame::Sense::Reversed),
+    );
+    assert!(
+        reversed,
+        "the mirrored cone keeps its frame's z and reverses its sense"
+    );
+    let core0 = slotted_core(0.0);
+    assert!((vol(&b) - core0).abs() <= 1e-9 * core0);
+    for t in [1.0, 0.1] {
+        let run = || {
+            with_cx(|cx| shell(&b, &[], mm(-t), Join::Extend, cx))
+                .unwrap()
+                .body
+        };
+        held(run, core0 - slotted_core(t));
+        let s = 1.09_f64.sqrt();
+        let moved = cone(
+            [0.0, 0.0, t],
+            10.0 - 0.3 * t - t * s,
+            10.0 - 0.3 * (20.0 - t) - t * s,
+            20.0 - 2.0 * t,
+        );
+        let cavity = op(
+            &moved,
+            &bx([-20.0, 6.8 - t, -1.0], [40.0, 20.0, 11.0 + t]),
+            BooleanOp::Subtract,
+        );
+        let want = mirrored(&op(&slotted(), &cavity, BooleanOp::Subtract));
+        let got = run();
+        let (a, w) = (area_of(&got), area_of(&want));
+        assert!((a - w).abs() <= 1e-9 * w, "area {a} != {w}");
+        assert!((vol(&got) - vol(&want)).abs() <= 1e-9 * vol(&want));
+    }
+}

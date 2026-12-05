@@ -1224,3 +1224,96 @@ fn a_full_overlap_that_would_invert_an_arc_is_refused() {
         }))
     ));
 }
+
+/// The pin's slanted bracket with its plate's slanted side made a slit's, as where a flange
+/// stands on a hole's edge between slits (#24071, #11903): the plate runs on round a hole whose
+/// top edge lies on the band's far line (y = −2, T past the sharp), and the slit's side runs from
+/// the hole's corner at (1.5, −2) up through (−3, 4) on the plate's tangent line to its tip at
+/// (−13.5, 18), the plate past it. `split` puts a vertex in that side at (−1.5, 2), halfway
+/// across the band. The flange is drawn in its own chart, its side slanted from (0, 0) to
+/// (15, −20).
+fn slit_bracket(split: bool) -> Sheet {
+    let chart = flange_chart();
+    let ring = |pts: &[(f64, f64)]| -> Vec<Seg> {
+        let c: Vec<Point2> = pts.iter().map(|&(x, y)| p(x, y)).collect();
+        (0..c.len())
+            .map(|i| Seg::Line {
+                start: c[i],
+                end: c[(i + 1) % c.len()],
+            })
+            .collect()
+    };
+    let mut hole = vec![(1.5, -2.0)];
+    if split {
+        hole.push((-1.5, 2.0));
+    }
+    hole.extend([
+        (-13.5, 18.0),
+        (-15.0, 18.0),
+        (0.0, -2.0),
+        (0.0, -60.0),
+        (100.0, -60.0),
+        (100.0, -2.0),
+    ]);
+    let plate = Outline::new(
+        ring(&[(-60.0, -80.0), (140.0, -80.0), (140.0, 60.0), (-60.0, 60.0)]),
+        vec![ring(&hole)],
+    )
+    .unwrap();
+    let flange = Outline::new(
+        ring(&[(0.0, 0.0), (15.0, -20.0), (100.0, -20.0), (100.0, 0.0)]),
+        Vec::new(),
+    )
+    .unwrap();
+    let mut b = bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0));
+    b.ends.near = (-3.0, 100.0);
+    b.ends.far = (3.0, 100.0);
+    b.tails = (Tail::Keep, Tail::Keep);
+    b.relief = (Relief::Outline, Relief::Notch);
+    sheet(SheetParts {
+        panels: vec![
+            plane("plate", plate),
+            plane("flange", chart.outline(&flange)),
+        ],
+        joints: vec![Joint {
+            a: anchor(0, p(0.0, 0.0), Vec2::new(1.0, 0.0)),
+            b: anchor(
+                1,
+                chart.point(p(0.0, 0.0)),
+                chart.vector(Vec2::new(1.0, 0.0)),
+            ),
+            kind: JointKind::Bend(b),
+        }],
+        ..SheetParts::default()
+    })
+}
+
+/// A bend's end on a hole's edge walks the hole's loop, and a straight side split at a vertex
+/// of its loop bounds the band as the side whole does (the pin's
+/// `a_straight_side_split_at_a_vertex_bounds_the_band_as_one_side`). The slit's side of
+/// [`slit_bracket`] runs straight across the plate's band, so the band's end follows it, from
+/// (−3, 4) on the plate's tangent line to (1.5, −2) on its far line, and the plate past the slit
+/// keeps its band. Split halfway across the band, the side still does: a square end at −3 would
+/// cross the slit and take a triangle of the plate past it.
+#[test]
+fn a_straight_side_split_at_a_vertex_bounds_the_band_as_one_side() {
+    let trim = |split: bool| -> Vec<Point2> {
+        let dev = laid(&slit_bracket(split), &at_origin(0));
+        dev.trims()
+            .iter()
+            .find(|t| t.panel == PanelId::new(0))
+            .map_or_else(Vec::new, |t| {
+                t.region.outer().iter().map(Seg::start).collect()
+            })
+    };
+    let (whole, split) = (trim(false), trim(true));
+    let has = |pts: &[Point2], q: Point2| pts.iter().any(|x| x.distance(q) < 2e-3);
+    assert!(
+        has(&whole, p(-3.0, 4.0)) && has(&whole, p(1.5, -2.0)),
+        "the side whole: the band's end follows it across: {whole:?}"
+    );
+    assert!(
+        whole.len() == split.len() && whole.iter().zip(&split).all(|(a, b)| a.distance(*b) < 1e-9),
+        "the side split cuts the same band: {whole:?} vs {split:?}"
+    );
+}

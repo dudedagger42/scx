@@ -132,13 +132,14 @@ fn turning_together() {
     let stop = Stop::new();
     let (_, fa) = field.at(ta, &mut budget, &stop).unwrap();
     let (_, fb) = field.at(tb, &mut budget, &stop).unwrap();
-    let up = field.over((ta, fa), (tb, fb));
+    let up = field.over((ta, fa), (tb, fb), &mut budget, &stop).unwrap();
     assert!(up <= limit, "{up}");
     let w = |f: Feet| f.uv.map(|p| [lift(p.x), lift(p.y)]);
     let hull = |k: usize| [w(fa)[k][0].hull(w(fb)[k][0]), w(fa)[k][1].hull(w(fb)[k][1])];
     let c = vec([Ivl::new(ta, tb), lift(0.0), lift(0.0)]);
     let [cone1, cone2] = field
-        .both_cones([hull(0), hull(1)], [1e-15, 1e-15], c)
+        .both_cones([hull(0), hull(1)], [1e-15, 1e-15], c, &mut budget, &stop)
+        .unwrap()
         .unwrap();
     let cones = cones_bracket(&cone1, &cone2).upper();
     assert!(cones > limit, "the cones alone close it: {cones}");
@@ -297,4 +298,32 @@ fn g1_join() {
     let b = run(&x_axis(), over(0.0, 1.0), [&one, &two], Aim::Against(limit));
     assert_eq!(b.exceeds(limit), Some(false), "{b:?}");
     holds(b, 0.0);
+}
+
+#[test]
+fn an_apex_is_regular_only_where_its_normal_has_a_limit() {
+    // the triangle's v = 1 side: the row beside it spans a segment off the apex, so the
+    // fan's normal is one line there
+    let apex = [1.0, 0.0, 0.0];
+    let k1 = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let pts = vec![[0.0, 0.0, 0.0], apex, [0.0, 1.0, 0.0], apex];
+    let tri = NurbsSurface::new(k1(), k1(), Net::new(2, 2, pts).unwrap(), None).unwrap();
+    let found = apexes(&tri);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].regular, "{found:?}");
+    // quadratic across: the row beside the apex starts at the apex, so `S_t` vanishes at
+    // the u = 0 end of the side and the net proves nothing there
+    let k2 = || KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let pts = vec![
+        [0.0, 0.0, 0.0],
+        apex,
+        apex,
+        [0.0, 1.0, 0.0],
+        [0.5, 1.0, 0.2],
+        apex,
+    ];
+    let pinched = NurbsSurface::new(k1(), k2(), Net::new(2, 3, pts).unwrap(), None).unwrap();
+    let found = apexes(&pinched);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].regular, "{found:?}");
 }

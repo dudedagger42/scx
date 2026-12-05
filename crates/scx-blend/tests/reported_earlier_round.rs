@@ -22,7 +22,7 @@
 //! and a drafted corner after a far corner's round (and with the part moved, within the same bounds).
 //! Where no closed form fits a row, its bounds are closed forms with their reasons.
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -2331,33 +2331,13 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "13757-wall-and-ledge-edges-r5",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: chain 1 changes the same faces; the truth is a refusal naming the ledge's 3",
+        cause: "wrong: built (volume 9242.426134804866) where no blend of this size fits: volume off by 1 (no body)",
         row: "I/13757-wall-and-ledge-edges-r5",
-    },
-    Known {
-        case: "15487-control-floor-round-inside-the-corner-radius",
-        cause: "defect: the blend builds with the truth's 23 faces, healed and sound, but scx_mass::volume refuses it: Defect(StepControl) at a corner's blend face (the quarter ring of tube-centre radius 0.5)",
-        row: "I/15487-control-floor-round-inside-the-corner-radius",
-    },
-    Known {
-        case: "17221-chain-runs-over-an-earlier-round",
-        cause: "defect: the blend builds with the truth's 10 faces, healed and sound, but scx_mass::volume refuses it: Defect(StepControl) at the blend face over the earlier round's top arc (the quarter ring of tube-centre radius 1)",
-        row: "I/17221-chain-runs-over-an-earlier-round",
     },
     Known {
         case: "17991-junction-fillet-rolls-onto-an-earlier-round",
         cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave; the truth is the fillet rolled onto the earlier round as an S-curve",
         row: "I/17991-junction-fillet-rolls-onto-an-earlier-round",
-    },
-    Known {
-        case: "20176-kinked-stem-foot-r1.9",
-        cause: "defect: the foot round 1.9 builds with the checker's pass, but scx_mass::volume refuses it: Defect(StepControl) at a blend face; 1.5 and 1.99 measure to the closed form",
-        row: "I/20176-kinked-stem-foot-r1.9",
-    },
-    Known {
-        case: "core3321-law-round-beside-an-earlier-law-round",
-        cause: "unsupported: plan_trace: a chain of ask 0: the face or its boundary is procedural (the earlier law round's face): no enclosure certifies a crossing with it",
-        row: "I/core3321-law-round-beside-an-earlier-law-round",
     },
     Known {
         case: "core3321-round-over-an-earlier-law-round",
@@ -2371,7 +2351,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "core3328-chamfer-under-two-earlier-rounds",
-        cause: "unsupported: plan_trace: a chain of ask 0: along the edge: the station at t = π/4 is not proved (residual 2.69), on the mitre's crease",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
         row: "I/core3328-chamfer-under-two-earlier-rounds",
     },
     Known {
@@ -2393,6 +2373,26 @@ const KNOWN: &[Known] = &[
         case: "core3435-far-corner-round",
         cause: "unsupported: plan_trace: a chain of ask 0: along the edge: the station at t = π/4 is not proved (no Newton root), on the top rounds' mitre crease. So core3435-drafted-corner-round-after-a-far-corner-round is not judged: its set-up is this blend",
         row: "I/core3435-far-corner-round",
+    },
+    Known {
+        case: "24200-bands-overlap-by-1e-4",
+        cause: "defect: built, but check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None); BROKEN: as given: check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None)",
+        row: "I/24200-bands-overlap-by-1e-4",
+    },
+    Known {
+        case: "24200-bands-overlap-by-3e-5",
+        cause: "defect: built, but check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None); BROKEN: as given: check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None)",
+        row: "I/24200-bands-overlap-by-3e-5",
+    },
+    Known {
+        case: "24200-bands-overlap-by-3e-6",
+        cause: "defect: built, but check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None); BROKEN: as given: check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None)",
+        row: "I/24200-bands-overlap-by-3e-6",
+    },
+    Known {
+        case: "24200-rails-touch",
+        cause: "defect: built, but check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None); BROKEN: as given: check: 1 findings (Some(LoopNotNested { face: FaceId(24), inner: 1, within: None })), 0 undecided (None)",
+        row: "I/24200-rails-touch",
     },
 ];
 

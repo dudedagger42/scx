@@ -47,15 +47,17 @@ use scx_curve::{Curve, Curve2};
 use scx_num::cert::{Basis, Recorded};
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::Sense;
+use scx_num::units::{Accuracy, Length};
 use scx_num::vector2d::{Point2, Vec2};
 use scx_surface::Surface;
 
 use super::Draft;
+use super::curve_join;
 use crate::document::Document;
 use crate::error::Absent;
 use crate::id::{EdgeId, Entity, FaceId, VertexId};
-use crate::pcurve::{ExactLoop, PcurveWriteError, placed};
-use crate::record::{EdgeShape, EdgeUse, Fin, LoopRecord, UseGeom};
+use crate::pcurve::{ExactLoop, PcurveWriteError, placed, pole_segment, use_ends};
+use crate::record::{EdgeGeom, EdgeShape, EdgeUse, Fin, LoopRecord, UseGeom};
 use crate::tables::Tables;
 
 /// Two uses of one edge whose middles are this close in uv lie in one window of the
@@ -111,6 +113,10 @@ pub enum Why {
     /// A face's loops do not pass the vertex from one edge to the other, or two uses'
     /// pcurves are not equal and running on.
     Uses,
+    /// The edges' curves do not join as one: the longer edge's line or conic does not take
+    /// the other's curve (a curve that is not straight on the line, or not an arc of the
+    /// same conic).
+    Curves,
 }
 
 impl fmt::Display for Why {
@@ -124,6 +130,7 @@ impl fmt::Display for Why {
             Self::Fins => f.write_str("the edges' fins differ"),
             Self::Interval => f.write_str("the edges' parameters do not run on"),
             Self::Uses => f.write_str("the uses at the vertex are not one pcurve running on"),
+            Self::Curves => f.write_str("the edges' curves do not join as one"),
         }
     }
 }
@@ -293,6 +300,17 @@ struct JoinPlan {
     faces: Vec<(FaceId, Vec<LoopRecord>)>,
 }
 
+/// Two edges meeting at a free vertex, `first` running into it, `second` out of it, each
+/// with its record.
+struct Pair<'a> {
+    first: (EdgeId, &'a EdgeGeom),
+    second: (EdgeId, &'a EdgeGeom),
+    /// Whether they are bound by the same faces the same way.
+    same_fins: bool,
+    /// The faces of `first`'s fins.
+    faces: Vec<FaceId>,
+}
+
 /// What two edges meeting at a free vertex need to be one.
 struct Link<'a> {
     first: EdgeId,
@@ -328,6 +346,86 @@ fn use_mid(g: &UseGeom) -> Point2 {
         UseGeom::Pcurve { curve, interval } => curve.point(interval.mid()),
         UseGeom::Point(p) => *p,
     }
+}
+
+/// `uses` with a pole that two merged faces each passed passed once: where the edge between
+/// them ended at the pole, their two uses of its collapsed edge follow each other, and one use
+/// runs over both. `None` where two such uses do not run on in uv, or where the loop comes
+/// back to the pole later, which no loop of one face may.
+fn pole_once(t: &Tables, uses: &[EdgeUse]) -> Option<Vec<EdgeUse>> {
+    let pole = |u: &EdgeUse| {
+        t.edges
+            .get(u.edge)
+            .is_some_and(|g| g.shape == EdgeShape::Collapsed)
+    };
+    let again = |a: &EdgeUse, b: &EdgeUse| a.edge == b.edge && a.sense == b.sense && pole(a);
+    let n = uses.len();
+    // Start where no run is cut in two.
+    let start = (0..n).find(|&i| match (uses.get((i + n - 1) % n), uses.get(i)) {
+        (Some(a), Some(b)) => n == 1 || !again(a, b),
+        _ => false,
+    })?;
+    let mut out: Vec<EdgeUse> = Vec::with_capacity(n);
+    for u in uses.iter().cycle().skip(start).take(n) {
+        match out.last_mut() {
+            Some(last) if again(last, u) => last.geom = run_over(last, u)?,
+            _ => out.push(u.clone()),
+        }
+    }
+    let mut poles = BTreeSet::new();
+    out.iter()
+        .filter(|u| pole(u))
+        .all(|u| poles.insert(u.edge))
+        .then_some(out)
+}
+
+/// [`pole_once`] for a loop whose pcurves are written again.
+fn poles_once(t: &Tables, seq: &mut Vec<(EdgeId, Sense)>) {
+    let again = |a: &(EdgeId, Sense), b: &(EdgeId, Sense)| {
+        a == b
+            && t.edges
+                .get(a.0)
+                .is_some_and(|g| g.shape == EdgeShape::Collapsed)
+    };
+    seq.dedup_by(|b, a| again(a, b));
+    if seq.len() > 1 && matches!((seq.first(), seq.last()), (Some(a), Some(b)) if again(a, b)) {
+        seq.pop();
+    }
+}
+
+/// The geometry of one use of a pole over `a` and then `b`, which start where the other ends.
+fn run_over(a: &EdgeUse, b: &EdgeUse) -> Option<UseGeom> {
+    let ends = |u: &EdgeUse| match &u.geom {
+        UseGeom::Pcurve { curve, interval } => use_ends(curve, *interval, u.sense),
+        UseGeom::Point(p) => [*p, *p],
+    };
+    let ([p, q], [r, s]) = (ends(a), ends(b));
+    // A pole is one line of the parameters: both uses lie along it, the same way.
+    let (a_run, b_run) = (q - p, s - r);
+    let flat = |x: f64, y: f64| x.abs() <= RUN_ON && y.abs() <= RUN_ON;
+    let along = a_run.dot(b_run) >= 0.0 && (flat(a_run.x, b_run.x) || flat(a_run.y, b_run.y));
+    if (r - q).length() > SAME_UV || !along {
+        return None;
+    }
+    if p == s {
+        return Some(UseGeom::Point(p));
+    }
+    pole_segment(p, s, a.sense, a.edge).ok()
+}
+
+/// The fins of `edge`, a pole's two that are now one ([`pole_once`]) once.
+fn fins_once(t: &Tables, edge: EdgeId, fins: impl Iterator<Item = Fin>) -> Vec<Fin> {
+    let pole = t
+        .edges
+        .get(edge)
+        .is_some_and(|g| g.shape == EdgeShape::Collapsed);
+    let mut out: Vec<Fin> = Vec::new();
+    for f in fins {
+        if !(pole && out.contains(&f)) {
+            out.push(f);
+        }
+    }
+    out
 }
 
 /// `loops` with the outer loop first, the others in their order: each loop's turn in uv
@@ -405,7 +503,8 @@ fn unproved(r: &Recorded) -> Recorded {
 
 impl Draft {
     /// Merges the faces on both sides of `edge` with the pair's other twins, as the
-    /// [module](self) says.
+    /// [module](self) says. `edge` itself always goes: where the pair also meets across a
+    /// seam, the twins in step with `edge` go and the others stay as the seam, as in the pin.
     ///
     /// # Errors
     ///
@@ -424,7 +523,7 @@ impl Draft {
             }
             .into());
         }
-        let plan = self.plan_faces(edge, protected, *doc)?;
+        let plan = self.plan_faces(edge, protected, *doc, true)?;
         let mut stars = Stars::of(&self.t);
         Ok(self.apply_faces(plan, &mut stars))
     }
@@ -574,7 +673,7 @@ impl Draft {
             if self.t.edges.get(e).is_none() {
                 continue;
             }
-            match self.plan_faces(e, protected, doc) {
+            match self.plan_faces(e, protected, doc, false) {
                 Ok(plan) => out.faces.push(self.apply_faces(plan, stars)),
                 Err(Skip::Left(why)) => out.left.push(Left { at: e.into(), why }),
                 Err(Skip::Silent) => {}
@@ -677,10 +776,15 @@ impl Draft {
         if cycles.is_empty() {
             return Err(Skip::Left(Why::Loops));
         }
+        let walked = |c: &Vec<At>| {
+            let uses: Vec<EdgeUse> = c.iter().filter_map(|&x| use_at(x)).cloned().collect();
+            pole_once(t, &uses)
+        };
         let loops: Vec<LoopRecord> = cycles
             .iter()
-            .map(|c| LoopRecord::new(c.iter().filter_map(|&x| use_at(x)).cloned().collect()))
-            .collect();
+            .map(|c| walked(c).map(LoopRecord::new))
+            .collect::<Option<_>>()
+            .ok_or(Skip::Left(Why::Loops))?;
         let survivor = *faces.first().ok_or(Skip::Silent)?;
         let surface = &recs.get(&survivor).ok_or(Skip::Silent)?.surface;
         let loops = outer_first(surface, loops, |l| l).ok_or(Skip::Left(Why::Loops))?;
@@ -696,18 +800,14 @@ impl Draft {
                 let Some(adj) = t.adjacency.get(u.edge) else {
                     continue;
                 };
-                let fins = adj
-                    .fins
-                    .iter()
-                    .map(|x| {
-                        if absorbed.contains(&x.face) {
-                            Fin::new(survivor, x.sense)
-                        } else {
-                            *x
-                        }
-                    })
-                    .collect();
-                fixes.push((u.edge, fins));
+                let fins = adj.fins.iter().map(|x| {
+                    if absorbed.contains(&x.face) {
+                        Fin::new(survivor, x.sense)
+                    } else {
+                        *x
+                    }
+                });
+                fixes.push((u.edge, fins_once(t, u.edge, fins)));
             }
         }
         Ok(GroupPlan {
@@ -803,7 +903,7 @@ impl Draft {
     /// stands in for the joined use. Returns the join and the faces whose pcurves the
     /// caller must write (each face of the two edges); on the writer's refusal the caller
     /// puts the draft back.
-    pub(crate) fn join_edges_at_rewriting(
+    fn join_edges_at_rewriting(
         &mut self,
         vertex: VertexId,
     ) -> Result<(EdgeJoin, Vec<FaceId>), Refusal> {
@@ -817,6 +917,76 @@ impl Draft {
         let plan = self.plan_join(vertex, &BTreeSet::new(), &stars, true)?;
         let faces = plan.faces.iter().map(|(f, _)| *f).collect();
         Ok((self.apply_join(plan, &mut stars), faces))
+    }
+
+    /// [`Draft::join_edges_at`] with no edge protected, where two uses' pcurves need not be
+    /// one curve running on: the faces of the two edges then get their exact pcurves anew
+    /// ([`Draft::write_pcurves`]), as after a merge that put a seam of the surface between
+    /// the pieces.
+    ///
+    /// # Errors
+    ///
+    /// As [`Draft::join_edges_at`]; [`Why::Uses`] also where a face has no exact pcurves. The
+    /// draft is unchanged.
+    pub fn join_edges_at_anew(
+        &mut self,
+        vertex: VertexId,
+        doc: &Document,
+    ) -> Result<EdgeJoin, Refusal> {
+        let backup = self.clone();
+        let (join, faces) = self.join_edges_at_rewriting(vertex)?;
+        if faces.iter().all(|&f| self.write_pcurves(f, doc).is_ok()) {
+            return Ok(join);
+        }
+        *self = backup;
+        Err(Refusal::Left(Why::Uses))
+    }
+
+    /// Joins the two edges at `vertex` where their curves are different: the pin's
+    /// `DeleteTopologicalVertex` (`p5::delete_topological_vertex_joining`) for edges whose
+    /// curves are not coincident. The longer edge's kind picks the route (the `curve_join`
+    /// module): a line takes a straight curve collinear with it and runs on over it, a
+    /// circle or ellipse takes an arc of the same conic and runs on over it, and any other
+    /// kind joins both curves' exact B-spline forms over their intervals end to start,
+    /// takes the joint knot out where the two pieces are one span, and reads a straight
+    /// result back as a line. Two edges on one curve value run on as
+    /// [`Draft::join_edges_at`] does. The lower id keeps the joined curve, and the faces of
+    /// the two edges get their exact pcurves anew ([`Draft::write_pcurves`]), as
+    /// [`Draft::join_edges_at_anew`] writes them. The joined edge's accuracy is the larger
+    /// of the two, a bound no longer proved, grown by how far the kept curve may lie from
+    /// the curves it replaces; Sampled where either is. The two edges must meet at a vertex
+    /// nothing else ends at, the first running into it and the second out of it, bound by
+    /// the same faces the same way.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`]: `vertex` not live or not between two such edges,
+    /// [`Why::Fins`] for edges bound by different faces, [`Why::Curves`] where the longer
+    /// edge's line or conic does not take the other's curve, [`Why::Interval`] where the curves
+    /// do not join within the tolerance (or ends of edges with no recorded accuracy do not
+    /// meet bit for bit), and [`Why::Uses`] where a face's loops do not pass the vertex from
+    /// one edge to the other or a face has no exact pcurves. The draft is unchanged.
+    pub fn join_curves_at(
+        &mut self,
+        vertex: VertexId,
+        doc: &Document,
+    ) -> Result<EdgeJoin, Refusal> {
+        if self.t.vertices.get(vertex).is_none() {
+            return Err(Absent {
+                entity: vertex.into(),
+            }
+            .into());
+        }
+        let mut stars = Stars::of(&self.t);
+        let plan = self.splice(vertex, &stars, *doc)?;
+        let faces: Vec<FaceId> = plan.faces.iter().map(|(f, _)| *f).collect();
+        let backup = self.clone();
+        let join = self.apply_join(plan, &mut stars);
+        if faces.iter().all(|&f| self.write_pcurves(f, doc).is_ok()) {
+            return Ok(join);
+        }
+        *self = backup;
+        Err(Refusal::Left(Why::Uses))
     }
 
     /// Joins every pair of edges that [`Draft::join_edges_at`] would, in the order of the
@@ -922,6 +1092,7 @@ impl Draft {
         e: EdgeId,
         protected: &BTreeSet<EdgeId>,
         doc: Document,
+        asked: bool,
     ) -> Result<FacePlan, Skip> {
         let t = &self.t;
         let geom = t.edges.get(e).ok_or(Skip::Silent)?;
@@ -1004,9 +1175,12 @@ impl Draft {
             .iter()
             .filter_map(|&tw| Some((tw, offset(tw)?)))
             .collect();
+        // An asked edge goes itself, and the twins in step with it; the pin takes the one edge
+        // out and keeps the other as the seam.
         let reference = offsets
             .iter()
-            .find(|(_, o)| o.length() <= SAME_UV)
+            .find(|(tw, _)| asked && *tw == e)
+            .or_else(|| offsets.iter().find(|(_, o)| o.length() <= SAME_UV))
             .or_else(|| offsets.first())
             .map(|&(_, o)| o);
         let Some(reference) = reference else {
@@ -1073,14 +1247,19 @@ impl Draft {
         if cycles.is_empty() {
             return Err(Skip::Left(Why::Loops));
         }
+        let walked = |c: &Vec<At>| {
+            let uses: Vec<EdgeUse> = c.iter().filter_map(|&x| use_at(x)).cloned().collect();
+            pole_once(t, &uses)
+        };
         let loops = if exact {
             let mut written: Vec<ExactLoop> = Vec::with_capacity(cycles.len());
             for c in &cycles {
-                let seq: Vec<(EdgeId, Sense)> = c
+                let mut seq: Vec<(EdgeId, Sense)> = c
                     .iter()
                     .filter_map(|&x| use_at(x))
                     .map(|u| (u.edge, u.sense))
                     .collect();
+                poles_once(t, &mut seq);
                 let one = self
                     .exact_loop(&fa.surface, &seq, &doc)
                     .map_err(|e| Skip::Left(Why::Pcurves(e)))?;
@@ -1092,8 +1271,9 @@ impl Draft {
         } else {
             let loops: Vec<LoopRecord> = cycles
                 .iter()
-                .map(|c| LoopRecord::new(c.iter().filter_map(|&x| use_at(x)).cloned().collect()))
-                .collect();
+                .map(|c| walked(c).map(LoopRecord::new))
+                .collect::<Option<_>>()
+                .ok_or(Skip::Left(Why::Loops))?;
             outer_first(&fa.surface, loops, |l| l).ok_or(Skip::Left(Why::Loops))?
         };
         // The fins the absorbed face leaves on its edges, with the survivor in its place.
@@ -1107,18 +1287,14 @@ impl Draft {
             let Some(adj) = t.adjacency.get(u.edge) else {
                 continue;
             };
-            let fins = adj
-                .fins
-                .iter()
-                .map(|f| {
-                    if f.face == b {
-                        Fin::new(a, f.sense)
-                    } else {
-                        *f
-                    }
-                })
-                .collect();
-            fixes.push((u.edge, fins));
+            let fins = adj.fins.iter().map(|f| {
+                if f.face == b {
+                    Fin::new(a, f.sense)
+                } else {
+                    *f
+                }
+            });
+            fixes.push((u.edge, fins_once(t, u.edge, fins)));
         }
         Ok(FacePlan {
             survivor: a,
@@ -1168,12 +1344,10 @@ impl Draft {
 
     /// What joining the two edges at `v` needs of the edges alone: the pair on one curve,
     /// running on, with the same faces on its sides.
-    fn link(
-        &self,
-        v: VertexId,
-        protected: &BTreeSet<EdgeId>,
-        stars: &Stars,
-    ) -> Result<Link<'_>, Skip> {
+    /// The two edges that end at `v`, `first` running into it and `second` out of it, each
+    /// with its other end elsewhere, both bound by the same faces the same way (`faces`, of
+    /// `first`'s fins). Wire edges are the shell's: left alone.
+    fn pair_at(&self, v: VertexId, stars: &Stars) -> Result<Pair<'_>, Skip> {
         let t = &self.t;
         let &[e0, e1] = stars.star(v) else {
             return Err(Skip::Silent);
@@ -1195,6 +1369,37 @@ impl Draft {
         if g_first.ends[0] == v || g_second.ends[1] == v {
             return Err(Skip::Silent);
         }
+        let (Some(a0), Some(a1)) = (t.adjacency.get(first), t.adjacency.get(second)) else {
+            return Err(Skip::Silent);
+        };
+        if a0.fins.is_empty() || a1.fins.is_empty() {
+            return Err(Skip::Silent);
+        }
+        let key = |f: &Fin| (f.face, f.sense == Sense::Forward);
+        let mut fa: Vec<_> = a0.fins.iter().map(key).collect();
+        let mut fb: Vec<_> = a1.fins.iter().map(key).collect();
+        fa.sort_unstable();
+        fb.sort_unstable();
+        Ok(Pair {
+            first: (first, g_first),
+            second: (second, g_second),
+            same_fins: fa == fb,
+            faces: a0.fins.iter().map(|f| f.face).collect(),
+        })
+    }
+
+    fn link(
+        &self,
+        v: VertexId,
+        protected: &BTreeSet<EdgeId>,
+        stars: &Stars,
+    ) -> Result<Link<'_>, Skip> {
+        let Pair {
+            first: (first, g_first),
+            second: (second, g_second),
+            same_fins,
+            faces,
+        } = self.pair_at(v, stars)?;
         let (
             EdgeShape::Curve {
                 curve: c0,
@@ -1211,22 +1416,10 @@ impl Draft {
         if c0 != c1 {
             return Err(Skip::Silent);
         }
-        let (Some(a0), Some(a1)) = (t.adjacency.get(first), t.adjacency.get(second)) else {
-            return Err(Skip::Silent);
-        };
-        if a0.fins.is_empty() || a1.fins.is_empty() {
-            // Wire edges are the shell's: left alone.
-            return Err(Skip::Silent);
-        }
         if protected.contains(&first) != protected.contains(&second) {
             return Err(Skip::Left(Why::Protected));
         }
-        let key = |f: &Fin| (f.face, f.sense == Sense::Forward);
-        let mut fa: Vec<_> = a0.fins.iter().map(key).collect();
-        let mut fb: Vec<_> = a1.fins.iter().map(key).collect();
-        fa.sort_unstable();
-        fb.sort_unstable();
-        if fa != fb {
+        if !same_fins {
             return Err(Skip::Left(Why::Fins));
         }
         let interval = run_on(c0, *i0, *i1).ok_or(Skip::Left(Why::Interval))?;
@@ -1237,7 +1430,118 @@ impl Draft {
             interval,
             ends: [g_first.ends[0], g_second.ends[1]],
             accuracy: larger(g_first.accuracy.as_ref(), g_second.accuracy.as_ref()),
-            faces: a0.fins.iter().map(|f| f.face).collect(),
+            faces,
+        })
+    }
+
+    /// The join of two edges on different curves at `v` ([`Draft::join_curves_at`]), within
+    /// the largest of the edges' and the vertex's accuracies (the body's resolution where
+    /// none is recorded): one curve value runs on, other pairs go by the longer edge's kind
+    /// (`curve_join::join`). The joined edge's accuracy is the larger of the two grown by
+    /// the route's bound on how far the kept curve lies from the replaced ones; a pair with
+    /// no recorded accuracy whose join moves anything is left, as no bound records the move.
+    fn splice(&self, v: VertexId, stars: &Stars, doc: Document) -> Result<JoinPlan, Skip> {
+        let Pair {
+            first: (first, g_first),
+            second: (second, g_second),
+            same_fins,
+            faces,
+        } = self.pair_at(v, stars)?;
+        if !same_fins {
+            return Err(Skip::Left(Why::Fins));
+        }
+        let (
+            EdgeShape::Curve {
+                curve: whole0,
+                interval: i0,
+            },
+            EdgeShape::Curve {
+                curve: whole1,
+                interval: i1,
+            },
+        ) = (&g_first.shape, &g_second.shape)
+        else {
+            return Err(Skip::Silent);
+        };
+        let recorded = [
+            g_first.accuracy.as_ref(),
+            g_second.accuracy.as_ref(),
+            self.t.vertices.get(v).and_then(|r| r.accuracy.as_ref()),
+        ];
+        let gap = recorded
+            .iter()
+            .flatten()
+            .map(|r| r.acc.length().mm())
+            .fold(doc.resolution().zone().mm(), f64::max);
+        let kept = larger(g_first.accuracy.as_ref(), g_second.accuracy.as_ref());
+        // one curve value running on: the pin's coincidence branch, the interval extended
+        let joined = match (whole0 == whole1)
+            .then(|| run_on(whole0, *i0, *i1))
+            .flatten()
+        {
+            Some(interval) => curve_join::Joined {
+                curve: whole0.clone(),
+                interval,
+                grown: 0.0,
+            },
+            None => curve_join::join(
+                curve_join::Piece {
+                    curve: whole0,
+                    interval: *i0,
+                },
+                curve_join::Piece {
+                    curve: whole1,
+                    interval: *i1,
+                },
+                gap,
+                kept.is_some(),
+            )
+            .map_err(Skip::Left)?,
+        };
+        let accuracy = if joined.grown == 0.0 {
+            kept
+        } else {
+            let Some(k) = kept else {
+                return Err(Skip::Left(Why::Interval));
+            };
+            let acc = Accuracy::new(k.acc.length() + Length::from_mm(joined.grown))
+                .ok_or(Skip::Left(Why::Interval))?;
+            Some(Arc::new(Recorded {
+                acc,
+                basis: k.basis,
+            }))
+        };
+        let interval = joined.interval;
+        let keep = first.min(second);
+        let gone = first.max(second);
+        let mut planned: Vec<(FaceId, Vec<LoopRecord>)> = Vec::new();
+        for f in faces {
+            if planned.iter().any(|(g, _)| *g == f) {
+                continue;
+            }
+            let rec = self.t.faces.get(f).ok_or(Skip::Left(Why::Uses))?;
+            let mut loops = Vec::with_capacity(rec.loops.len());
+            for lp in &rec.loops {
+                let uses = join_uses(&lp.uses, first, second, keep, interval, true)
+                    .ok_or(Skip::Left(Why::Uses))?;
+                loops.push(LoopRecord::new(uses));
+            }
+            planned.push((f, loops));
+        }
+        Ok(JoinPlan {
+            keep,
+            gone,
+            vertex: v,
+            curve: joined.curve,
+            interval,
+            ends: [g_first.ends[0], g_second.ends[1]],
+            gone_ends: if gone == first {
+                g_first.ends
+            } else {
+                g_second.ends
+            },
+            accuracy,
+            faces: planned,
         })
     }
 

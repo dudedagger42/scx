@@ -213,7 +213,8 @@ idle. Three long tests were split by their own case axis, with every case and to
   `diff!(name, pin_defect = d, shard = (i, n, "seed"), ...)`: shard `i` of `n` judges every
   `n`-th input of the pool the whole test drew (seeded by the whole test's name, so the pool, the
   checks and the tolerance are unchanged; `Applies::Disagreeing` is decided per input, so it
-  too is unchanged). Each is eight shards (`poly_from_roots_0..7`, `nurbs_elevate_0..7`). Each
+  too is unchanged). `poly_from_roots` is eight shards (`poly_from_roots_0..7`), `nurbs_elevate` sixteen
+  (`nurbs_elevate_0..15`, TB7: its longest shard was the difftest's tail after the Boolean corpus). Each
   shard still asserts the defect applies to some input of its own. The slow-test skip of
   `diff --changed-since` matches by substring and so still skips every shard.
 
@@ -240,8 +241,8 @@ traced faces is separate work.
 read the error's name. It now keeps the first error. One case, debug build at the profile below
 (CPU s): `boxC/turned/torus` 27.2 to 13.9, `boxB/turned/torus` 20.3 to 12.2.
 
-**Dev and test builds optimised.** `[profile.dev]` is `opt-level = 2` with
-`debug = "line-tables-only"`, third-party packages are `opt-level = 3`, and `xtask`,
+**Dev and test builds optimised.** `[profile.dev]` is `opt-level = 2` (with `debug = 0` since 12-04,
+TB4, section 8.8; this measurement had line tables), third-party packages are `opt-level = 3`, and `xtask`,
 `scx-difftest` and `scx-bench` stay at 0. Debug assertions, overflow checks and incremental
 builds stay on. Four variants were measured one after another on one lane of a 24-core build box,
 with no sccache (cold build is `scx-boolean`'s tests, then every default member's tests;
@@ -345,7 +346,7 @@ so a misspelt setting cannot quietly run the full sweep or nothing.
 A crate with a `tests/all.rs` builds all its integration tests as one test program, `all`
 (`autotests = false` and one `[[test]]` in its `Cargo.toml`). Each file of `tests/` is a module of
 it, so an edit to the crate's library relinks one test executable and not one per file (research 82
-section 3). The files stay where they are. So far: `scx-blend`, `scx-make`, `scx-boolean`, `scx-surface`, `scx-bodyq`, `scx-offset`, `scx-planar`.
+section 3). The files stay where they are. So far: `scx-blend`, `scx-make`, `scx-boolean`, `scx-surface`, `scx-bodyq`, `scx-offset`, `scx-planar`, `scx-local`, `scx-check`, `scx-mass`, `scx-brep`, `scx-sketch`.
 
 - **Run one file's tests:** `cargo nextest run -p scx-blend law::` (the module name is the file's
   stem, a prefix of the test name), or one test, `cargo nextest run -p scx-blend law::some_test`.
@@ -363,17 +364,93 @@ section 3). The files stay where they are. So far: `scx-blend`, `scx-make`, `scx
   | Edit, then `cargo test -p X --tests --no-run` | before | after |
   |---|---|---|
   | one library file: scx-blend / scx-make / scx-boolean | 10.8 / 8.2 / 6.6 | 2.6 / 2.0 / 1.75 |
-  | one test file: scx-blend / scx-make / scx-boolean | 0.6 / 0.65 / 0.7 | 2.4 / 30 / 1.8 |
+  | one test file: scx-blend / scx-make / scx-boolean | 0.6 / 0.65 / 0.7 | 2.4 / 3.0 / 1.8 |
 
   Test executables: 78, 66 and 53 files of 11.5, 6.8 and 5.4 GB become one file each of 183, 146
   and 122 MB.
 - **Editing one test file costs more than before**, as the whole test program is one crate: for
-  `scx-make` 0.65 to about 30 CPU s (about 21 s wall), for `scx-blend` 0.6 to 2.4, for
-  `scx-boolean` 0.7 to 1.8. The cause of `scx-make`'s rise is not yet known.
+  `scx-blend` 0.6 to 2.4 CPU s, `scx-make` 0.65 to 3.0, `scx-boolean` 0.7 to 1.8. (A first
+  measurement of `scx-make` read 30 CPU s; three repeats on main read 3.0 and it was not
+  reproduced.) The smaller crates converted since (TB2) gain 1 to 2 s on a library edit and cost
+  under 1 s more on a test edit.
 - A file's inner attributes (`#![allow(...)]`) apply to its module; a directory `tests/x/main.rs`
   is listed with `#[path = "x/main.rs"]`. A helper shared by several files is a directory
   `tests/x/mod.rs`: `all.rs` declares it once (`mod x;`, written by `test-list`) and the files that
   use it say `use crate::x;`, as a `mod x;` in each file would load it again under that file.
+
+### 8.8 Debug info off, opt-level kept (TB4, 12-04)
+
+`[profile.dev]` (which the test profile inherits) is `opt-level = 2` and `debug = 0`. Four profiles
+were measured on one host with no sccache, one after another (CPU s: clean test build, nextest,
+difftest build, difftest run; the target directory after the build):
+
+| Profile | build | nextest | difftest build | difftest run | sum | target |
+|---|---|---|---|---|---|---|
+| opt 2, line tables (before) | 3072 | 2110 | 1040 | 1306 | 7528 | 46.0 GB |
+| `debug = 0` (the setting) | 2636 | 2188 | 990 | 1275 | 7089 | 10.2 GB |
+| `opt-level = 1` | 1669 | 2401 | 610 | 1296 | 5976 | 35.6 GB |
+| `opt-level = 1` and `debug = 0` | 1606 | 2418 | 560 | 1304 | 5888 | 9.6 GB |
+
+**Not taken: `opt-level = 1`.** It cuts the build by 45% and the sum by 21%, but the tests cost 14%
+more CPU (2110 to 2401 s), and tests are run far more often than a cold build is made: we do not trade
+slower tests for faster builds. (ci-warm, section 8.10, takes most of the build time away anyway.) Do not
+measure it again without a new reason. Every test and difftest passed in every configuration and no
+recorded row changed.
+
+A panic still prints `file:line:col`; with `debug = 0` a backtrace has function names but no file and
+line for scx's own frames. For line numbers in one run, build that run with
+`CARGO_PROFILE_DEV_DEBUG=line-tables-only` and a target directory of its own (`CARGO_TARGET_DIR=/path
+cargo test ...`), so the default target is not rebuilt; `CARGO_PROFILE_DEV_DEBUG=true` gives local
+variables. The cost tools (`coord` case and pin cost, the figures in docs/13) build `--release` and the
+benchmarks have their own profiles, so none depends on the dev profile's debug info.
+
+### 8.9 Three feature builds in `cargo xtask tests` (TB4, 12-04)
+
+`cargo xtask tests` lists the test binaries of the library crates in one cargo build for each set of
+features a crate gets from its dependencies (cargo adds the features of everything one build
+selects, so a crate must not share a build with crates that give a dependency a feature it does not
+have alone). The six builds became three; each remaining build is one feature check:
+
+| Build | Crates | The check it gives |
+|---|---|---|
+| none | crates without `scx-testkit` features, and `scx-dxf` and `scx-import-sc` (their `proptest` only adds to `proptest`) | the crate compiles and passes with no testkit feature |
+| `bodies` | the crates that ask for `scx-testkit`'s `bodies` alone, and `scx-brep` (also `proptest`) | the crate compiles and passes without the relations items |
+| `relations` | `scx-blend`, `scx-offset`, `scx-step`, `scx-stitch`, `scx-make` (`["bodies", "relations"]`, the same set: `relations` enables `bodies`) | the crate compiles and passes with `relations` |
+
+`bodies` stays apart from `relations`, and a feature `xtask` does not know (a first-party crate's, or a
+testkit feature other than these) keeps its crate in a build of its own: `build_key` in `xtask` and
+its unit test hold this.
+
+### 8.10 The build directory kept between CI runs (TB5, 12-04)
+
+The `tests` and `difftest` jobs mount `target/` from a Blacksmith sticky disk (an ext4 volume cloned
+from the last committed snapshot) instead of building every scx crate from nothing. Only a push to
+main commits the disk; a branch or pull request mounts a clone and never writes back, so nothing a
+branch builds can reach main's disk. A fork that sets `CI_RUNNER` has no disk and builds clean, as
+before. The key holds the repository, the job, a hash of `rust-toolchain.toml` and one of the
+`[profile]` tables of `Cargo.toml`, so another toolchain or profile starts a clean disk.
+
+`cargo xtask warm-target prepare --target target [--writer]` runs before the build. A fresh checkout
+gives every file the checkout's time, and cargo would rebuild every workspace crate whatever the disk
+holds; `prepare` keeps `git ls-files -s` of the tree the disk was built from in `target/.warm-index`,
+sets every tracked file and directory to an old time, and sets every file whose blob differs from
+that tree (or that it lacks) to now. Cargo then rebuilds exactly the crates whose files changed,
+and what depends on them: a source, an `include_str!` data file and a build script's input alike
+(cargo's own file lists tie each file to its crate). A deleted or renamed file marks its directory.
+The writer (main) records the tree at once and lists the files it marked in `.warm-pending`;
+`cargo xtask warm-target seal` clears the list once the build and tests passed, so a failed main run
+leaves its files marked for the next. A missing or unreadable index, another toolchain (`rustc -vV`,
+`cargo --version`) or profile variable, or a disk over 85% full empties it for a clean build: never a
+failure. The unit test of `warm_target.rs` runs the cycle on a small crate (unchanged tree,
+`include_str!` file, build script input, deleted test file, other toolchain, damaged index).
+
+The `bench-compile` job on main (the bench crate and the recorder, which link the pinned solidcore) keeps its
+`target/` the same way, on a disk of its own: its key holds the toolchain, `.github/scripts/pin.sh` (which names
+the pinned mirror commit) and the two crates' `[profile]` tables, and the pin's files carry the fixed time `pin.sh`
+sets, so the pin is compiled once.
+
+To force a clean run, set the repository variable `WARM_SALT` to a new value: it is part of the key,
+so the next run on any branch finds no disk (and main commits a new one).
 
 ### 8.1 Benchmarks (`scx-bench`)
 
@@ -453,20 +530,20 @@ push or publish). A builder pushes a branch and the owner reviews the design, no
 | Job | What |
 |---|---|
 | `lint` | `cargo xtask lint` (conflicts, fmt, clippy `-D warnings`, layers, the own workspaces' lints, headers), then `clippy --workspace --all-targets -D warnings`, which adds `scx-difftest` |
-| `tests` | four shards of `cargo xtask tests` (`scx-surface`; `scx-mass`; `scx-ssi` and `scx-record`; `--except` those, which also runs xtask's tests): together exactly what `cargo xtask fast` tests |
+| `tests` | `cargo xtask tests` on one 32 vCPU Blacksmith runner: every library and test kit, xtask's tests and the doctests, exactly what `cargo xtask fast` tests |
 | `xplat` | the golden hash tests (`fmath_pin`, `xplat_pin`) and `scx-num`'s unit tests on `wasm32-wasip1` under wasmtime and on aarch64 (GitHub's native `ubuntu-24.04-arm` runner). Both legs are hard checks |
-| `difftest` | `cargo nextest run -p scx-difftest`, the full pin comparison, then the ignored nurbs and SSI-truth sweeps (`--run-ignored only`) |
-| `bench-compile` | with the pin checked out, clippy `-D warnings` on every target of `scx-bench` and `scx-pin-record` (their own workspaces, by `--manifest-path`) and the bench crate's lib tests (section 8.1) |
+| `difftest` | on one 32 vCPU Blacksmith runner, `cargo nextest run -p scx-difftest`, the full pin comparison, then the ignored nurbs and SSI-truth sweeps (`--run-ignored only`) |
+| `bench-compile` | on main only, on one 32 vCPU Blacksmith runner: with the pin checked out, clippy `-D warnings` on every target of `scx-bench` and `scx-pin-record` (their own workspaces, by `--manifest-path`) and the bench crate's lib tests (section 8.1), then that the copied test inputs still match the pin |
 
-The pin is rebuilt in CI by `.github/scripts/pin.sh`: a one-commit repository at `../sc-wt/scx-pin`
-holding the public mirror tangency-labs/solidcore at a commit whose tree is the pin's `solidcore/`
-tree (`c5c43059c9`). Its commit hash differs from the pin's, so the recorder's build script and
-`cargo xtask pin` accept either the pin commit or that tree. No build of the workspace needs it
+The pin is rebuilt in CI by `.github/scripts/pin.sh`: a one-commit repository at
+`../sc-wt/scx-pin-08ddd4cd09` holding the public mirror tangency-labs/solidcore at a commit whose tree is
+the pin's `solidcore/` tree (`2e6f07c3fb`). Its commit hash differs from the pin's, so the build scripts of
+`scx-bench` and the recorder accept either the pin commit or that tree. No build of the workspace needs it
 (80 QK14: the crates that link it are their own workspaces, and the difftest reads recorded answers
-and two derived copies of pin sources). The jobs that check it out: `lint` (its headers check compares
-the derivation records with the pin's files), `difftest` (its tests read the pin's case files) and
-`bench-compile`. The toolchain comes from
-`rust-toolchain.toml`; every job that runs tests installs cargo-nextest (`taiki-e/install-action`, pinned) and runs them with it, wasm32-wasip1 under wasmtime included; `Swatinem/rust-cache` keeps the registry and `target/` (saved on main only; `pin.sh` fixes the pin's file times so cargo keeps its build of the pin).
+and two derived copies of pin sources). Only `bench-compile` checks it out. The derivation records in file
+headers name the first pin (03e16c9ee7), so `cargo xtask headers` compares them only where that commit is
+checked out at `../sc-wt/scx-pin` (the merge gate's host); in CI it checks the headers alone. The toolchain comes from
+`rust-toolchain.toml`; every job that runs tests installs cargo-nextest (`taiki-e/install-action`, pinned) and runs them with it, wasm32-wasip1 under wasmtime included; `Swatinem/rust-cache` keeps the registry and `target/` in the small jobs (not in `tests`, `difftest` and `bench-compile`, where the dependencies are a few seconds of the build; saved on main only; `pin.sh` fixes the pin's file times so cargo keeps its build of the pin).
 
 ## 9. What replaces the goldens
 

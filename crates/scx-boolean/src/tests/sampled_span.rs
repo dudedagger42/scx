@@ -12,6 +12,7 @@ use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_surface::{Plane, Surface};
 
 use scx_num::cert::Owed;
+use scx_ssi::analytic::Contact;
 use scx_ssi::general::{Taken, refit, sampled_deviation};
 
 /// The bar the tests judge by: the boolean's half zone.
@@ -88,6 +89,7 @@ fn a_branch_of_many_chords_is_refitted_to_few_spans_on_the_same_ends() {
     let (curve, fitted, Taken { dev, owed }) = refit(
         &on,
         &pcurves,
+        Contact::Transversal,
         [&a, &b],
         TOL,
         &mut Budget::unlimited(),
@@ -111,7 +113,16 @@ fn a_refit_out_of_budget_leaves_the_branch_refused() {
     // cannot test its first span, and the branch stays refused.
     let (spike, pcurves) = branch(4096, 1e-5);
     let mut budget = Budget::new(3);
-    let got = refit(&spike, &pcurves, [&a, &b], TOL, &mut budget, &Stop::new()).unwrap();
+    let got = refit(
+        &spike,
+        &pcurves,
+        Contact::Transversal,
+        [&a, &b],
+        TOL,
+        &mut budget,
+        &Stop::new(),
+    )
+    .unwrap();
     assert!(got.is_none());
     assert!(budget.used() <= 3);
 }
@@ -127,6 +138,7 @@ fn a_refit_solves_its_spans_onto_the_intersection() {
     let (curve, _, Taken { dev, .. }) = refit(
         &spike,
         &pcurves,
+        Contact::Transversal,
         [&a, &b],
         TOL,
         &mut Budget::unlimited(),
@@ -167,6 +179,7 @@ fn a_tangent_contact_line_is_taken_by_the_pins_measure_and_owes_its_proof() {
     let (curve, _, Taken { dev, owed }) = refit(
         &spike,
         &pcurves,
+        Contact::Transversal,
         [&a, &b],
         TOL,
         &mut Budget::unlimited(),

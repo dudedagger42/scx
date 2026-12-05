@@ -2,8 +2,8 @@
 //! `revolve` of a cubic Bezier segment (row PT1004; the pin builds a revolved Bezier profile):
 //! the exact procedural revolution of the curve, judged against Pappus's volume computed by
 //! hand from the curve's own polynomial, a quadrature of `2 pi rho ds` for its area, the
-//! closed-solid structure with the BR8 oracle, and the refusals of a curve that reaches the
-//! axis or crosses it.
+//! closed-solid structure with the BR8 oracle, a pole where an end lies on the axis, and the
+//! refusals of a curve that touches the axis or crosses it.
 
 #![allow(
     clippy::unwrap_used,
@@ -235,12 +235,14 @@ fn region_area() -> f64 {
 }
 
 #[test]
-fn a_bezier_profile_on_the_axis_or_across_it_is_refused() {
-    // A control point on the axis: the pole or tangent touch is not built.
+fn a_bezier_profile_touching_the_axis_or_across_it_is_refused() {
+    // An inner control point on the axis: the curve reaches its pole tangent to the axis,
+    // a touch that is not built.
     let on = region(vec![
-        Segment::cubic(p([0.0, 0.0]), p([2.0, 0.0]), p([3.0, 1.0]), p([3.0, 3.0])),
-        line([3.0, 3.0], [0.0, 3.0]),
-        line([0.0, 3.0], [0.0, 0.0]),
+        Segment::cubic(p([2.0, 0.0]), p([2.0, 1.0]), p([0.0, 2.0]), p([0.0, 3.0])),
+        line([0.0, 3.0], [3.0, 3.0]),
+        line([3.0, 3.0], [3.0, 0.0]),
+        line([3.0, 0.0], [2.0, 0.0]),
     ]);
     assert!(matches!(
         revolve(
@@ -267,4 +269,95 @@ fn a_bezier_profile_on_the_axis_or_across_it_is_refused() {
         ),
         Err(MakeError::Refused(Refusal::CrossesAxis { .. }))
     ));
+}
+
+/// For a profile closed by the cubic `pts` (in `(rho, h)`), a flat top and the axis: the
+/// volume `pi` times the integral of `rho^2 h'` along the curve (the top has `h' = 0`, the
+/// axis `rho = 0`), the curve's wall area by `2 pi rho |C'|`, and the profile's area as the
+/// integral of `rho h'`. The volume's and area's integrands are polynomials (degree 8 and
+/// 5), which the 16-point rule takes exactly on each tenth.
+fn bezier_measures(pts: [[f64; 2]; 4]) -> (f64, f64, f64) {
+    let at = |t: f64| {
+        let u = 1.0 - t;
+        let b = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+        let d = [
+            -3.0 * u * u,
+            3.0 * u * (u - 2.0 * t),
+            3.0 * t * (2.0 * u - t),
+            3.0 * t * t,
+        ];
+        let mut q = [0.0; 4];
+        for k in 0..4 {
+            q[0] += b[k] * pts[k][0];
+            q[1] += b[k] * pts[k][1];
+            q[2] += d[k] * pts[k][0];
+            q[3] += d[k] * pts[k][1];
+        }
+        q
+    };
+    let (nodes, weights) = gauss16();
+    let (mut volume, mut wall, mut area) = (0.0, 0.0, 0.0);
+    for k in 0..10 {
+        let (a, b) = (f64::from(k) / 10.0, f64::from(k + 1) / 10.0);
+        for (x, w) in nodes.iter().zip(&weights) {
+            let [rho, _, drho, dh] = at(0.5 * (a + b) + 0.5 * (b - a) * x);
+            volume += 0.5 * (b - a) * w * PI * rho * rho * dh;
+            wall += 0.5 * (b - a) * w * 2.0 * PI * rho * fmath::hypot(drho, dh);
+            area += 0.5 * (b - a) * w * rho * dh;
+        }
+    }
+    (volume.abs(), wall, area.abs())
+}
+
+#[test]
+fn a_bezier_profile_ending_on_the_axis_revolves_to_a_pole() {
+    // The pin revolves a B-spline profile edge whose end lies on the axis: the face closes
+    // at a pole there. One pole: the curve from the axis to the rim of a flat top. Two: a
+    // dome-like curve from the axis back to it, over the axis's own segment.
+    let one = [[0.0, 0.0], [2.0, 0.0], [3.0, 1.0], [3.0, 3.0]];
+    let two = [[0.0, 0.0], [2.0, 0.5], [2.0, 2.5], [0.0, 3.0]];
+    for (pts, top) in [(one, 9.0 * PI), (two, 0.0)] {
+        let mut loop_ = vec![Segment::cubic(p(pts[0]), p(pts[1]), p(pts[2]), p(pts[3]))];
+        if pts[3][0] > 0.0 {
+            loop_.push(line(pts[3], [0.0, pts[3][1]]));
+        }
+        loop_.push(line([0.0, pts[3][1]], pts[0]));
+        let profile = region(loop_);
+        let (full_volume, wall, profile_area) = bezier_measures(pts);
+        for frame in [plain(), tilted()] {
+            for t in turns() {
+                let what = format!("{pts:?} {t:?}");
+                let made = revolve(
+                    &profile,
+                    &frame,
+                    t,
+                    &mut PlainCx::new().cx(&Document::default()),
+                )
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                let f = fraction(t);
+                let caps = if f < 1.0 { 2.0 * profile_area } else { 0.0 };
+                let m = measure(&made.body, frame.origin());
+                let (want_v, want_a) = (full_volume * f, (wall + top) * f + caps);
+                assert!(
+                    (m.volume - want_v).abs() <= 1e-8 * want_v && m.error.volume <= 1e-8 * want_v,
+                    "{what}: volume {:e} vs {want_v:e}",
+                    m.volume
+                );
+                assert!(
+                    (m.area - want_a).abs() <= 1e-8 * want_a && m.error.area <= 1e-8 * want_a,
+                    "{what}: area {:e} vs {want_a:e}",
+                    m.area
+                );
+                assert_valid(&made.body);
+                // The pole is one vertex of the body, on the axis.
+                let pole = frame.origin();
+                assert!(
+                    made.body
+                        .vertices()
+                        .any(|v| (v.point() - pole).length() <= 1e-12),
+                    "{what}: the pole is a vertex"
+                );
+            }
+        }
+    }
 }

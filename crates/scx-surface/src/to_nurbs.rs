@@ -62,15 +62,7 @@ impl Dir {
             Reach::AtMost(a) if hi > a => return Err(outside()),
             Reach::Any | Reach::AtLeast(_) | Reach::AtMost(_) => {}
             Reach::Arcs(arcs) => {
-                let fits = if arcs.is_turn() {
-                    // A turn, past it only by the rounding of its ends (a window converted
-                    // from degrees, `-180 .. 180` landing an ulp long, is the whole turn).
-                    let slack = 4.0 * f64::EPSILON * (lo.abs().max(hi.abs()) + arcs.length());
-                    hi - lo <= arcs.length() + slack
-                } else {
-                    0.0 <= lo && hi <= arcs.length()
-                };
-                if !fits {
+                if !arcs.fits(lo, hi) {
                     return Err(outside());
                 }
                 let (knots, ctrl) = arcs.bezier(lo, hi);

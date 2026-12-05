@@ -17,7 +17,7 @@
 //! the picked edges grown by the edges' curvature. This file is piece SX-18 (#4047 #4989
 //! #12047 #14549 #17354 #20980 #22694 core#3293).
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -1132,11 +1132,6 @@ const KNOWN: &[Known] = &[
         cause: "unsupported: blend_via_setback (BL14g): the corner where the foot crosses the crease is a mitre turn, a round not between two planes along a line, a hole the fill does not take yet",
         row: "I/20980-fillet-round-a-capped-tube-along-a-crease",
     },
-    Known {
-        case: "core3293-round-on-a-slot-s-tangent-loop-r*",
-        cause: "defect: the round builds, but scx_check leaves 4 checks undecided (RadialOrder at one edge, Exhausted), so the body is not shown sound",
-        row: "I/core3293-round-on-a-slot-s-tangent-loop",
-    },
 ];
 
 // ---- the tests ----------------------------------------------------------------------------
@@ -1149,9 +1144,9 @@ pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
     vec![("reported: F6 creases", tally)]
 }
 
-/// Rows too slow for tier 1 (each a minute or more, measured alone): the knife-edge loop at 2
-/// and the slot's tangent loop, whose `scx_check` runs minutes before it gives up undecided.
-/// They run in the `wide_*` tests.
+/// Rows too slow for tier 1 at 59563c0e (each a minute or more, measured alone): the
+/// knife-edge loop at 2 and the slot's tangent loop, whose `scx_check` then ran minutes before
+/// it gave up undecided. At 2b14edd0a they finish in seconds; they stay in the `wide_*` tests.
 const SLOW: &[&str] = &[
     "17354-round-on-a-knife-edge-loop-r2",
     "core3293-round-on-a-slot-s-tangent-loop-r0.5",

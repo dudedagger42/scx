@@ -1,0 +1,7 @@
+# The table of Owed kinds is one line a kind: two branches each adding one merge as a union
+# of lines (scx-num cert.rs, owed_kinds!). Never set union on a file whose entries span lines.
+crates/scx-num/src/cert/owed.rs merge=union
+# docs/05's generated sampled-ledger block keeps ours in a merge and the text around it merges
+# as usual, where the driver is configured (xtask/merge-sampled-ledger.sh says how); rerun
+# `cargo xtask sampled-ledger` after. Elsewhere the file merges as plain text.
+docs/05-status.md merge=sampled-ledger

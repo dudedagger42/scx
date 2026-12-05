@@ -195,6 +195,7 @@ fn a_march_that_meets_no_seed_at_the_rim_is_stalled_there() {
         [&ae, &be],
         &seeds,
         &[],
+        &[],
         tol,
         1e-9,
         false,
@@ -473,7 +474,15 @@ fn an_empty_trace_is_the_proof_of_no_meeting() {
 
 mod apart;
 mod field;
+mod interior;
+mod leave_found;
+mod region;
+mod rim_curves;
+mod rim_point;
+mod rims;
+mod saddles;
 mod shared;
+mod tangent;
 
 /// A procedural operand is refused at once by name, either side, with nothing spent.
 #[test]

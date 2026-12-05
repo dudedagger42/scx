@@ -5,7 +5,7 @@
 //! hinge proof's refusals by name; and a draft whose wall meets a hole refused, naming both.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-mod common;
+use crate::common;
 
 use core::f64::consts::PI;
 use scx_brep::op::PlainCx;
@@ -15,10 +15,7 @@ use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::Done;
 use scx_brep::{Brep, FaceId};
 use scx_check::Class;
-use scx_local::{
-    DraftRefusal, DraftUnsupported, Drafted, LocalCause, LocalError, LocalRefusal, ReplaceRefusal,
-    draft_faces,
-};
+use scx_local::{DraftRefusal, Drafted, LocalError, LocalRefusal, ReplaceRefusal, draft_faces};
 use scx_make::Span;
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
@@ -74,6 +71,22 @@ fn draft(
     angle: f64,
 ) -> Result<Done<Drafted>, LocalError> {
     with_cx(|cx| draft_faces(b, faces, n, pull, angle, cx))
+}
+
+/// The drafted face `f` in `done`: `f` itself, or the face made in its place (a whole round
+/// wall contracting is rebuilt by a Boolean, its lineage `f`).
+fn drafted_face(done: &Done<Drafted>, f: FaceId) -> scx_brep::Face<'_> {
+    done.body.face(f).unwrap_or_else(|| {
+        let made = done
+            .changes
+            .faces
+            .created
+            .iter()
+            .find(|(_, os)| os.contains(scx_brep::Origin::Face(f)))
+            .unwrap()
+            .0;
+        done.body.face(made).unwrap()
+    })
 }
 
 /// Drafts, then holds the result to the check, its volume and a second run's bytes.
@@ -291,7 +304,7 @@ fn a_pin_narrows_and_a_hole_widens() {
         t,
         frustum(10.0, 5.0, 5.0 - 10.0 * k),
     );
-    let Surface::Cone(c) = done.body.face(wall).unwrap().surface() else {
+    let Surface::Cone(c) = drafted_face(&done, wall).surface() else {
         panic!("not a cone");
     };
     // the cone keeps the cylinder's axis, its radius 5 on the neutral plane
@@ -333,7 +346,7 @@ fn a_drafted_cylinder_keeps_its_source_axis() {
         let s = pull.z;
         let want = frustum(10.0, 5.0 + 10.0 * s * fmath::tan(t), 5.0);
         let done = drafted(&pin.body, &[wall], &top, pull, t, want);
-        let Surface::Cone(c) = done.body.face(wall).unwrap().surface() else {
+        let Surface::Cone(c) = drafted_face(&done, wall).surface() else {
             panic!("not a cone");
         };
         assert_eq!(c.frame().x(), src.frame().x());
@@ -385,7 +398,7 @@ fn a_cone_about_the_pull_turns_its_generators() {
         half * s,
         PI * 100.0 * 20.0,
     );
-    let Surface::Cylinder(cyl) = done.body.face(wall).unwrap().surface() else {
+    let Surface::Cylinder(cyl) = drafted_face(&done, wall).surface() else {
         panic!("not a cylinder");
     };
     assert!((cyl.radius().mm() - 10.0).abs() < 1e-12);
@@ -569,8 +582,8 @@ fn with_nurbs_images(body: &Brep, faces: &[FaceId], pad: f64) -> Brep {
 /// `LO11n`: the cube's side x = 10 drafted 5 degrees with every other face the NURBS image of
 /// its plane. The neighbours' sections are traced (`LO3n`), the far side's box misses the new
 /// side's, and the closed form is the analytic cube's: the wedge plane through (10, 0, 0)
-/// with normal (cos 5, 0, sin 5), V = 1000 - 500 tan 5. The NURBS faces themselves are not
-/// drafted (typed).
+/// with normal (cos 5, 0, sin 5), V = 1000 - 500 tan 5. The NURBS side x = 0, a plane's
+/// image swept along the pull, drafted the same way is the mirror wedge on its wall.
 #[test]
 fn a_side_drafted_among_nurbs_neighbours_is_the_wedge() {
     let b = cube();
@@ -602,13 +615,201 @@ fn a_side_drafted_among_nurbs_neighbours_is_the_wedge() {
     let p = plane_of(&done.body, side);
     let (s, c) = fmath::sin_cos(t);
     plane_is(&p, Point3::new(10.0, 0.0, 0.0), Vec3::new(c, 0.0, s));
+    // The NURBS side x = 0, swept straight along the pull, takes its drafted wall (`PF866`):
+    // the same wedge on the other side.
     let west = b.faces.sides[3];
+    let done = drafted(
+        &body,
+        &[west],
+        &floor(),
+        up(),
+        t,
+        1000.0 - 500.0 * fmath::tan(t),
+    );
     assert!(matches!(
-        draft(&body, &[west], &floor(), up(), t),
-        Err(LocalError::Unsupported(LocalCause::Draft(
-            DraftUnsupported::NotAnalytic { face }
-        ))) if face == west
+        done.body.face(west).unwrap().surface(),
+        Surface::Nurbs(_)
     ));
+}
+
+/// `PF866`: a pin of radius 5 and height 10 made of two half-round sides, each given as its
+/// NURBS image (rational quadratic round the axis, linear along it), so each is swept along
+/// the pull and takes the drafted wall. Drafted 5 degrees about its bottom it is the frustum
+/// of radii 5 and 5 - 10 tan 5, the cylinder's own cone, to the walls' certified nets; the two
+/// walls are tangent along their edges, which are given (no section). At 30 degrees the
+/// section shrinks to the axis 5 / tan 30 = 8.66 up, under the top: the wall folds. The NURBS
+/// image of the top, across the pull, is not swept along it.
+#[test]
+fn a_nurbs_pin_takes_the_drafted_wall() {
+    let c = Point2::new(0.0, 0.0);
+    let (e, w) = (Point2::new(5.0, 0.0), Point2::new(-5.0, 0.0));
+    let outline = vec![
+        Segment::arc(c, e, w, Sense::Forward),
+        Segment::arc(c, w, e, Sense::Forward),
+    ];
+    let region = Region::new(outline, vec![], doc().resolution()).unwrap();
+    let pin = scx_make::extrude(
+        &region,
+        &plain(),
+        Span::new(mm(0.0), mm(10.0)),
+        &mut PlainCx::new().cx(&doc()),
+    )
+    .unwrap();
+    let sides = pin.faces.walls[0].clone();
+    let body = with_nurbs_images(&pin.body, &sides, 0.0);
+    let t = 5.0 * DEG;
+    let done = draft(&body, &sides, &floor(), up(), t).unwrap();
+    assert_eq!(class(&done.body), Class::Solid);
+    let want = frustum(10.0, 5.0, 5.0 - 10.0 * fmath::tan(t));
+    let got = vol(&done.body);
+    assert!((got - want).abs() <= 1e-7 * want, "{got} != {want}");
+    for &f in &sides {
+        assert!(matches!(
+            done.body.face(f).unwrap().surface(),
+            Surface::Nurbs(_)
+        ));
+    }
+    assert!(matches!(
+        refusal(draft(&body, &sides, &floor(), up(), 30.0 * DEG)),
+        DraftRefusal::WallFolds { face } if sides.contains(&face)
+    ));
+    let top = pin.faces.end;
+    let flat = with_nurbs_image_over(&pin.body, top, 6.0);
+    assert_eq!(
+        refusal(draft(&flat, &[top], &floor(), up(), t)),
+        DraftRefusal::NotSweptAlongPull { face: top }
+    );
+}
+
+/// A cubic's part of `x dy` round a loop and its length, by 5-point Gauss on 64 pieces (`x y'`
+/// is of degree 5: exact).
+fn cubic_area_length(cubic: &[Point2; 4]) -> (f64, f64) {
+    let nodes = [
+        -0.906_179_845_938_664,
+        -0.538_469_310_105_683,
+        0.0,
+        0.538_469_310_105_683,
+        0.906_179_845_938_664,
+    ];
+    let weights = [
+        0.236_926_885_056_189,
+        0.478_628_670_499_366,
+        0.568_888_888_888_889,
+        0.478_628_670_499_366,
+        0.236_926_885_056_189,
+    ];
+    let at = |t: f64| {
+        let s = 1.0 - t;
+        let b = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+        let db = [
+            -3.0 * s * s,
+            3.0 * s * (s - 2.0 * t),
+            3.0 * t * (2.0 * s - t),
+            3.0 * t * t,
+        ];
+        let (mut q, mut dq) = ([0.0; 2], [0.0; 2]);
+        for k in 0..4 {
+            let c = [cubic[k].x, cubic[k].y];
+            for i in 0..2 {
+                q[i] += b[k] * c[i];
+                dq[i] += db[k] * c[i];
+            }
+        }
+        (q, dq)
+    };
+    let (mut area, mut length) = (0.0, 0.0);
+    for piece in 0..64 {
+        let (a, w) = (f64::from(piece) / 64.0, 1.0 / 64.0);
+        for (x, g) in nodes.iter().zip(weights) {
+            let (q, dq) = at(a + 0.5 * w * (1.0 + x));
+            area += 0.5 * w * g * q[0] * dq[1];
+            length += 0.5 * w * g * fmath::hypot(dq[0], dq[1]);
+        }
+    }
+    (area, length)
+}
+
+/// A D: the square's sides `y = 0` and `y = 10` and `x = 0`, and `round` running tangent from
+/// (10, 0) to (10, 10) round the end, of area `area` and length `length` with the square's
+/// sides, turning a half turn smoothly; 10 high, every side drafted about the bottom 3
+/// degrees in and out. At height `z` the section is the outline moved in by
+/// `d = z tan(theta)`: with its two square corners its area is
+/// `area - length d + (2 + pi / 2) d^2`, so the solid is
+/// `area h - length t h^2 / 2 + (2 + pi / 2) t^2 h^3 / 3`.
+fn d_drafts(round: Vec<Segment>, area: f64, length: f64) {
+    let pt = |x: f64, y: f64| Point2::new(x, y);
+    let mut outline = vec![Segment::line(pt(0.0, 0.0), pt(10.0, 0.0))];
+    outline.extend(round);
+    outline.extend([
+        Segment::line(pt(10.0, 10.0), pt(0.0, 10.0)),
+        Segment::line(pt(0.0, 10.0), pt(0.0, 0.0)),
+    ]);
+    let region = Region::new(outline, vec![], doc().resolution()).unwrap();
+    let h = 10.0;
+    let d = scx_make::extrude(
+        &region,
+        &plain(),
+        Span::new(mm(0.0), mm(h)),
+        &mut PlainCx::new().cx(&doc()),
+    )
+    .unwrap();
+    let sides = d.faces.walls[0].clone();
+    for sense in [1.0, -1.0] {
+        let theta = sense * 3.0 * DEG;
+        let t = fmath::tan(theta);
+        let done = draft(&d.body, &sides, &floor(), up(), theta).unwrap();
+        assert_eq!(class(&done.body), Class::Solid);
+        let want = area * h - length * t * h * h / 2.0 + (2.0 + PI / 2.0) * t * t * h * h * h / 3.0;
+        let got = vol(&done.body);
+        assert!(
+            (got - want).abs() <= 1e-7 * want,
+            "{sense}: {got} != {want}"
+        );
+    }
+}
+
+/// `PF866` beside planes: the D's end is two cubics, the halves of (10, 0), (15, 0),
+/// (15, 10), (10, 10) ([`d_drafts`]). The planes meet the cubics' walls, and the walls each
+/// other, along given edges (tangent, no section).
+#[test]
+fn a_d_of_planes_and_a_cubic_drafts_with_tangent_edges_given() {
+    let pt = |x: f64, y: f64| Point2::new(x, y);
+    let cubics = [
+        [pt(10.0, 0.0), pt(12.5, 0.0), pt(13.75, 2.5), pt(13.75, 5.0)],
+        [
+            pt(13.75, 5.0),
+            pt(13.75, 7.5),
+            pt(12.5, 10.0),
+            pt(10.0, 10.0),
+        ],
+    ];
+    let (mut area, mut length) = (0.0, 30.0);
+    for c in &cubics {
+        let (a, l) = cubic_area_length(c);
+        area += a;
+        length += l;
+    }
+    let round = cubics
+        .iter()
+        .map(|c| Segment::cubic(c[0], c[1], c[2], c[3]))
+        .collect();
+    d_drafts(round, area, length);
+}
+
+/// `PF866` beside a cone: the D's end is a quarter circle about (10, 5) of radius 5 to
+/// (15, 5), then a cubic (15, 5), (15, 7.5), (12.5, 10), (10, 10) ([`d_drafts`]). The arc's
+/// side drafts to a cone, which meets the cubic's wall along a given edge (tangent, no
+/// section). The arc's `x dy` is `50 + 25 pi / 4` and its length `5 pi / 2`.
+#[test]
+fn a_d_of_planes_an_arc_and_a_cubic_drafts_with_tangent_edges_given() {
+    let pt = |x: f64, y: f64| Point2::new(x, y);
+    let cubic = [pt(15.0, 5.0), pt(15.0, 7.5), pt(12.5, 10.0), pt(10.0, 10.0)];
+    let (a, l) = cubic_area_length(&cubic);
+    let round = vec![
+        Segment::arc(pt(10.0, 5.0), pt(10.0, 0.0), pt(15.0, 5.0), Sense::Forward),
+        Segment::cubic(cubic[0], cubic[1], cubic[2], cubic[3]),
+    ];
+    d_drafts(round, a + 50.0 + 25.0 * PI / 4.0, l + 30.0 + 5.0 * PI / 2.0);
 }
 
 /// A 40 x 40 x 20 block with a square hole `[x0, x0 + 2] x [y0, y0 + 2]` through it, the
@@ -904,4 +1105,78 @@ fn a_draft_beside_a_notched_side_still_builds() {
     let t = fmath::tan(3.0 * DEG);
     let want = 20000.0 - PI * 1.44 * 0.5 * 10.0 - 0.5 * 50.0 * 50.0 * t * 20.0;
     drafted(&body, &[side], &floor(), up(), 3.0 * DEG, want);
+}
+
+/// The pin's `a_cylinder_whose_top_rounds_contracts_with_a_cap_on_its_rims_plane`
+/// (`local_operation`, its `contract_complete_cone` route): a cylinder of radius 1 standing on
+/// z = 0.3 to the height 0.7, drafted 1 in 10 about its bottom, its top rim's height
+/// 0.3 + 0.7 not a double. The wall meets its end planes again as the frustum of radii 1 and
+/// 0.93, `pi 0.7 (1 + 0.93 + 0.93^2) / 3`.
+#[test]
+fn a_cylinder_whose_top_rounds_drafts_to_its_frustum() {
+    let o = Point3::new(0.1, 0.2, 0.3);
+    let frame = Frame::new(o, Vec3::Z, Vec3::X).unwrap();
+    let pin = scx_make::cylinder(&frame, mm(1.0), mm(0.7), &mut PlainCx::new().cx(&doc())).unwrap();
+    let base = neutral([0.1, 0.2, 0.3], [0.0, 0.0, 1.0]);
+    let t = fmath::atan(0.1);
+    drafted(
+        &pin.body,
+        &[pin.faces.wall],
+        &base,
+        up(),
+        t,
+        frustum(0.7, 1.0, 1.0 - 0.7 * 0.1),
+    );
+}
+
+/// The pin's `radial_sweeps_close_at_the_hinge_or_on_two_annular_caps` (`local_operation`):
+/// a cylinder of radius 10 and height 20 drafted 1 in 10 about z = 0 (the hinge on the
+/// bottom rim) and about z = -10 (below it, both rims moving in). The wall is the frustum of
+/// radii `10 + 0.1 n` and `8 + 0.1 n` for the neutral height `n`.
+#[test]
+fn a_cylinder_drafted_about_its_rim_or_below_it_is_the_frustum() {
+    let pin =
+        scx_make::cylinder(&plain(), mm(10.0), mm(20.0), &mut PlainCx::new().cx(&doc())).unwrap();
+    for n in [0.0, -10.0] {
+        let at = neutral([0.0, 0.0, n], [0.0, 0.0, 1.0]);
+        let want = frustum(20.0, 10.0 + 0.1 * n, 8.0 + 0.1 * n);
+        drafted(
+            &pin.body,
+            &[pin.faces.wall],
+            &at,
+            up(),
+            fmath::atan(0.1),
+            want,
+        );
+    }
+}
+
+/// The pin's `contract_complete_cone` route (`local_operation`, its radial sweep): a cylinder
+/// of radius 10 and height 20 with a ball cavity of radius 0.3 at radius 9.5 and height 18,
+/// inside the annulus the draft takes away, drafted 1 in 10 about its bottom. The body less
+/// the sweep loses the cavity with the annulus: the frustum of radii 10 and 8,
+/// `pi 20 (100 + 80 + 64) / 3 = 5110.32`, a Solid of one shell.
+#[test]
+fn a_cavity_inside_the_annulus_a_contracting_draft_takes_goes_with_it() {
+    let pin =
+        scx_make::cylinder(&plain(), mm(10.0), mm(20.0), &mut PlainCx::new().cx(&doc())).unwrap();
+    let at = Frame::new(Point3::new(9.5, 0.0, 18.0), Vec3::Z, Vec3::X).unwrap();
+    let ball = scx_make::sphere(&at, mm(0.3), &mut PlainCx::new().cx(&doc())).unwrap();
+    let b = with_cx(|cx| boolean(&pin.body, &ball.body, BooleanOp::Subtract, cx))
+        .unwrap()
+        .body;
+    let wall = b
+        .faces()
+        .find(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .unwrap()
+        .id();
+    let want = frustum(20.0, 10.0, 8.0);
+    close(want, 5_110.324_049_839_397);
+    let done = drafted(&b, &[wall], &floor(), up(), fmath::atan(0.1), want);
+    assert_eq!(done.body.shells().count(), 2);
+    assert!(
+        done.body
+            .faces()
+            .all(|f| !matches!(f.surface(), Surface::Sphere(_)))
+    );
 }

@@ -9,64 +9,160 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::{EdgeId, EdgeShape, Face, UseGeom, VertexId};
 use scx_curve::{Curve, Curve2};
+use scx_num::extent1d::Extent1d;
 use scx_num::fmath;
-use scx_num::frame::Sense;
+use scx_num::frame::{Frame, Sense};
 use scx_num::interval::Ivl;
 use scx_num::vector2d::{Point2, Vec2};
-use scx_num::vector3d::Point3;
+use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::NurbsCurve;
 use scx_planar::Segment;
 use scx_surface::Surface;
-
-/// Face `face`'s loops as plane segments, outer first: `None` when the face is not on a plane,
-/// or an edge is other than a line or a circle.
+/// Face `face`'s loops as plane segments, outer first, one segment a use: `None` when the face
+/// is not on a plane, or an edge is other than a line, a circle or an ellipse arc
+/// ([`use_segment`]).
 pub(crate) fn plane_loops(face: Face<'_>) -> Option<Vec<Vec<Segment>>> {
+    plane_use_pieces(face)?
+        .into_iter()
+        .map(|lp| {
+            lp.into_iter()
+                .map(|mut p| (p.len() == 1).then(|| p.remove(0)))
+                .collect()
+        })
+        .collect()
+}
+
+/// Face `face`'s loops as plane segments, outer first, for a region check only: as
+/// [`plane_loops`], but a polynomial NURBS edge of degree at most 3 is read as its Bezier
+/// spans, several segments for the one use.
+pub(crate) fn plane_region_loops(face: Face<'_>) -> Option<Vec<Vec<Segment>>> {
+    Some(
+        plane_use_pieces(face)?
+            .into_iter()
+            .map(|lp| lp.into_iter().flatten().collect())
+            .collect(),
+    )
+}
+
+/// Each use of each loop of plane face `face` as its plane segments: one for a line, a circle
+/// or an ellipse arc ([`use_segment`]), a polynomial NURBS edge's Bezier spans over the edge's
+/// interval. `None` when the face is not on a plane or an edge is of another kind.
+fn plane_use_pieces(face: Face<'_>) -> Option<Vec<Vec<Vec<Segment>>>> {
     let Surface::Plane(pl) = face.surface() else {
         return None;
     };
     let fr = pl.frame();
-    let (o, x, y, z) = (
-        fr.origin(),
-        fr.x().as_vec(),
-        fr.y().as_vec(),
-        fr.z().as_vec(),
-    );
-    let at = |p: Point3| Point2::new((p - o).dot(x), (p - o).dot(y));
-    let mut loops: Vec<Vec<Segment>> = Vec::new();
+    let mut loops = Vec::new();
     for lp in face.loops() {
-        let mut segs = Vec::new();
+        let mut uses = Vec::new();
         for u in lp.uses() {
-            let edge = u.edge();
-            let (s, e) = (u.start().point(), u.end().point());
-            let seg = match edge.shape() {
-                EdgeShape::Curve {
-                    curve: Curve::Line(_),
-                    ..
-                } => Segment::line(at(s), at(e)),
-                EdgeShape::Curve {
-                    curve: Curve::Circle(c),
-                    ..
-                } => {
-                    let turn = c.frame().z().as_vec().dot(z) * c.sense().sign() * u.sense().sign();
-                    let sense = if turn > 0.0 {
-                        Sense::Forward
-                    } else {
-                        Sense::Reversed
-                    };
-                    let centre = at(c.frame().origin());
-                    if u.start().id() == u.end().id() {
-                        Segment::circle(centre, c.radius().mm(), sense)
-                    } else {
-                        Segment::arc(centre, at(s), at(e), sense)
-                    }
-                }
-                _ => return None,
+            let ends = (u.start(), u.end());
+            let closed = ends.0.id() == ends.1.id();
+            let EdgeShape::Curve { curve, interval } = u.edge().shape() else {
+                return None;
             };
-            segs.push(seg);
+            let piece = if let Curve::Nurbs(n) = curve {
+                nurbs_spans(n, *interval, u.sense(), fr)?
+            } else {
+                vec![use_segment(
+                    curve,
+                    u.sense(),
+                    [ends.0.point(), ends.1.point()],
+                    closed,
+                    fr,
+                )?]
+            };
+            uses.push(piece);
         }
-        loops.push(segs);
+        loops.push(uses);
     }
     Some(loops)
+}
+
+/// A polynomial NURBS edge over `interval` in the plane frame `fr`'s coordinates (an affine
+/// image, exact on its control points), read as its Bezier spans in the use's `sense`. `None`
+/// for a rational curve or one of degree above 3.
+fn nurbs_spans(
+    n: &NurbsCurve<3>,
+    interval: Extent1d,
+    sense: Sense,
+    fr: &Frame,
+) -> Option<Vec<Segment>> {
+    if n.is_rational() {
+        return None;
+    }
+    let flat: Vec<[f64; 2]> = n
+        .points()
+        .iter()
+        .map(|p| {
+            let q = plane_point(fr, Point3::new(p[0], p[1], p[2]));
+            [q.x, q.y]
+        })
+        .collect();
+    let flat = NurbsCurve::new(n.knot_vector().clone(), flat, None).ok()?;
+    let mut piece = cubic_spans(&flat, interval.min(), interval.max())?;
+    if sense == Sense::Reversed {
+        piece.reverse();
+        for p in &mut piece {
+            *p = p.reversed();
+        }
+    }
+    Some(piece)
+}
+
+/// One use of an edge lying in a plane as a plane segment, in the coordinates
+/// `((p - o).x, (p - o).y)` of the plane's frame `fr` (origin `o`, axes `x`, `y`): the line,
+/// the circle's arc from `ends[0]` to `ends[1]` (the whole circle where the use is `closed`),
+/// or the ellipse's arc between them, turning about the frame's `z` by the use's `sense`.
+/// `None` for another curve, or a whole ellipse.
+pub(crate) fn use_segment(
+    curve: &Curve,
+    sense: Sense,
+    [s, e]: [Point3; 2],
+    closed: bool,
+    fr: &Frame,
+) -> Option<Segment> {
+    let at = |p: Point3| plane_point(fr, p);
+    let turning = |z: Vec3, own: Sense| {
+        if z.dot(fr.z().as_vec()) * own.sign() * sense.sign() > 0.0 {
+            Sense::Forward
+        } else {
+            Sense::Reversed
+        }
+    };
+    match curve {
+        Curve::Line(_) => Some(Segment::line(at(s), at(e))),
+        Curve::Circle(c) => {
+            let sense = turning(c.frame().z().as_vec(), c.sense());
+            let centre = at(c.frame().origin());
+            Some(if closed {
+                Segment::circle(centre, c.radius().mm(), sense)
+            } else {
+                Segment::arc(centre, at(s), at(e), sense)
+            })
+        }
+        Curve::Ellipse(c) if !closed => {
+            let sense = turning(c.frame().z().as_vec(), c.sense());
+            let a = c.semi_x().mm();
+            let major = c.frame().x().as_vec() * a;
+            let major = Vec2::new(major.dot(fr.x().as_vec()), major.dot(fr.y().as_vec()));
+            let centre = at(c.frame().origin());
+            Some(Segment::ellipse(
+                centre,
+                major,
+                c.semi_y().mm() / a,
+                [at(s), at(e)],
+                sense,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `p` in the coordinates `((p - o).x, (p - o).y)` of the plane frame `fr`.
+pub(crate) fn plane_point(fr: &Frame, p: Point3) -> Point2 {
+    let d = p - fr.origin();
+    Point2::new(d.dot(fr.x().as_vec()), d.dot(fr.y().as_vec()))
 }
 
 /// A plane face's loops where they pass a vertex more than once, as where two walls standing

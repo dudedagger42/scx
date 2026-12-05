@@ -51,7 +51,8 @@
 //! | its twins `T`, `Te` (absolute-value recomputations) | the running bounds of `Bounded` |
 //! | its blossoming past the knot range | none: the surface is continued first ([`NurbsSurface::extended`]), so every piece lies in its domain |
 //! | plane, sphere, cone, torus closed forms (`analytic`) | none: `scx_surface::extend` keeps analytic kinds within their own domains (refused past a pole, an apex or a period) |
-//! | extrusion and revolution (`swept`, `extruded_net`) | not ported (88 PT64 as built) |
+//! | extrusion and revolution (`swept`, `extruded_net`) | `scx_surface`'s `Procedural::certify_no_fold`; an extrusion's NURBS generator through [`NurbsSurface::certify_no_fold_within`], its net's own rounding the `extra` |
+//! | `net_certificate`'s `extra` (a net's distance per coefficient from the exact one) | [`NurbsSurface::certify_no_fold_within`] |
 
 use scx_algo::bernstein::{Bernstein2, Bounded, Bounded3, Poly3};
 use scx_num::certified::{above, gamma};
@@ -103,6 +104,17 @@ pub enum NotProvedReason {
     Budget,
     /// A Bernstein product or restriction was refused (a degree past the limit).
     Construction,
+    /// A swept surface's generator is continued, and its continuation's normal is not proved
+    /// (a generator other than a line, or a NURBS generator of a revolution).
+    Generator,
+    /// A swept surface's closed form along a line generator is not finite.
+    GeneratorNotFinite,
+    /// A revolution's normal along its line generator's continuation may turn back or
+    /// vanish.
+    GeneratorTurns,
+    /// The surface's kind has no fold certificate (a sweep, an offset, a blend, a surface
+    /// carried through a volume map, a drafted wall).
+    Kind,
 }
 
 /// The sign of `N . d` on a piece.
@@ -383,7 +395,9 @@ fn cuts_only(range: Extent1d, knots: &[f64]) -> Vec<f64> {
     out
 }
 
-/// The four quarters of a box.
+/// The four quarters of a box, those with no width left out: a box a few ulps across (a grid
+/// cut next to a knot or a natural side) has a middle on one of its ends, and the quarters
+/// that remain cover it.
 fn quarters(b: Extent2d) -> [Option<Extent2d>; 4] {
     let m = b.mid();
     [
@@ -392,6 +406,7 @@ fn quarters(b: Extent2d) -> [Option<Extent2d>; 4] {
         Extent2d::from_bounds(b.x_min(), m.y, m.x, b.y_max()),
         Extent2d::from_bounds(m.x, m.y, b.x_max(), b.y_max()),
     ]
+    .map(|q| q.filter(|q| q.x_min() < q.x_max() && q.y_min() < q.y_max()))
 }
 
 /// The unit direction of the normal at the middle of its form, when it is finite and not
@@ -416,6 +431,24 @@ impl NurbsSurface<3> {
     /// mirror inside `natural`) is not inside the domain; those of
     /// [`NurbsSurface::bernstein_over`].
     pub fn certify_no_fold(&self, natural: Extent2d, merge: Extent2d) -> Result<FoldCertificate> {
+        self.certify_no_fold_within(natural, merge, 0.0)
+    }
+
+    /// [`NurbsSurface::certify_no_fold`] for the exact surface whose homogeneous net (its
+    /// weighted points and weights) is within `extra` per coefficient of this one's: `extra`
+    /// is added to the extraction's error (the pin's `net_certificate`; knot insertion takes
+    /// convex combinations, so it moves no coefficient by more than the largest input
+    /// error). A net built from a definition with rounding passes that rounding here.
+    ///
+    /// # Errors
+    ///
+    /// As [`NurbsSurface::certify_no_fold`].
+    pub fn certify_no_fold_within(
+        &self,
+        natural: Extent2d,
+        merge: Extent2d,
+        extra: f64,
+    ) -> Result<FoldCertificate> {
         let (ku, cu) = breaks(self, ParamAxis::U);
         let (kv, cv) = breaks(self, ParamAxis::V);
         let (p, q) = (self.degree(ParamAxis::U), self.degree(ParamAxis::V));
@@ -430,7 +463,12 @@ impl NurbsSurface<3> {
         let mut pr = Prover {
             s: self,
             natural,
-            e0: gamma(16 * (p + q)) * size,
+            // the extra and the sum, rounded up by the sum's own rounding
+            e0: if extra > 0.0 {
+                (gamma(16 * (p + q)) * size + extra) * (1.0 + gamma(1))
+            } else {
+                gamma(16 * (p + q)) * size
+            },
             left: MAX_PIECES,
             knots: [ku, kv],
             c0: [cu, cv],
@@ -489,6 +527,9 @@ impl NurbsSurface<3> {
         Ok(FoldCertificate::Proved)
     }
 }
+
+mod regular;
+pub use regular::{MAX_REGULARITY_PATCHES, Regularity};
 
 #[cfg(test)]
 mod tests;

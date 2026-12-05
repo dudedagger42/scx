@@ -3,14 +3,17 @@
 //! face was meshed and what was left out.
 
 use scx_brep::{EdgeId, FaceId};
+use scx_num::vector2d::Point2;
+use scx_num::vector3d::Point3;
+use scx_nurbs_surface::NurbsSurfaceError;
 
 use crate::error::TessError;
 
 /// How the faces of a [`plan`](crate::plan) were meshed, and what it left out.
 ///
 /// The pin's stats also name faces filled leniently, faces and edges meshed past the chord
-/// at a memory bound, edges kept at a finer angle and poles given an averaged normal: each a mesh that does not
-/// hold its bound. Faces left short of a shape (whose triangles still hold the chord) are
+/// at a memory bound and edges kept at a finer angle: each a mesh that does not hold its
+/// bound. Faces left short of a shape (whose triangles still hold the chord) are
 /// named in [`PlanStats::unshaped`]. Here a face or edge that
 /// cannot hold it is left out and named in [`PlanStats::unmeshed`] or
 /// [`PlanStats::unsampled_edges`] with its typed cause; nothing is substituted.
@@ -38,6 +41,13 @@ pub struct PlanStats {
     /// would have cut a boundary segment shorter than the resolution allows (the pin's
     /// `unshaped`). Its triangles still hold the chord.
     pub unshaped: Vec<Unshaped>,
+    /// Each pole of a face whose net refused its limit normal (a pole of order above three,
+    /// or one its enclosure cannot read: [`NurbsSurface::pole_normal`]): its triangles'
+    /// corners there have the area-weighted mean of their normals instead, a display normal
+    /// (the pin's `averaged_poles`). The mesh is the same either way.
+    ///
+    /// [`NurbsSurface::pole_normal`]: scx_nurbs_surface::NurbsSurface::pole_normal
+    pub averaged_poles: Vec<AveragedPole>,
 }
 
 impl PlanStats {
@@ -73,4 +83,18 @@ pub struct Unshaped {
     pub face: FaceId,
     /// Its sharpest triangle's smallest angle in space, in radians.
     pub angle: f64,
+}
+
+/// A pole whose triangles' corners have the mean of their normals, because the face's net
+/// refused its limit normal there ([`PlanStats::averaged_poles`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AveragedPole {
+    /// The face.
+    pub face: FaceId,
+    /// The pole's point.
+    pub point: Point3,
+    /// The `uv` of the face's triangle corners at it.
+    pub uv: Vec<Point2>,
+    /// Why the net has no limit normal there.
+    pub reason: NurbsSurfaceError,
 }

@@ -3760,7 +3760,7 @@ The scx-record dev-dependency was added for the bytes check. No test was removed
 **Open.**
 
 - `RunsOut`: a round that tapers out along the next edge. It needs a net blend with a degenerate point end and the wedge closing.
-- AtSmooth for chamfers and chords, laws, rounds on non-plane supports, and arc spines. These stay `Unsupported { row: "BL10" }`.
+- AtSmooth for chamfers and chords, laws, rounds on non-plane supports, and arc spines. These stay `Unsupported { row: "BL10" }`. Built since PF939 where the edge run on shares a face with the asked one and each new spoke is proved on its support (research 88, "PF939 as built").
 - The held cap, where a support's next edge leans over the round (#15437). The cap plane must then be trimmed by that edge's face.
 - A concave AtSmooth cap is built by the same code but untested.
 - A smooth end whose rail leaves before the cap (`CapShort`) is the overflow's (BL16).
@@ -4393,7 +4393,7 @@ OF6 carries blends through `offset_faces` with `Join::Extend` (§6g; rows OF6 an
 - *Which faces are blends.* A face whose surface is a stored `Definition::Blend`, its supports the faces across its edges lying on the definition's two support surfaces (one face each, else `BlendWhy::Supports`). An analytic round (an exact round between planes is a plain cylinder) is found by `LO6`'s `scx_local::blend::identify`, a chain of this one cylinder, only when a face across one of its rulings is asked, and is read as a circle of the cylinder's radius. Every other face is offset as an ordinary face.
 - *Routes* (with `d1`, `d2` the supports' distances, zero when not asked):
   - `d1 = d2 = d ≠ 0`, constant circle: the exact offset. The ball of radius `r' = r + d` (signed away from the material) rolling on the moved supports has the old spine, and its feet are the old feet moved by `d` along the normals, so the round made again at `r'` *is* the offset of the round. `r'` comes from `offset_surfaces` of the round face, so the sign convention is the executive's own; a collapse leaves the edge sharp (the extended join's truth).
-  - `d1 = d2 ≠ 0`, any other section (G2, conic, chord): the offset by `Definition::Offset` of the blend. **Not built**: `BlendWhy::NotExact` (Open 1).
+  - `d1 = d2 ≠ 0`, any other section (G2, conic, chord): the offset by `Definition::Offset` of the blend. **Not built**: `BlendWhy::NotExact` (Open 1). Built by PF742 (12-04) for a conic section and a chord's width: the moved points on a sampled net of their own, `Owed::MovedRound`; research 88, "PF742 as built". A G2 round (PF918) and a stored chamfer are still `NotExact`.
   - otherwise (one support moves, or neither and an end face does): the blend is removed (`scx_local::delete_faces`, LO5), the other faces are offset by the extended join (with OF3b's resolve), and the blend is made again on the supports' new edge with its recorded `Size` and `Section` (`scx_blend::blend`). A G2 round stays G2; a conic keeps its ρ. There is no `Circular` push.
   - A blend face asked with a distance other than both its supports' is `BlendWhy::Distance`; blends meeting each other are `BlendWhy::Chain`; a recorded size other than constant or chord width is `BlendWhy::Size`; supports that no longer meet after the move are `BlendWhy::NoEdge`. A failed reblend is `OffsetError::Reblend(InsertError)`.
 - *scx-surface fix (bug found).* A G2 reblend after the move had no box, so `scx_mass` said `NoBox`. The reblend edge's line runs over `-5..5`, so its net has `u` knots on `[-5, 5]` against `v` on `[0, 1]`, rational in `v`. Where the convex-hull test cannot prove the weights positive, `enclose.rs` bisected the wider side by raw parameter width (three sites: `patch`, `patch_along`, `patch_normal`), so all six bisections went to `u` and the rational direction was never split. It now cuts the side wider relative to its knot span (one helper, `halves`). Nets with equal spans cut exactly as before. A fresh blend on a `0..1` edge never hit this; any net with unequal spans could.
@@ -4435,7 +4435,7 @@ OF6 carries blends through `offset_faces` with `Join::Extend` (§6g; rows OF6 an
 - `a_conic_round_with_one_support_moved_keeps_its_rho`: ρ = 0.5 kept, volume `1100 − 10·r²/6`.
 - `a_circular_round_with_one_support_moved_is_reblended_at_its_radius`.
 - `a_circular_round_with_both_supports_moved_is_its_exact_offset`: `d = 1` with and without the round asked, `d = −1`, and `d = −3` collapsing to a sharp edge (volume 490).
-- `a_blend_asked_apart_from_its_supports_and_an_inexact_offset_are_typed`: `Distance`, `Distance`, `NotExact`.
+- `a_blend_asked_apart_from_its_supports_and_an_inexact_offset_are_typed`: `Distance`, `Distance`, `NotExact`. (PF742: now `a_blend_asked_apart_from_its_supports_is_typed`, the two `Distance`s and a G2 round's `NotExact`.)
 
 No test removed or weakened.
 
@@ -4443,7 +4443,7 @@ No test removed or weakened.
 
 **Open.**
 
-1. *The gate's first half is not met:* a G2 (or conic, chord) round with all supports moved by `d` is `BlendWhy::NotExact`. The offset of such a round is not the same section at another size (the offset of a G2 curve is no curve of its family), so it needs the face put on `Definition::Offset` of the blend. The design: reblend at `r + d` with the recorded section, which puts the rails exactly where the offset's rails are (the section's feet are the ball's feet); then a draft edit puts the face on `offset_surface(blend, d)` (identity uv map), keeps the rail edges, and replaces the end edges on unmoved end faces with the offset net's end iso curves, with pcurves written and the gate run. `replace_faces` (LO3) is analytic only, so this needs its own draft step. Contact order 3 then follows from the offset of a G2 contact (curvature zero at the rails stays zero), and is measured the same way.
+1. *Done by PF742 (12-04) for a conic section and a chord's width, not for a G2 round (PF918), by another way than the design here: research 88, "PF742 as built".* The gate's first half was not met: a G2 (or conic, chord) round with all supports moved by `d` is `BlendWhy::NotExact`. The offset of such a round is not the same section at another size (the offset of a G2 curve is no curve of its family), so it needs the face put on `Definition::Offset` of the blend. The design: reblend at `r + d` with the recorded section, which puts the rails exactly where the offset's rails are (the section's feet are the ball's feet); then a draft edit puts the face on `offset_surface(blend, d)` (identity uv map), keeps the rail edges, and replaces the end edges on unmoved end faces with the offset net's end iso curves, with pcurves written and the gate run. `replace_faces` (LO3) is analytic only, so this needs its own draft step. Contact order 3 then follows from the offset of a G2 contact (curvature zero at the rails stays zero), and is measured the same way.
 2. Chains and corners of blends (`BlendWhy::Chain`), law and setback sizes (`BlendWhy::Size`), and `Join::Round` with blends.
 3. Exact rounds carry no record on the body (BL8c Open 1): an analytic round is recognised by LO6's predicate only, so a cylinder round between non-planar supports is not carried yet.
 

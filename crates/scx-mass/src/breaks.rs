@@ -149,9 +149,11 @@ fn inside(knots: &[f64], lo: f64, hi: f64) -> Vec<f64> {
     out
 }
 
-/// The parameters in `(lo, hi)` where `coord(t)` crosses one of `lines`, from a sign change
+/// The parameters in `(lo, hi)` where `coord(t)` crosses one of `lines` (ascending), from a sign change
 /// between `samples` (sorted, spanning `[lo, hi]`, each `(t, coord)`), bisected to the
-/// last bit. A tangent touch shows no sign change and is not split.
+/// last bit. A sample that lies on a line, with its neighbours on either side of it, is
+/// the crossing itself (no pair of samples changes sign there). A tangent touch shows no
+/// sign change and is not split.
 pub(crate) fn crossings(
     samples: &[(f64, f64)],
     lines: &[f64],
@@ -162,7 +164,12 @@ pub(crate) fn crossings(
         let [(t0, c0), (t1, c1)] = pair else {
             continue;
         };
-        for &b in lines {
+        // Only the lines strictly between the pair's values can change sign over it (the
+        // pin's `lines_between`): a piece's thousands of knot lines are not each asked.
+        let (lo, hi) = (c0.min(*c1), c0.max(*c1));
+        let a = lines.partition_point(|&x| x <= lo);
+        let z = lines.partition_point(|&x| x < hi).max(a);
+        for &b in lines.get(a..z).unwrap_or(&[]) {
             let (f0, f1) = (c0 - b, c1 - b);
             if (f0 * f1).partial_cmp(&0.0) != Some(std::cmp::Ordering::Less) {
                 continue;
@@ -182,6 +189,17 @@ pub(crate) fn crossings(
             out.push(0.5 * (a + z));
         }
     }
+    for w in samples.windows(3) {
+        let [(_, c0), (t, c), (_, c1)] = w else {
+            continue;
+        };
+        for &b in lines {
+            if *c == b && ((c0 - b) * (c1 - b)).partial_cmp(&0.0) == Some(std::cmp::Ordering::Less)
+            {
+                out.push(*t);
+            }
+        }
+    }
     out.sort_by(f64::total_cmp);
     out.dedup();
     out
@@ -193,6 +211,23 @@ mod tests {
     use scx_num::frame::{Frame, Sense};
     use scx_num::units::Length;
     use scx_surface::Torus;
+
+    /// The pin's `a_cut_of_a_straight_pcurve_visits_only_the_knot_lines_it_crosses`: of a
+    /// thousand lines, a straight piece over `[0, 1]` is bisected against the one it
+    /// crosses, and finds it.
+    #[test]
+    fn a_piece_is_asked_only_against_the_lines_it_crosses() {
+        let lines: Vec<f64> = (-500..500).map(|k| f64::from(k) + 0.5).collect();
+        let samples = [(0.0, 0.0), (0.5, 0.25), (1.0, 1.0)];
+        let mut calls = 0;
+        let found = crossings(&samples, &lines, |t| {
+            calls += 1;
+            t
+        });
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!((found[0] - 0.5).abs() <= 1e-15, "{found:?}");
+        assert!(calls <= 80, "{calls}");
+    }
 
     /// The base is the line where the trims run along it or stay above it, and the lowest
     /// `v` where one that counts rises through it or the line is no rounding away.
@@ -242,5 +277,16 @@ mod tests {
         let t = crossings(&samples, &[0.45, 2.0], |t| t * 0.3);
         assert_eq!(t.len(), 1);
         assert!((t[0] - 1.5).abs() < 1e-15);
+    }
+
+    /// A trim that crosses a break line exactly at one of its samples crosses it there: no
+    /// pair of samples changes sign, as the sample's own coordinate is the line's.
+    #[test]
+    fn a_crossing_at_a_sample_is_that_sample() {
+        let samples: Vec<(f64, f64)> = (0..=4).map(|i| (f64::from(i), f64::from(i))).collect();
+        assert_eq!(crossings(&samples, &[1.0, 4.0], |t| t), vec![1.0]);
+        // a touch at a sample is not a crossing
+        let touch: Vec<(f64, f64)> = [(0.0, 0.0), (1.0, 1.0), (2.0, 0.0)].to_vec();
+        assert!(crossings(&touch, &[1.0], |t| 1.0 - (t - 1.0).abs()).is_empty());
     }
 }

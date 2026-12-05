@@ -102,11 +102,29 @@ pub fn curve(c: &Curve) -> Result<g::Curve, Unwritable> {
             position: placement(k.frame(), k.sense().sign()),
             radius: k.radius().mm(),
         },
-        Curve::Ellipse(k) => g::Curve::Ellipse {
-            position: placement(k.frame(), k.sense().sign()),
-            semi_axis_1: k.semi_x().mm(),
-            semi_axis_2: k.semi_y().mm(),
-        },
+        Curve::Ellipse(k) => {
+            let (a, b) = (k.semi_x().mm(), k.semi_y().mm());
+            let mut position = placement(k.frame(), k.sense().sign());
+            if a >= b {
+                g::Curve::Ellipse {
+                    position,
+                    semi_axis_1: a,
+                    semi_axis_2: b,
+                }
+            } else {
+                // `o + a cos t x + b sin t y'` (`y'` the written axis `z' x x`) is
+                // `o + b cos s y' + a sin s (-x)` at `s = t - pi/2`: the major axis along `y'`,
+                // the same curve in the same direction, so `semi_axis_1 >= semi_axis_2` as readers
+                // that take the longer axis first need (the pin turns it the same way).
+                let z = *k.frame().z() * k.sense().sign();
+                position.ref_direction = Some(arr(z.cross(*k.frame().x())));
+                g::Curve::Ellipse {
+                    position,
+                    semi_axis_1: b,
+                    semi_axis_2: a,
+                }
+            }
+        }
         Curve::Parabola(k) => g::Curve::Parabola {
             position: placement(k.frame(), k.sense().sign()),
             focal_dist: k.focal().mm(),
@@ -129,7 +147,12 @@ pub fn curve(c: &Curve) -> Result<g::Curve, Unwritable> {
                 multiplicities,
                 form: CurveForm::Unspecified,
                 closed,
-                self_intersect: Logical::Unknown,
+                // A straight segment never crosses itself; any other is not known without a search.
+                self_intersect: if n.degree() == 1 && n.points().len() == 2 {
+                    Logical::False
+                } else {
+                    Logical::Unknown
+                },
                 knot_spec: KnotSpec::Unspecified,
             }))
         }
@@ -263,6 +286,60 @@ mod tests {
         assert_eq!(b.multiplicities, vec![3, 1, 3]);
         // Clamped, starting and ending at different points: not closed.
         assert_eq!(b.closed, Logical::False);
+    }
+
+    /// An ellipse whose semi-axis along the frame's y is the longer is written with the longer
+    /// first (the major axis as the reference direction), on the same curve in the same
+    /// direction: written parameter `s` is the curve's `t = s + pi / 2`.
+    #[test]
+    fn a_tall_ellipse_is_written_major_axis_first_on_the_same_curve() {
+        use scx_curve::Ellipse;
+        use scx_num::fmath;
+        use scx_num::frame::Sense;
+        use scx_num::units::Length;
+
+        for sense in [Sense::Forward, Sense::Reversed] {
+            let frame = Frame::new(
+                Point3::new(1.0, 2.0, 3.0),
+                Vec3::new(0.0, 1.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap();
+            let e = Ellipse::new(frame, Length::from_mm(1.0), Length::from_mm(3.0), sense).unwrap();
+            let g::Curve::Ellipse {
+                position,
+                semi_axis_1,
+                semi_axis_2,
+            } = curve(&Curve::Ellipse(e)).unwrap()
+            else {
+                panic!("not an ellipse")
+            };
+            assert_eq!((semi_axis_1, semi_axis_2), (3.0, 1.0));
+            let (o, z, x) = (
+                position.origin,
+                position.axis.unwrap(),
+                position.ref_direction.unwrap(),
+            );
+            let y = [
+                z[1] * x[2] - z[2] * x[1],
+                z[2] * x[0] - z[0] * x[2],
+                z[0] * x[1] - z[1] * x[0],
+            ];
+            for s in [0.0, 0.7, 2.0, 4.1] {
+                let (c, sn) = (fmath::cos(s), fmath::sin(s));
+                let written: Vec<f64> = (0..3)
+                    .map(|i| o[i] + semi_axis_1 * c * x[i] + semi_axis_2 * sn * y[i])
+                    .collect();
+                let q = Curve::Ellipse(e).point(s + core::f64::consts::FRAC_PI_2);
+                let own = [q.x, q.y, q.z];
+                for i in 0..3 {
+                    assert!(
+                        (written[i] - own[i]).abs() < 1e-12,
+                        "{sense:?} {s}: {written:?} {own:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A NURBS surface likewise, its net in rows along u.

@@ -11,7 +11,7 @@ use scx_num::certified::gamma;
 use scx_num::extent2d::Extent2d;
 use scx_num::interval::Ivl;
 use scx_num::jet::SurfaceJet;
-use scx_num::vector3d::Vec3;
+use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
 use scx_nurbs_surface::{About, BernsteinForm, NurbsSurface, ParamAxis};
 
@@ -268,6 +268,12 @@ fn normals_at(
             let t = if edge == Edge::Bottom { su } else { sv };
             axis.cross(Vec3::from_array(t))
         }
+        // `surface_normal` is `Some` for every cone and sphere, so this defect is never
+        // reached; the normal is not zero on the side either, which is held off a cone's apex
+        // (`PatchUnsupported::ConeApex`) and lies on a sphere away from its centre
+        Neighbour::Cone { .. } | Neighbour::Sphere { .. } => neighbour
+            .surface_normal(Point3::from_array(p))
+            .ok_or(super::defect("a curved neighbour's normal"))?,
     };
     Ok((ours, theirs))
 }
@@ -332,6 +338,38 @@ fn neighbour_normal(
                 _ => side.tangent.clone(),
             };
             constant(axis).cross(&t).map_err(bern)?
+        }
+        Neighbour::Cone {
+            origin,
+            axis,
+            radius,
+            slope,
+        } => {
+            // Y - ((1 + k^2) (Y . a) + k r w) a, Y = X - w O; the two constants are rounded
+            // (two roundings and one), their errors carried into the terms they scale
+            let o = constant(Vec3::new(origin.x, origin.y, origin.z));
+            let one = Bounded::exact(Bernstein2::constant(1.0));
+            let w = w.unwrap_or(&one);
+            let wo = o.mul_each(w).map_err(bern)?;
+            let kr = slope * radius;
+            let mut rw = w.scale(kr);
+            rw.err = up(rw.err + gamma(1) * kr.abs() * w.f.max_abs_coefficient());
+            let y = x.sub(&wo).map_err(bern)?;
+            let a = constant(axis);
+            let h = y.dot(&a).map_err(bern)?;
+            let c = 1.0 + slope * slope;
+            let mut ch = h.scale(c);
+            ch.err = up(ch.err + gamma(2) * c * h.f.max_abs_coefficient());
+            let along = ch.add(&rw).map_err(bern)?;
+            y.sub(&a.mul_each(&along).map_err(bern)?).map_err(bern)?
+        }
+        Neighbour::Sphere { centre } => {
+            let c = constant(Vec3::new(centre.x, centre.y, centre.z));
+            let wc = match w {
+                Some(w) => c.mul_each(w).map_err(bern)?,
+                None => c,
+            };
+            x.sub(&wc).map_err(bern)?
         }
     };
     Ok(n.map(|c| c.scale(sign)))

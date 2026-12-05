@@ -157,6 +157,18 @@ pub enum FitError {
         /// The degree asked for.
         degree: usize,
     },
+    /// A degree below 2 for an interpolation on knots near a given knot vector
+    /// ([`interpolate_near_knots`](super::interpolate_near_knots)), whose windows need the
+    /// ideal knots of the degree below.
+    NearDegree {
+        /// The degree asked for.
+        degree: usize,
+    },
+    /// A window outside `[0, 1]` for [`interpolate_near_knots`](super::interpolate_near_knots).
+    Window {
+        /// The window given.
+        window: f64,
+    },
     /// The certificate of a fit to a B-spline source failed.
     Deviation(DeviationError),
     /// The budget ran out.
@@ -204,7 +216,9 @@ impl FitError {
             | Self::Domain { .. }
             | Self::SourceNotFinite { .. }
             | Self::Reaches
-            | Self::HermiteDegree { .. } => ErrorKind::Refused,
+            | Self::HermiteDegree { .. }
+            | Self::NearDegree { .. }
+            | Self::Window { .. } => ErrorKind::Refused,
         }
     }
 
@@ -237,6 +251,8 @@ impl FitError {
             Self::SourceNotFinite { .. } => "source_not_finite",
             Self::Reaches => "reaches",
             Self::HermiteDegree { .. } => "hermite_degree",
+            Self::NearDegree { .. } => "near_degree",
+            Self::Window { .. } => "window",
             Self::Deviation(_) => "deviation",
             Self::Exhausted(_) => "exhausted",
             Self::Stopped(_) => "stopped",
@@ -339,6 +355,13 @@ impl fmt::Display for FitError {
             }
             Self::SourceNotFinite { t } => write!(f, "the source is not finite at {t}"),
             Self::Reaches => f.write_str("the end directions' reaches have no unique fit"),
+            Self::NearDegree { degree } => {
+                write!(
+                    f,
+                    "degree {degree}: knots near a given vector need degree 2 or more"
+                )
+            }
+            Self::Window { window } => write!(f, "the window {window} is not in [0, 1]"),
             Self::HermiteDegree { degree } => {
                 write!(
                     f,

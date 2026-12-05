@@ -27,6 +27,7 @@ use scx_num::budget::{Budget, Exhausted, Stop, Stopped};
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
+use scx_num::math::{EFF_ZERO, EFF_ZERO_SQRT};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
@@ -111,15 +112,17 @@ struct State {
 }
 
 impl State {
-    /// The unit tangent here, along `along`'s side; `None` where the surfaces touch.
-    fn tangent(&self, along: Vec3) -> Option<Vec3> {
+    /// The cross product of the two unit normals; `None` where a surface has none.
+    fn turn(&self) -> Option<Vec3> {
         let [a, b] = self.at;
         let (na, nb) = (a.su.cross(a.sv), b.su.cross(b.sv));
         let (la, lb) = (na.length(), nb.length());
-        if !(la > 0.0 && lb > 0.0) {
-            return None;
-        }
-        let d = na.cross(nb) * (1.0 / (la * lb));
+        (la > 0.0 && lb > 0.0).then(|| na.cross(nb) * (1.0 / (la * lb)))
+    }
+
+    /// The unit tangent here, along `along`'s side; `None` where the surfaces touch.
+    fn tangent(&self, along: Vec3) -> Option<Vec3> {
+        let d = self.turn()?;
         let len = d.length();
         // Under a thousandth of a radian between the normals: tangent surfaces.
         if len.is_nan() || len <= 1e-3 {
@@ -442,30 +445,35 @@ pub(crate) fn between(
     }
 }
 
-/// The most spans [`from_tangent_end`] solves its rib at: from 8, doubled (the pin's).
+/// The most spans [`from_tangent_end`] solves its rib at: from 8, halved (the pin's).
 const MAX_SPANS: usize = 1024;
 
 /// The most Newton steps one section's point takes (the pin's).
 const SECTION_STEPS: usize = 40;
 
 /// The rib of the round `a` and end surface `b` from `ends[0]` to `ends[1]` where one end
-/// is a tangent end (the two surfaces touch there), solved section by section from that
+/// is a tangent end (the two surfaces touch there; the flatter one, where both normals' angles
+/// are under the limit), solved section by section from that
 /// end outward and never marched into it: the pin's `tangent_end_rib` (WR-600, row
-/// `PT11d`). `round` is `a`'s domain, across one of whose parameters (the section
-/// parameter `sigma`) the ends lie on its two rails; the rib is taken at `sigma` linear
+/// `PT11d`). The section parameter `sigma` of `a` is the one its circles run by: a
+/// cylinder's first, a torus's second, and of any other the one across which the ends lie on
+/// the two sides of `round`, its domain. Each other end is read on the tangent end's turn of
+/// a periodic surface. The rib is taken at `sigma` linear
 /// in its parameter `t` from the tangent end (a round's circular section meets its faces
 /// in contact of order 2, even, the pin's `section_contact_order`), each station's point
 /// exact (`section_point`, Newton on the along parameter and `b`'s uv). The three curves
 /// (on `t` in `[0, 1]`: in space, on `a`, on `b`) interpolate the stations' points by
-/// cubics, the spans doubled from 8 to [`MAX_SPANS`] until each span's middle on each
+/// cubics, with the exact derivative at the end away from the tangent one
+/// ([`other_end_rate`]), the spans doubled from 8 to [`MAX_SPANS`] until each span's middle on each
 /// curve is within `tol` of the exact point there, and either pcurve at [`PARTS`] parts of the
 /// span of the one in space. The rib is sampled: those readings are its gap, not a proof.
 ///
 /// # Errors
 ///
 /// [`Miss::Exhausted`] and [`Miss::Stopped`] as the budget and `stop` say; else
-/// [`Miss::Declined`] where neither or both ends are tangent ends, an end is off either
-/// surface by more than `reach`, the ends are not across `round` or lie on one section,
+/// [`Miss::Declined`] where neither end is a tangent end, an end is off either
+/// surface by more than `reach`, no parameter of `a` is the section's or the ends lie on one
+/// section,
 /// the rib does not reach its other end, or no station count gives it within `tol`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn from_tangent_end(
@@ -495,7 +503,16 @@ pub(crate) fn from_tangent_end(
     let reverse = match (start.tangent(chord), fin.tangent(chord)) {
         (None, Some(_)) => false,
         (Some(_), None) => true,
-        _ => return Err(Miss::Declined),
+        // a rib so short that the surfaces have hardly turned apart at its other end (row
+        // `PF947`): the flatter end is the tangent one, and the stations and the gap say
+        // whether the rib is one
+        (None, None) => {
+            let (Some(a), Some(b)) = (start.turn(), fin.turn()) else {
+                return Err(Miss::Declined);
+            };
+            b.length() < a.length()
+        }
+        (Some(_), Some(_)) => return Err(Miss::Declined),
     };
     let (tan, other, p_tan, p_other) = if reverse {
         (fin, start, p1, p0)
@@ -511,8 +528,27 @@ pub(crate) fn from_tangent_end(
         ((x - lo).abs() <= slack && (y - hi).abs() <= slack)
             || ((x - hi).abs() <= slack && (y - lo).abs() <= slack)
     };
-    let (f0, f1) = (tan.uv[0], other.uv[0]);
-    let section = if across(f0.x, f1.x, round.x_min(), round.x_max()) {
+    // the other end on the tangent end's turn of a periodic surface (a round's section and the
+    // piece of its end are each less than half a turn)
+    let turned = |k: usize, to: Point2, uv: Point2| -> Point2 {
+        let Some(d) = pair.s.get(k).map(|s| s.domain()) else {
+            return uv;
+        };
+        let near =
+            |p: Option<f64>, to: f64, x: f64| p.map_or(x, |p| x + p * ((to - x) / p).round());
+        Point2::new(
+            near(d.u.period(), to.x, uv.x),
+            near(d.v.period(), to.y, uv.y),
+        )
+    };
+    let f0 = tan.uv[0];
+    let f1 = turned(0, f0, other.uv[0]);
+    // an analytic round's box is wider than its rails: its section is the circle it turns by
+    let section = if matches!(a, Surface::Cylinder(_)) {
+        0
+    } else if matches!(a, Surface::Torus(_)) {
+        1
+    } else if across(f0.x, f1.x, round.x_min(), round.x_max()) {
         0
     } else if across(f0.y, f1.y, round.y_min(), round.y_max()) {
         1
@@ -543,25 +579,31 @@ pub(crate) fn from_tangent_end(
         section_point(&pair, section, sigma_at(t), alpha, uv)
             .filter(|&(x, _, _)| (x - alpha0) * (alpha1 - alpha0) > 0.0)
     };
-    let (end0, end1) = (tan.uv[1], other.uv[1]);
-    let mut spans: usize = 8;
-    while spans <= MAX_SPANS {
+    let end0 = tan.uv[1];
+    let end1 = turned(1, end0, other.uv[1]);
+    // a round that leaves its end across the end surface at a small angle bends at a knee
+    // near it: only the spans off the rib are halved, not every span (the pin's
+    // `transverse_start`, #24070)
+    let knee = transverse_knee(&pair, section, f0, end0, sigma1 - sigma0, alpha1 - alpha0);
+    // the stations' t, from the tangent end outward: from 8 even spans, halved
+    let mut ts: Vec<f64> = (0..=8u32).map(|j| f64::from(j) / 8.0).collect();
+    while ts.len() - 1 <= MAX_SPANS {
+        let spans = ts.len() - 1;
         budget.charge(spans as u64)?;
         stop.check()?;
-        // stations t = j / spans, from the tangent end outward: (t, alpha, b's uv, point)
+        // the stations: (t, alpha, b's uv, point)
         let mut at: Vec<(f64, f64, Point2, Point3)> = Vec::with_capacity(spans + 1);
         at.push((0.0, alpha0, end0, p_tan));
-        let mut all = true;
-        for j in 1..=spans {
-            let t = j as f64 / spans as f64;
+        let mut unsolved = None;
+        for (j, &t) in ts.iter().enumerate().skip(1) {
             // guess: the chord to the other end first, then the last two carried on
             let (alpha, uv) = if j == spans {
                 (alpha1, end1)
-            } else if let [.., (_, a2, e2, _), (_, a1, e1, _)] = at.as_slice() {
-                (
-                    2.0 * a1 - a2,
-                    Point2::new(2.0 * e1.x - e2.x, 2.0 * e1.y - e2.y),
-                )
+            } else if let [.., (t2, a2, e2, _), (t1, a1, e1, _)] = at.as_slice() {
+                // (`r` is 1 on even spans)
+                let r = (t - t1) / (t1 - t2);
+                let on = |x1: f64, x2: f64| (1.0 + r) * x1 - r * x2;
+                (on(*a1, *a2), Point2::new(on(e1.x, e2.x), on(e1.y, e2.y)))
             } else {
                 (
                     alpha0 + (alpha1 - alpha0) * t,
@@ -572,13 +614,15 @@ pub(crate) fn from_tangent_end(
                 )
             };
             let Some((x, e, q)) = solve(t, alpha, uv) else {
-                all = false;
+                unsolved = Some(j - 1);
                 break;
             };
             at.push((t, x, e, q));
         }
-        if !all {
-            spans *= 2;
+        if let Some(j) = unsolved {
+            if !halve(&mut ts, knee.then_some(&[j][..])) {
+                break;
+            }
             continue;
         }
         let last = at.last_mut().ok_or(Miss::Declined)?;
@@ -586,7 +630,6 @@ pub(crate) fn from_tangent_end(
             return Err(Miss::Declined);
         }
         last.3 = p_other;
-        let ts: Vec<f64> = at.iter().map(|s| s.0).collect();
         let xyz: Vec<[f64; 3]> = at.iter().map(|s| [s.3.x, s.3.y, s.3.z]).collect();
         let fil: Vec<[f64; 2]> = at
             .iter()
@@ -596,21 +639,34 @@ pub(crate) fn from_tangent_end(
             })
             .collect();
         let end: Vec<[f64; 2]> = at.iter().map(|s| [s.2.x, s.2.y]).collect();
-        let (Some(c3), Some(cf), Some(ce)) = (cubic(&xyz, &ts), cubic(&fil, &ts), cubic(&end, &ts))
-        else {
+        let Some((d3, df, de)) = at.last().and_then(|&(t, x, e, _)| {
+            let on = on_round(sigma_at(t), x);
+            other_end_rate(&pair, section, sigma1 - sigma0, on, e)
+        }) else {
             return Err(Miss::Declined);
         };
-        // each span's middle on each curve against the exact point there
+        let (Some(c3), Some(cf), Some(ce)) = (
+            cubic_to(&xyz, &ts, d3),
+            cubic_to(&fil, &ts, df),
+            cubic_to(&end, &ts, de),
+        ) else {
+            return Err(Miss::Declined);
+        };
+        // each span's middle on each curve against the exact point there: the spans off the
+        // rib (all of them at a knee, else the first)
         let mut gap: f64 = 0.0;
-        let mut off = false;
-        for w in at.windows(2) {
+        let mut off: Vec<usize> = Vec::new();
+        for (i, w) in at.windows(2).enumerate() {
+            if !(knee || off.is_empty()) {
+                break;
+            }
             let [(t0, a0, e0, _), (t1, a1, e1, _)] = w else {
                 return Err(Miss::Declined);
             };
             let t = 0.5 * (t0 + t1);
             let Some((_, _, exact)) = solve(t, 0.5 * (a0 + a1), e0.midpoint(*e1)) else {
-                off = true;
-                break;
+                off.push(i);
+                continue;
             };
             let (Ok(q3), Ok(qf), Ok(qe)) = (
                 c3.point(t, Approach::Above),
@@ -631,15 +687,18 @@ pub(crate) fn from_tangent_end(
                 .max((on_a.p - exact).length())
                 .max((on_b.p - exact).length());
             if d.is_nan() || d > tol {
-                off = true;
-                break;
+                off.push(i);
+                continue;
             }
             gap = gap.max(d);
         }
         // and the pcurves against the curve in space all along
-        for w in ts.windows(2) {
-            if off {
+        for (i, w) in ts.windows(2).enumerate() {
+            if !(knee || off.is_empty()) {
                 break;
+            }
+            if off.contains(&i) {
+                continue;
             }
             let [t0, t1] = w else {
                 return Err(Miss::Declined);
@@ -647,11 +706,17 @@ pub(crate) fn from_tangent_end(
             let d = pair
                 .apart(&c3, [&cf, &ce], (*t0, *t1))
                 .ok_or(Miss::Declined)?;
-            off = d.is_nan() || d > tol;
+            if d.is_nan() || d > tol {
+                off.push(i);
+                continue;
+            }
             gap = gap.max(d);
         }
-        if off {
-            spans *= 2;
+        if !off.is_empty() {
+            off.sort_unstable();
+            if !halve(&mut ts, knee.then_some(&off[..])) {
+                break;
+            }
             continue;
         }
         let (c3, cf, ce) = if reverse {
@@ -668,6 +733,103 @@ pub(crate) fn from_tangent_end(
         });
     }
     Err(Miss::Declined)
+}
+
+/// Halves the spans between the stations `ts`: those `only` names (in order), else every
+/// one. `false` where a span is too short to halve or the count would pass [`MAX_SPANS`].
+fn halve(ts: &mut Vec<f64>, only: Option<&[usize]>) -> bool {
+    let all: Vec<usize> = (0..ts.len().saturating_sub(1)).collect();
+    let spans = only.unwrap_or(&all);
+    if ts.len() - 1 + spans.len() > MAX_SPANS {
+        return false;
+    }
+    let mut mid = Vec::with_capacity(spans.len());
+    for &i in spans {
+        let (Some(&t0), Some(&t1)) = (ts.get(i), ts.get(i + 1)) else {
+            return false;
+        };
+        let t = 0.5 * (t0 + t1);
+        if !(t0 < t && t < t1) {
+            return false;
+        }
+        mid.push((i + 1, t));
+    }
+    for &(at, t) in mid.iter().rev() {
+        ts.insert(at, t);
+    }
+    true
+}
+
+/// Whether the round `pair.s[0]` leaves its tangent end (`f`, `e` on the two surfaces) across
+/// the end surface at a small angle instead of touching it, bent so that the rib has a knee
+/// near there (the pin's `transverse_start`, #24070, for a round: contact order 2).
+///
+/// With the round's section parameter `sigma` (its `section`-th) and the other `alpha`, the
+/// round's height over the end surface's tangent plane near the end is
+/// `h ≈ c * s^2 + h_a * da + h_aa * da^2 / 2` (`s` the section's share `[0, 1]` of
+/// `d_sigma`, `da` the share of `d_alpha`): where `h_a` (the round's `alpha` rate across the
+/// end surface) is not zero and `h_a` and `h_aa` both bend against `c`, `da(s)` turns at
+/// `s0 = |h_a| / sqrt(-2 h_aa c)`, close to the end for a shallow crossing.
+fn transverse_knee(
+    pair: &Pair<'_>,
+    section: usize,
+    f: Point2,
+    e: Point2,
+    d_sigma: f64,
+    d_alpha: f64,
+) -> bool {
+    let [a, b] = pair.s;
+    let ja = a.jet::<2>(f, [Approach::Above; 2]);
+    let jb = b.jet::<2>(e, [Approach::Above; 2]);
+    let (Some(fu), Some(fv), Some(fuu), Some(fvv)) =
+        (ja.get(1, 0), ja.get(0, 1), ja.get(2, 0), ja.get(0, 2))
+    else {
+        return false;
+    };
+    let (Some(eu), Some(ev), Some(euu), Some(euv), Some(evv)) = (
+        jb.get(1, 0),
+        jb.get(0, 1),
+        jb.get(2, 0),
+        jb.get(1, 1),
+        jb.get(0, 2),
+    ) else {
+        return false;
+    };
+    let (f_alpha, f_ss, f_aa) = if section == 0 {
+        (fv, fuu, fvv)
+    } else {
+        (fu, fvv, fuu)
+    };
+    let normal = eu.cross(ev);
+    let n_len = normal.length();
+    if !(n_len.is_finite() && n_len > EFF_ZERO * eu.length() * ev.length()) {
+        return false;
+    }
+    let n = normal * (1.0 / n_len);
+    let f_a_len = f_alpha.length();
+    if !(f_a_len.is_finite() && f_a_len > EFF_ZERO) {
+        return false;
+    }
+    let h_a = f_alpha.dot(n);
+    if !(h_a.is_finite() && h_a.abs() > EFF_ZERO_SQRT * f_a_len) {
+        return false;
+    }
+    // the second rate along the rail against the end surface's: the end surface taken along
+    // the tangential part of the round's alpha rate
+    let (g00, g01, g11) = (eu.dot(eu), eu.dot(ev), ev.dot(ev));
+    let det = g00 * g11 - g01 * g01;
+    if !(det.is_finite() && det > EFF_ZERO * g00 * g11) {
+        return false;
+    }
+    let tan = f_alpha - n * h_a;
+    let (ru, rv) = (eu.dot(tan), ev.dot(tan));
+    let (ua, va) = ((g11 * ru - g01 * rv) / det, (g00 * rv - g01 * ru) / det);
+    let e_aa = euu * (ua * ua) + euv * (2.0 * ua * va) + evv * (va * va);
+    let h_aa = (f_aa - e_aa).dot(n);
+    let linear = h_a * d_alpha;
+    let curved = (0.5 * h_aa * d_alpha * d_alpha).abs() > EFF_ZERO_SQRT * f_a_len * d_alpha.abs();
+    let c2 = 0.5 * f_ss.dot(n) * d_sigma * d_sigma;
+    h_aa.is_finite() && c2.is_finite() && curved && linear * c2 < 0.0 && h_aa * c2 < 0.0
 }
 
 /// The round's point at section parameter `sigma` on the end surface (the pair's second),
@@ -711,6 +873,51 @@ fn section_point(
         );
     }
     None
+}
+
+/// The derivatives in the rib's parameter at the end away from its tangent end
+/// ([`from_tangent_end`]), at `on` of the round and `uv` of the end surface: in space, on the
+/// round and on the end surface. The surfaces cross there, so their tangent planes give the
+/// exact direction: the section parameter moves at `rate`, and the along parameter and the end
+/// surface's follow by [`section_point`]'s system. A rib fitted through its points alone leaves
+/// that end off by the fit's error over a span, and a chain that runs on along the rib from
+/// another edge (the cusp Roll-over's) turns there. `None` where the system is singular.
+fn other_end_rate(
+    pair: &Pair<'_>,
+    section: usize,
+    rate: f64,
+    on: Point2,
+    uv: Point2,
+) -> Option<([f64; 3], [f64; 2], [f64; 2])> {
+    let f = pair.eval(0, on)?;
+    let e = pair.eval(1, uv)?;
+    let (across, along) = if section == 0 {
+        (f.su, f.sv)
+    } else {
+        (f.sv, f.su)
+    };
+    let moved = across * rate;
+    // moved + along da = su du + sv dv
+    let n = e.su.cross(e.sv);
+    let det = along.dot(n);
+    if det.is_nan() || det.abs() <= 1e-12 * along.length() * e.su.length() * e.sv.length() {
+        return None;
+    }
+    let da = -moved.dot(n) / det;
+    let d = moved + along * da;
+    let nn = n.dot(n);
+    let (du, dv) = (d.cross(e.sv).dot(n) / nn, e.su.cross(d).dot(n) / nn);
+    let on_round = if section == 0 { [rate, da] } else { [da, rate] };
+    Some(([d.x, d.y, d.z], on_round, [du, dv]))
+}
+
+/// The cubic through `data` at the parameters `t` with the derivative `d` at the last.
+fn cubic_to<const N: usize>(data: &[[f64; N]], t: &[f64], d: [f64; N]) -> Option<NurbsCurve<N>> {
+    use scx_nurbs::fit::{End, interpolate};
+    interpolate(data, t, 3, &End::Point, &End::Tangent { d1: d })
+        .ok()?
+        .into_curve()
+        .ok()
 }
 
 /// The cubic through `data` at the parameters `t`.
@@ -1238,6 +1445,44 @@ mod tests {
         assert_eq!(got.err(), Some(Miss::Declined));
     }
 
+    /// Both ends tangent and no rib between them: along a ruling where the plane touches the
+    /// cylinder, the surfaces do not turn apart anywhere; and where a cylinder across touches
+    /// the first twice, the normals are parallel at both ends and the cut between them is a
+    /// half turn of an ellipse on either side.
+    #[test]
+    fn two_tangent_ends_are_declined() {
+        let a = cylinder(2.0);
+        let touching = plane(Point3::new(2.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+        let frame = Frame::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let across =
+            Surface::Cylinder(Cylinder::new(frame, Length::from_mm(2.0), Sense::Forward).unwrap());
+        let p = Point3::new;
+        for (b, ends) in [
+            (&touching, [p(2.0, 0.0, 0.0), p(2.0, 0.0, 3.0)]),
+            (&across, [p(2.0, 0.0, 0.0), p(-2.0, 0.0, 0.0)]),
+        ] {
+            let round =
+                Extent2d::from_corners(Point2::new(-4.0, -4.0), Point2::new(4.0, 4.0)).unwrap();
+            let got = from_tangent_end(
+                &a,
+                b,
+                [None, None],
+                &round,
+                ends.map(|q| feet(&a, b, q)),
+                TOL,
+                1e-6,
+                &mut Budget::new(1_000_000),
+                &Stop::new(),
+            );
+            assert_eq!(got.err(), Some(Miss::Declined));
+        }
+    }
+
     /// A far end a unit off the cut (the plane across the axis meets the cylinder in one
     /// circle; the end is above it): its corrected place is past `reach`, so no rib.
     #[test]
@@ -1260,5 +1505,308 @@ mod tests {
             &Stop::new(),
         );
         assert_eq!(got.err(), Some(Miss::Declined));
+    }
+
+    /// A round, its cut by section angle and the angle back from a point.
+    type Cut<'a> = (
+        &'a Surface,
+        &'a dyn Fn(f64) -> Point3,
+        &'a dyn Fn(Point3) -> f64,
+    );
+
+    /// The end cylinder `x^2 + y^2 = 100` touched at `(10, 0, 0)` by a round of radius 1, a
+    /// cylinder about `x = 9` and a torus of major radius 20 through it. Each rib is exact at
+    /// every section angle: it is a cubic within the tolerance, the curve's end away from the
+    /// touching one leaves along the surfaces' own cut, and the other end's parameters may be
+    /// given a turn away (row `PF901`).
+    #[test]
+    fn a_tangent_end_rib_follows_an_analytic_round() {
+        let end = cylinder(10.0);
+        let mm = Length::from_mm;
+        let axis = Frame::new(
+            Point3::new(9.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let straight = Surface::Cylinder(Cylinder::new(axis, mm(1.0), Sense::Forward).unwrap());
+        let about = Frame::new(
+            Point3::new(29.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let turned = Surface::Torus(Torus::new(about, mm(20.0), mm(1.0), Sense::Forward).unwrap());
+        // the cut at the section angle `s` from the touching point
+        let on_straight = |s: f64| {
+            let x = 9.0 + fmath::cos(s);
+            Point3::new(x, (100.0 - x * x).max(0.0).sqrt(), fmath::sin(s))
+        };
+        let on_turned = |s: f64| {
+            let rho = 20.0 - fmath::cos(s);
+            let x = (100.0 + 29.0 * 29.0 - rho * rho) / 58.0;
+            Point3::new(x, (100.0 - x * x).max(0.0).sqrt(), fmath::sin(s))
+        };
+        // the section angle of a point on each
+        let of_straight = |q: Point3| fmath::atan2(q.z, q.x - 9.0);
+        let of_turned = |q: Point3| fmath::atan2(q.z, 20.0 - fmath::hypot(29.0 - q.x, q.y));
+        let cuts: [Cut<'_>; 2] = [
+            (&straight, &on_straight, &of_straight),
+            (&turned, &on_turned, &of_turned),
+        ];
+        let top = 1.2;
+        let turn = |s: &Surface| s.domain().u.period().unwrap();
+        for (round, cut, angle) in cuts {
+            let touch = feet(round, &end, cut(0.0));
+            let (p, [on, uv]) = feet(round, &end, cut(top));
+            for (k, reversed) in [(0.0, false), (1.0, false), (-1.0, true)] {
+                let far = (
+                    p,
+                    [
+                        Point2::new(on.x + k * turn(round), on.y),
+                        Point2::new(uv.x - k * turn(&end), uv.y),
+                    ],
+                );
+                let ends = if reversed { [far, touch] } else { [touch, far] };
+                let all = Extent2d::from_bounds(-1e3, -1e3, 1e3, 1e3).unwrap();
+                let mut budget = Budget::new(1_000_000);
+                let m = from_tangent_end(
+                    round,
+                    &end,
+                    [None, None],
+                    &all,
+                    ends,
+                    TOL,
+                    1e-6,
+                    &mut budget,
+                    &Stop::new(),
+                )
+                .unwrap();
+                assert!(m.tangent_end && m.gap <= TOL, "{}", m.gap);
+                let Curve::Nurbs(c) = &m.curve else {
+                    panic!("no spline")
+                };
+                assert_eq!(c.degree(), 3);
+                let from = |t: f64| if reversed { -t } else { t };
+                for i in 0..=200 {
+                    let t = f64::from(i) / 200.0;
+                    let q = m.curve.point(from(t));
+                    let off = (q - cut(angle(q))).length();
+                    assert!(off <= TOL, "{off:e} at {t}");
+                    for (s, pc) in [round, &end].into_iter().zip(&m.on) {
+                        let off = (s.point(pc.point(from(t))) - q).length();
+                        assert!(off <= 2.0 * TOL, "{off:e} at {t}");
+                    }
+                }
+                let h = 1e-5;
+                let d = cut(top + h) - cut(top - h);
+                let side = if reversed {
+                    Approach::Above
+                } else {
+                    Approach::Below
+                };
+                let [_, [x, y, z]] = c.derivs::<2>(from(1.0), side).unwrap();
+                let got = Vec3::new(x, y, z);
+                let sine = got.cross(d).length() / (got.length() * d.length());
+                assert!(sine <= 1e-9, "{sine:e}");
+            }
+        }
+    }
+
+    /// The round of `a_tangent_end_rib_follows_an_analytic_round` with its axis turned by
+    /// `1e-4` about `(9, 0, 0)`: it crosses the end cylinder at that small angle instead of
+    /// touching it, and the rib from the crossing bends at a knee within a few thousandths of
+    /// the section's start. Only the spans off the rib are halved there (the pin's
+    /// `transverse_start`, #24070): the rib is a cubic within the tolerance at every section
+    /// angle, where even spans run out at 1024 before the knee is followed.
+    #[test]
+    fn a_tangent_end_rib_follows_a_round_that_crosses_its_end_at_a_shallow_angle() {
+        let end = cylinder(10.0);
+        let (se, ce) = (fmath::sin(1e-4), fmath::cos(1e-4));
+        let (d, x) = (Vec3::new(se, ce, 0.0), Vec3::new(ce, -se, 0.0));
+        let c = Point3::new(9.0, 0.0, 0.0);
+        let axis = Frame::new(c, d, x).unwrap();
+        let round =
+            Surface::Cylinder(Cylinder::new(axis, Length::from_mm(1.0), Sense::Forward).unwrap());
+        // the cut at the section angle `s`: `a^2 + 18 sin(e) a + cos(s)^2 + 18 cos(s) cos(e)
+        // - 19 = 0` along the axis, the root that grows with `s`
+        let cut = |s: f64| {
+            let cs = fmath::cos(s);
+            let k = cs * cs + 18.0 * cs * ce - 19.0;
+            let a = -9.0 * se + (81.0 * se * se - k).sqrt();
+            c + d * a + x * cs + Vec3::new(0.0, 0.0, fmath::sin(s))
+        };
+        let angle = |q: Point3| fmath::atan2(q.z, (q - c).dot(x));
+        let top = 1.2;
+        let start = feet(&round, &end, cut(0.0));
+        let far = feet(&round, &end, cut(top));
+        let pair = Pair {
+            s: [&round, &end],
+            dom: [None, None],
+            tol: TOL,
+        };
+        let (f0, e0) = (start.1[0], start.1[1]);
+        let (f1, _) = (far.1[0], far.1[1]);
+        assert!(transverse_knee(&pair, 0, f0, e0, f1.x - f0.x, f1.y - f0.y));
+        let all = Extent2d::from_bounds(-1e3, -1e3, 1e3, 1e3).unwrap();
+        let mut budget = Budget::new(1_000_000);
+        let m = from_tangent_end(
+            &round,
+            &end,
+            [None, None],
+            &all,
+            [start, far],
+            TOL,
+            1e-6,
+            &mut budget,
+            &Stop::new(),
+        )
+        .unwrap();
+        assert!(m.tangent_end && m.gap <= TOL, "{}", m.gap);
+        let Curve::Nurbs(n) = &m.curve else {
+            panic!("no spline")
+        };
+        assert!(n.points().len() < 1024, "{}", n.points().len());
+        for i in 0..=2000 {
+            let t = f64::from(i) / 2000.0;
+            let q = m.curve.point(t);
+            let off = (q - cut(angle(q))).length();
+            assert!(off <= TOL, "{off:e} at {t}");
+        }
+    }
+
+    /// The untilted round touches the end cylinder: no knee.
+    #[test]
+    fn a_touching_round_has_no_knee() {
+        let end = cylinder(10.0);
+        let axis = Frame::new(
+            Point3::new(9.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let round =
+            Surface::Cylinder(Cylinder::new(axis, Length::from_mm(1.0), Sense::Forward).unwrap());
+        let pair = Pair {
+            s: [&round, &end],
+            dom: [None, None],
+            tol: TOL,
+        };
+        let (_, [f0, e0]) = feet(&round, &end, Point3::new(10.0, 0.0, 0.0));
+        assert!(!transverse_knee(&pair, 0, f0, e0, 1.2, 0.5));
+    }
+
+    /// The rib as `geom` asks it: marched from a tangent end, else between its ends.
+    fn rib(a: &Surface, b: &Surface, ends: [(Point3, [Point2; 2]); 2], tol: f64) -> Marched {
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+        let mut budget = Budget::new(10_000_000);
+        let stop = Stop::new();
+        let got = from_tangent_end(
+            a,
+            b,
+            [None, None],
+            &unit,
+            ends,
+            tol,
+            1e-6,
+            &mut budget,
+            &stop,
+        );
+        match got {
+            Err(Miss::Declined) => between(a, b, [None, None], ends, tol, 1e-6, &mut budget, &stop),
+            got => got,
+        }
+        .unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    /// A net on degree-1 or -2 knots without inner ones.
+    fn net(rows: usize, cols: usize, pts: Vec<[f64; 3]>, w: Option<Vec<f64>>) -> Surface {
+        let knots = |n: usize| {
+            let mut k = vec![0.0; n];
+            k.extend(vec![1.0; n]);
+            KnotVector::new(n - 1, k).unwrap()
+        };
+        let w = w.map(|w| scx_nurbs_surface::Net::new(rows, cols, w).unwrap());
+        let pts = scx_nurbs_surface::Net::new(rows, cols, pts).unwrap();
+        let n = scx_nurbs_surface::NurbsSurface::new(knots(rows), knots(cols), pts, w).unwrap();
+        Surface::Nurbs(Arc::new(n))
+    }
+
+    /// The pin's fixtures of #24070 (`transverse_chamfer_surfaces`, `transverse_round_surfaces`):
+    /// a rational blend over `[-10, 80]` degrees about the z axis on the cylinder of radius `r`
+    /// (`u = 0` there at `z = -h`, `u = 1` on `z = 0`), a chamfer of width `h` or a round of
+    /// radius `h`, and the end plane `y = r cos(angle)` as a bilinear net; with the rib's ends,
+    /// on the cylinder and on `z = 0`.
+    fn transverse(r: f64, h: f64, angle_deg: f64, round: bool) -> (Surface, Surface, [Point3; 2]) {
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let a0 = (-10.0_f64).to_radians();
+        let (s0, c0) = (fmath::sin(a0), fmath::cos(a0));
+        let rows: &[(f64, f64, f64)] = if round {
+            &[(r, -h, 1.0), (r, 0.0, w), (r + h, 0.0, 1.0)]
+        } else {
+            &[(r, -h, 1.0), (r + h, 0.0, 1.0)]
+        };
+        let mut pts = Vec::new();
+        let mut ws = Vec::new();
+        for &(rho, z, wu) in rows {
+            let (p0, p2) = ([rho * s0, rho * c0], [rho * c0, -rho * s0]);
+            pts.extend([
+                [p0[0], p0[1], z],
+                [p0[0] + p2[0], p0[1] + p2[1], z],
+                [p2[0], p2[1], z],
+            ]);
+            ws.extend([wu, wu * w, wu]);
+        }
+        let blend = net(rows.len(), 3, pts, Some(ws));
+        let theta = angle_deg.to_radians();
+        let y = r * fmath::cos(theta);
+        let (x0, x1) = (-0.5 * r, r + h + 0.5 * r);
+        let (z0, z1) = (-h - 0.5 * r, 0.5 * r);
+        let end = net(
+            2,
+            2,
+            vec![[x0, y, z0], [x0, y, z1], [x1, y, z0], [x1, y, z1]],
+            None,
+        );
+        let start = Point3::new(r * fmath::sin(theta), y, -h);
+        let other = Point3::new(((r + h) * (r + h) - y * y).max(0.0).sqrt(), y, 0.0);
+        (blend, end, [start, other])
+    }
+
+    /// The pin's `a_chamfer_rib_at_a_shallow_transverse_crossing_certifies_cleanly` and
+    /// `a_round_rib_at_a_shallow_transverse_crossing_certifies_cleanly` (#24070): a chamfer and
+    /// a round on a cylinder meeting an end plane tangent to the cylinder (0 degrees) or across
+    /// it at a shallow angle. Every rib is built within the tolerance, its point on both
+    /// surfaces at their pcurves. A round within a thousandth of a radian of tangent is marched
+    /// from its tangent end (the knee halved where it is off); a chamfer's ends are never
+    /// tangent (its surface leaves the cylinder at 45 degrees), and wider angles are not, so
+    /// those are marched between their ends: the pin's quadratic section map for a chamfer
+    /// (contact order 1) has no counterpart here.
+    #[test]
+    fn ribs_at_a_shallow_transverse_crossing_are_built() {
+        let chamfers = [(0.45, 0.25, 1e-5), (0.45, 1.0, 1e-6)]
+            .map(|(r, h, tol)| (r, h, tol, false, &[0.0, 0.01, 0.05, 0.64, 2.0, 5.0][..]));
+        let rounds = [(0.45, 0.2, 1e-6), (12.5, 2.0, 1e-5)]
+            .map(|(r, h, tol)| (r, h, tol, true, &[0.0, 0.05, 0.64, 2.0][..]));
+        for (r, h, tol, round, angles) in chamfers.into_iter().chain(rounds) {
+            for &angle in angles {
+                let at = format!("r {r} h {h} round {round} angle {angle}");
+                let (blend, end, [p0, p1]) = transverse(r, h, angle, round);
+                let ends = [feet(&blend, &end, p0), feet(&blend, &end, p1)];
+                let m = rib(&blend, &end, ends, tol);
+                assert!(m.gap <= tol, "{at}: {:e}", m.gap);
+                // under a thousandth of a radian: from the tangent end
+                assert_eq!(m.tangent_end, round && angle < 0.06, "{at}");
+                let (lo, hi) = (m.over.min(), m.over.max());
+                for i in 0..=400 {
+                    let t = lo + (hi - lo) * f64::from(i) / 400.0;
+                    let q = m.curve.point(t);
+                    for (s, pc) in [&blend, &end].into_iter().zip(&m.on) {
+                        let off = (s.point(pc.point(t)) - q).length();
+                        assert!(off <= 2.0 * tol, "{at}: {off:e} at {t}");
+                    }
+                }
+            }
+        }
     }
 }

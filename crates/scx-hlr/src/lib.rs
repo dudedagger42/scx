@@ -32,6 +32,7 @@
 //!   direction alone.
 
 mod along;
+mod clip;
 mod contour;
 mod error;
 mod freeform;
@@ -47,6 +48,7 @@ pub use along::{
     AlongCrossings, AlongMeet, AlongOverlap, FaceLean, Lean, LeanUnknown, Projected, SweepRim,
     crossings_along, plane_projection, sweep_rim,
 };
+pub use clip::{BadClip, BadRanges, MAX_RANGES, Omissions, SilhouetteClip};
 pub use contour::{Branch, TorusContour};
 pub use error::{BadView, HlrError};
 pub use freeform::{Refusal, Refused, TracedSilhouette, trace_silhouettes};

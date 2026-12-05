@@ -42,7 +42,7 @@ fn curve(p: usize, knots: &[f64], pts: &[[f64; 2]]) -> NurbsCurve<2> {
 }
 
 fn run(trim: &NurbsCurve<2>, s: &Surface) -> Vec<Fault> {
-    faults(trim, s, &mut Budget::unlimited()).unwrap()
+    faults(trim, s, |_| true, &mut Budget::unlimited()).unwrap()
 }
 
 /// A polyline 0.8 along u, then 1e-5 along v, each over half the parameter: the second span
@@ -260,4 +260,60 @@ fn a_circle_trim_is_measured_on_its_surface() {
     assert!(unit.iter().any(|f| f.kind == TrimFault::Sharp), "{unit:?}");
     let got = run(&trim, &patch(sx, sy));
     assert!(got.iter().all(|f| f.kind != TrimFault::Sharp), "{got:?}");
+}
+
+/// The edge half of the pin's `wr_668_zero_speed_tangent_end_is_no_kink` and
+/// `wr_668_zero_speed_tangent_end_at_the_curve_end`: on a cylinder, the faces of the seam
+/// ruling's two uses (the wall twice) are tangent at its ends, those of a rim (the wall and
+/// a cap, at a right angle) are not. A trim ends at a tangent end only where it ends at the
+/// edge's end: one over the inner part of the edge's interval has no tangent end.
+#[test]
+fn a_stretch_needs_a_vertex_where_the_faces_are_tangent() {
+    use scx_brep::Document;
+    use scx_testkit::bodies::made::cylinder;
+
+    use super::{faces_tangent, tangent_end};
+
+    let doc = Document::default();
+    let frame = Frame::new(Point3::ORIGIN, Vec3::Z, Vec3::X).unwrap();
+    let body = cylinder(&frame, Length::from_mm(2.0), Length::from_mm(3.0), &doc)
+        .unwrap()
+        .body;
+    let mut seen = [0usize; 2];
+    for face in body.faces() {
+        for u in face.uses() {
+            let scx_brep::UseGeom::Pcurve { interval, .. } = u.geom() else {
+                continue;
+            };
+            let (lo, hi) = (interval.min(), interval.max());
+            let faces: Vec<_> = u.edge().uses().map(|o| o.face().id()).collect();
+            let seam = faces.iter().all(|&f| f == face.id());
+            seen[usize::from(seam)] += 1;
+            assert_eq!(faces_tangent(u, lo), seam);
+            assert_eq!(faces_tangent(u, hi), seam);
+            let on = |a: f64, b: f64| curve(1, &[a, a, b, b], &[[0.0, 0.0], [1.0, 1.0]]);
+            let ends = |c: &NurbsCurve<2>| [0, 1].map(|end| tangent_end(u, c, *interval, end));
+            assert_eq!(ends(&on(lo, hi)), [seam; 2]);
+            let inner = 0.25 * (hi - lo);
+            assert_eq!(ends(&on(lo + inner, hi)), [false, seam]);
+            assert_eq!(ends(&on(lo, hi - inner)), [seam, false]);
+        }
+    }
+    assert_eq!(seen, [4, 2], "two rims each used twice, the seam twice");
+}
+
+/// The curve half's consequence (the pin's `wr_668_zero_speed_tangent_end_is_no_kink`, "where
+/// the faces meet at an angle ... it still fails"): the zero-speed trim's radius below the
+/// tolerance at its start is passed over at a tangent end and reported at one that is not.
+#[test]
+fn a_zero_speed_end_off_a_tangent_vertex_is_sharp() {
+    let c = zero_speed_end_curve(false);
+    let s = patch(1.0, 1.0);
+    let at_tangent = faults(&c, &s, |_| true, &mut Budget::unlimited()).unwrap();
+    assert!(
+        at_tangent.iter().all(|f| f.kind != TrimFault::Sharp),
+        "{at_tangent:?}"
+    );
+    let off = faults(&c, &s, |_| false, &mut Budget::unlimited()).unwrap();
+    assert!(off.iter().any(|f| f.kind == TrimFault::Sharp), "{off:?}");
 }

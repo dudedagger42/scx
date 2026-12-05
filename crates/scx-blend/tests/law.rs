@@ -447,9 +447,59 @@ fn a_linear_rolling_ball_law_is_its_cone_and_a_curved_one_is_refused_by_name() {
     }
     let err = run(&block(), &[ask(&ball(&[1.0, 3.0, 2.0]), Section::Circle)]).unwrap_err();
     assert!(format!("{err:?}").contains("RollingBallLaw"), "{err:?}");
+    // a constant one is the cylinder of its radius (row PT200: a constant piece of a law
+    // with a corner)
     let r = 1.5;
     let m = made_face(ask(&ball(&[r, r]), Section::Circle));
-    m.holds(|_| CIRCLE * r * r, CIRCLE * 10.0 * r * r);
+    let Surface::Cylinder(c) = &m.surface else {
+        panic!("not a cylinder: {:?}", m.surface);
+    };
+    assert!((c.radius().mm() - r).abs() < 1e-12, "{c:?}");
+    // its axis runs along the edge (x) through the ball's centre (y, z) = (r, 10 - r), and
+    // its face's edges are its feet on the top (z = 10, y = r) and on the front (y = 0,
+    // z = 10 - r), each on the cylinder, and its two ends in the block's sides x = 0, 10
+    let (o, z) = (c.frame().origin(), *c.frame().z());
+    assert!(z.x.abs() > 1.0 - 1e-12, "{z:?}");
+    assert!(
+        (o.y - r).abs() < 1e-9 && (o.z - (10.0 - r)).abs() < 1e-9,
+        "{o:?}"
+    );
+    let face = m
+        .body
+        .faces()
+        .find(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .unwrap()
+        .id();
+    let mut feet = [0; 2];
+    for e in m.body.edges().filter(|e| e.fins().any(|f| f.face == face)) {
+        let EdgeShape::Curve { curve, interval } = e.shape() else {
+            panic!("a collapsed edge");
+        };
+        let ps: Vec<Point3> = (0..=8)
+            .map(|i| curve.point(interval.min() + interval.length() * f64::from(i) / 8.0))
+            .collect();
+        for q in &ps {
+            let off = Vec3::new(0.0, q.y - r, q.z - (10.0 - r)).length();
+            assert!(
+                (off - r).abs() < 1e-9,
+                "{q:?} off the cylinder by {}",
+                off - r
+            );
+        }
+        let all = |f: &dyn Fn(&Point3) -> bool| ps.iter().all(f);
+        if all(&|q| (q.z - 10.0).abs() < 1e-9 && (q.y - r).abs() < 1e-9) {
+            feet[0] += 1;
+        } else if all(&|q| q.y.abs() < 1e-9 && (q.z - (10.0 - r)).abs() < 1e-9) {
+            feet[1] += 1;
+        } else {
+            assert!(
+                all(&|q| q.x.abs() < 1e-9) || all(&|q| (q.x - 10.0).abs() < 1e-9),
+                "{ps:?}"
+            );
+        }
+    }
+    assert_eq!(feet, [1, 1]);
+    m.mass(CIRCLE * 10.0 * r * r);
 }
 
 #[test]
@@ -1122,7 +1172,7 @@ fn a_quadratic_bspline_law_rounds_each_span_and_removes_its_gauss_sum() {
 }
 
 #[test]
-fn a_rolling_ball_law_with_a_corner_is_refused_by_name_and_one_on_a_line_is_its_cone() {
+fn a_rolling_ball_law_with_a_corner_is_its_two_cones_and_one_on_a_line_is_its_cone() {
     let body = block();
     let (e, v0) = top_front(&body);
     let ball = |knots: &[f64], values: &[f64]| {
@@ -1136,15 +1186,50 @@ fn a_rolling_ball_law_with_a_corner_is_refused_by_name_and_one_on_a_line_is_its_
         size,
         section: Section::Circle,
     };
-    let err = run(
-        &body,
-        &[ask(ball(&[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]))],
-    )
-    .unwrap_err();
-    let SizeError::LawCornerRolling { at, .. } = size_cause(err) else {
-        panic!("not the corner's refusal");
-    };
-    assert!((at - 0.5).abs() < 1e-15);
+    // a corner at x = 5 (row PT200): where the law peaks, two pieces ending on their
+    // crossing; where it dips, on the corner ball's zone between their touch circles. A
+    // constant piece is a cylinder, its end the join the cone's corner takes. Every edge of
+    // them lies on the balls' union.
+    let along = (
+        Point3::new(0.0, 0.0, 10.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, -1.0),
+    );
+    for (values, zones) in [
+        ([1.0, 2.0, 1.0], 0),
+        ([2.0, 1.0, 2.0], 1),
+        ([1.0, 2.0, 2.0], 0),
+        ([2.0, 2.0, 1.0], 0),
+        ([1.0, 1.0, 2.0], 1),
+        ([2.0, 1.0, 1.0], 1),
+    ] {
+        let got = run(&body, &[ask(ball(&[0.0, 0.0, 0.5, 1.0, 1.0], &values))])
+            .unwrap_or_else(|err| panic!("{values:?}: {err}"));
+        let out = &got.done.body;
+        let pieces = [
+            [0.0, 5.0, values[0], values[1]],
+            [5.0, 10.0, values[1], values[2]],
+        ];
+        let mut kinds = (0, 0);
+        for f in out.faces() {
+            match f.surface() {
+                Surface::Sphere(_) => kinds.0 += 1,
+                Surface::Cone(_) | Surface::Cylinder(_) => kinds.1 += 1,
+                _ => continue,
+            }
+            for u in f.loops().flat_map(scx_brep::Loop::uses) {
+                let EdgeShape::Curve { curve, interval } = u.edge().shape() else {
+                    continue;
+                };
+                for i in 0..=16 {
+                    let t = interval.min() + interval.length() * f64::from(i) / 16.0;
+                    let off = off_balls(curve.point(t), along, &pieces);
+                    assert!(off.abs() <= 1e-9, "{values:?}: an edge {off} off the balls");
+                }
+            }
+        }
+        assert_eq!(kinds, (zones, 2), "{values:?}");
+    }
     // pieces on one line are the one line, r = 1 + x / 10: one piece, its one cone
     let (knots, values) = ([0.0, 0.0, 0.3, 1.0, 1.0], [1.0, 1.3, 2.0]);
     let v: Vec<Length> = values.iter().map(|&x| mm(x)).collect();
@@ -1443,47 +1528,100 @@ fn body_volume(body: &Brep) -> (f64, f64) {
     (est.value, est.error)
 }
 
+/// The least of `|x - c(s)| - r(s)` over each linear piece `[a, b]` of `pieces`, the balls of
+/// radius `r(s)` about `c(s) = start + d s + toward r(s)`: how far `x` stands outside their
+/// union. On a piece both terms are convex in `s`, so a golden-section search finds its least.
+/// The first and last pieces run on past the edge's ends, a fifth of its length or until
+/// their radius falls to a tenth, as the cones do to the end faces that cut them.
+fn off_balls(x: Point3, (start, d, toward): (Point3, Vec3, Vec3), pieces: &[[f64; 4]]) -> f64 {
+    let mut least = f64::INFINITY;
+    let length = pieces.last().map_or(0.0, |p| p[1]);
+    for (i, &[a, b, ra, rb]) in pieces.iter().enumerate() {
+        let slope = (rb - ra) / (b - a);
+        let r = |s: f64| ra + slope * (s - a);
+        let run = |r0: f64, down: bool| {
+            let fall = if down {
+                (r0 - 0.1) / slope.abs()
+            } else {
+                f64::INFINITY
+            };
+            (0.2 * length).min(fall)
+        };
+        let a = if i == 0 { a - run(ra, slope > 0.0) } else { a };
+        let b = if i + 1 == pieces.len() {
+            b + run(rb, slope < 0.0)
+        } else {
+            b
+        };
+        let g = |s: f64| (x - (start + d * s + toward * r(s))).length() - r(s);
+        let k = 0.5 * (5.0_f64.sqrt() - 1.0);
+        let (mut lo, mut hi) = (a, b);
+        while hi - lo > 1e-13 * (1.0 + b) {
+            let (p, q) = (hi - k * (hi - lo), lo + k * (hi - lo));
+            if g(p) < g(q) {
+                hi = q;
+            } else {
+                lo = p;
+            }
+        }
+        least = least.min(g(a)).min(g(b)).min(g(0.5 * (lo + hi)));
+    }
+    least
+}
+
 #[test]
 fn cornered_laws_on_a_slots_and_a_steps_edges_land_on_their_corners() {
     // pin #22016 (on #21179): a law with a middle value, one corner, on the edges a slot and a
     // step leave. Each piece is linear on a right-angled edge whose ends lie on faces square
     // to it, so the cross-section round changes the volume by `(1 - π/4)` times the pieces'
-    // `L (r0^2 + r0 r1 + r1^2) / 3`, less on a convex edge and more on a concave one. (The
-    // pin's own answers are its rolling ball's, refused here by name until the corner ball's
-    // zone and the pieces' crossing are built: row PT200, Open. Its removed or added volumes
-    // for the three laws, for that builder: edge of length 6, 2.900200, 0.744330, 2.883669;
-    // 19, 9.479435, 2.376334, 9.472978; 10, 4.942629, 1.247737, 4.931130.)
+    // `L (r0^2 + r0 r1 + r1^2) / 3`, less on a convex edge and more on a concave one.
+    //
+    // The rolling ball (row PT200) is the union of the balls: each piece its cone, the corner
+    // ball's zone between their touch circles where the radius dips there ([1, 0.5, 1]),
+    // their crossing where it peaks ([1, 2, 1]). Every edge of its cones and its zone lies on the
+    // balls' union (`off_balls`, from the law alone), and the volumes it removes or adds are
+    // the pin's for its rolling ball: edge of length 6, 2.900200, 0.744330, 2.883669; 19,
+    // 9.479435, 2.376334, 9.472978; 10, 4.942629, 1.247737, 4.931130.
     let body = slot_and_step();
     let (whole, _) = body_volume(&body);
     assert!(
         (whole - 19.0 * (900.0 - 30.0 - 50.0)).abs() < 1e-6,
         "{whole}"
     );
-    // (a point on the edge, its start, its length, removed (+1) or added (-1))
+    // (a point on the edge, its start, its length, removed (+1) or added (-1), the way from
+    // the edge to the balls' centres per unit of radius, the pin's three rolling volumes)
     let edges = [
         (
             Point3::new(-5.0, -9.5, 15.0),
             Point3::new(-5.0, -9.5, 12.0),
             6.0,
             1.0,
+            Vec3::new(-1.0, 1.0, 0.0),
+            [2.900200, 0.744330, 2.883669],
         ),
         (
             Point3::new(-5.0, 0.0, 12.0),
             Point3::new(-5.0, -9.5, 12.0),
             19.0,
             -1.0,
+            Vec3::new(1.0, 0.0, 1.0),
+            [9.479435, 2.376334, 9.472978],
         ),
         (
             Point3::new(-5.0, 0.0, 20.0),
             Point3::new(-5.0, -9.5, 20.0),
             19.0,
             -1.0,
+            Vec3::new(1.0, 0.0, 1.0),
+            [9.479435, 2.376334, 9.472978],
         ),
         (
             Point3::new(-5.0, -9.5, 25.0),
             Point3::new(-5.0, -9.5, 20.0),
             10.0,
             1.0,
+            Vec3::new(-1.0, 1.0, 0.0),
+            [4.942629, 1.247737, 4.931130],
         ),
     ];
     // the pin's laws: degree 1, knots [0, 0, c, 1, 1]
@@ -1493,9 +1631,10 @@ fn cornered_laws_on_a_slots_and_a_steps_edges_land_on_their_corners() {
         (0.3, [1.0, 2.0, 1.0]),
     ];
     let lin = |l: f64, a: f64, b: f64| CIRCLE * l * (a * a + a * b + b * b) / 3.0;
-    for (on, start, length, sign) in edges {
+    for (on, start, length, sign, toward, pin) in edges {
         let (e, from) = edge_through(&body, on, start);
-        for (c, values) in laws {
+        let d = (on - start) * (1.0 / (on - start).length());
+        for ((c, values), pin) in laws.into_iter().zip(pin) {
             let knots = [0.0, 0.0, c, 1.0, 1.0];
             let v: Vec<Length> = values.iter().map(|&x| mm(x)).collect();
             let at = |round| {
@@ -1517,8 +1656,43 @@ fn cornered_laws_on_a_slots_and_a_steps_edges_land_on_their_corners() {
                 (after - want).abs() <= error + 1e-6,
                 "{on:?} law {c} {values:?}: volume {after} +- {error}, want {want}"
             );
-            let err = run(&body, &[at(LawRound::RollingBall)]).unwrap_err();
-            assert_eq!(size_cause(err).name(), "size_law_corner_rolling");
+            let got = run(&body, &[at(LawRound::RollingBall)])
+                .unwrap_or_else(|err| panic!("rolling {on:?} law {c} {values:?}: {err}"));
+            let out = &got.done.body;
+            let (after, error) = body_volume(out);
+            let changed = sign * (whole - after);
+            assert!(
+                (changed - pin).abs() <= error + 1e-6,
+                "rolling {on:?} law {c} {values:?}: changed {changed} +- {error}, pin {pin}"
+            );
+            let pieces = [
+                [0.0, c * length, values[0], values[1]],
+                [c * length, length, values[1], values[2]],
+            ];
+            let mut zones = 0;
+            for f in out.faces() {
+                match f.surface() {
+                    Surface::Sphere(_) => zones += 1,
+                    Surface::Cone(_) => {}
+                    _ => continue,
+                }
+                for u in f.loops().flat_map(scx_brep::Loop::uses) {
+                    let EdgeShape::Curve { curve, interval } = u.edge().shape() else {
+                        continue;
+                    };
+                    for i in 0..=16 {
+                        let t = interval.min() + interval.length() * f64::from(i) / 16.0;
+                        let off = off_balls(curve.point(t), (start, d, toward), &pieces);
+                        assert!(
+                            off.abs() <= 1e-9,
+                            "rolling {on:?} law {c} {values:?}: an edge {off} off the balls"
+                        );
+                    }
+                }
+            }
+            // a radius dip's touch circles lie apart (the zone between them), a peak's cross
+            let dip = values[1] < values[0];
+            assert_eq!(zones, usize::from(dip), "{on:?} law {c} {values:?}");
         }
     }
 }

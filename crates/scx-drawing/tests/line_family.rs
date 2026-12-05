@@ -786,3 +786,55 @@ fn a_dot_region_is_one_circle_of_half_the_pen_width() {
     let marks = run(&f, &r).unwrap();
     assert_marks(&marks, &[[9.875, 20.0, 10.125, 20.0]], &[], 0.0);
 }
+
+/// Pin `a_hatch_line_through_a_stepped_bore_corner_orders_its_contacts_exactly` (#23449,
+/// #23528): a bore's stepped wall as a drawing view hands it to the hatcher, its coordinates
+/// a few ulps off the nominal ones. A 135-degree hatch line passes the corner at (10, -10) by
+/// a few ulps and crosses both of its edges inside overlapping enclosures; the sweep orders
+/// them by the exact predicate, and the marks are the nominal wall's.
+#[test]
+fn a_hatch_line_through_a_stepped_bore_corner_orders_its_contacts_exactly() {
+    let wall = |nominal: bool| {
+        let y = |v: f64, drawn: f64| if nominal { v } else { drawn };
+        let pts = [
+            (14.0, y(20.0, 20.000_000_000_000_004)),
+            (4.0, y(20.0, 20.000_000_000_000_004)),
+            (4.0, y(15.0, 15.000_000_000_000_004)),
+            (5.0, y(15.0, 15.000_000_000_000_004)),
+            (5.0, y(10.0, 10.000_000_000_000_004)),
+            (6.0, y(10.0, 10.000_000_000_000_004)),
+            (6.0, y(5.0, 5.000_000_000_000_004)),
+            (7.0, y(5.0, 5.000_000_000_000_004)),
+            (7.0, y(0.0, 3.552_713_678_800_501e-15)),
+            (8.0, y(0.0, 3.552_713_678_800_501e-15)),
+            (8.0, y(-5.0, -4.999_999_999_999_996)),
+            (9.0, y(-5.0, -4.999_999_999_999_996)),
+            (9.0, -10.0),
+            (10.0, y(-10.0, -9.999_999_999_999_996)),
+            (10.0, y(-15.0, -14.999_999_999_999_996)),
+            (11.0, y(-15.0, -14.999_999_999_999_996)),
+            (11.0, y(-20.0, -19.999_999_999_999_996)),
+            (14.0, y(-20.0, -19.999_999_999_999_996)),
+        ];
+        let n = pts.len();
+        let segs = (0..n)
+            .map(|i| {
+                let (a, b) = (pts[i], pts[(i + 1) % n]);
+                Segment::line(p(a.0, a.1), p(b.0, b.1))
+            })
+            .collect();
+        with_holes(segs, vec![])
+    };
+    let family = LineFamily::new(2.356_194_490_192_345, p(0.0, 0.0), 0.0, 1.5, &[]).unwrap();
+    let nominal = run(std::slice::from_ref(&family), &wall(true)).unwrap();
+    assert!(!nominal.is_empty());
+    let lines: Vec<[f64; 4]> = nominal
+        .iter()
+        .map(|m| match *m {
+            Mark::Line { a, b } => [a.x, a.y, b.x, b.y],
+            Mark::Dot { .. } => panic!("a continuous family must not produce dots"),
+        })
+        .collect();
+    let drawn = run(std::slice::from_ref(&family), &wall(false)).unwrap();
+    assert_marks(&drawn, &lines, &[], 1e-9);
+}

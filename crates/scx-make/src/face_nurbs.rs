@@ -9,10 +9,11 @@
 //! and the exact pcurve writer, which has no closed form on a NURBS surface, is not asked.
 //!
 //! What is not made stays typed [`Unsupported`]: a segment that is not along `u` or `v`
-//! waits on a curve-on-surface kind (step 5), and a boundary that meets itself (a seam of a
-//! closed surface in both directions) is [`Unsupported::NurbsFace`], since its edges would need
-//! merging. A surface closed in one parameter alone (a tube) over its whole domain is made with one seam
-//! edge used twice, as a cylinder's face is. A side
+//! waits on a curve-on-surface kind (step 5), and a boundary that meets itself other than
+//! as a whole closed surface's is [`Unsupported::NurbsFace`], since its edges would need
+//! merging. A surface closed in one parameter (a tube) over its whole domain is made with one
+//! seam edge used twice, as a cylinder's face is, its ends rings or poles (a cone's apex, a
+//! sphere's); closed in both (a torus), with its two seam edges each used twice. A side
 //! the surface collapses to a point (a pole, as a cone's apex or a dome's) is accepted: its
 //! two ends are one vertex and the edge between them is collapsed.
 
@@ -119,8 +120,12 @@ pub(crate) fn nurbs_face(
 /// The sheet of the whole domain of a surface closed in one parameter (a tube: the iso-curves
 /// at the two ends of that parameter are one curve), as a cylinder's face is made: one seam
 /// edge used twice, and the two ends of the other parameter each one closed edge round the
-/// tube. `None` when the bound is not the whole domain, the surface is closed in neither
-/// parameter or in both, or a side is a pole (the generic path then decides).
+/// tube, or a collapsed edge at a pole (a cone's apex, a sphere's poles: the seam runs from
+/// pole to pole). Closed in both parameters (a torus), the two ends of the other parameter
+/// are one closed edge too, used twice, and the face has one vertex (the pin's
+/// `CreateFaceFromSurface` shares coincident sides and drops degenerate ones). `None` when
+/// the bound is not the whole domain or the surface is closed in neither parameter (the
+/// generic path then decides).
 fn seamed(
     surface: &Surface,
     n: &NurbsSurface<3>,
@@ -159,9 +164,10 @@ fn seamed(
     // within the zone, proved; `v` closed likewise.
     let u_closed = closure::ends_within(n, ParamAxis::U, zone);
     let v_closed = closure::ends_within(n, ParamAxis::V, zone);
-    if u_closed == v_closed {
+    if !(u_closed || v_closed) {
         return Ok(None);
     }
+    let both = u_closed && v_closed;
     // `along` runs round the tube (the closed parameter) and `across` from end to end of it.
     let (closing, around, across) = if u_closed {
         (ParamAxis::U, ui, vi)
@@ -175,20 +181,28 @@ fn seamed(
             Point2::new(s, t)
         }
     };
-    for s in [across.min(), across.max()] {
-        if is_pole(n, uv(around.min(), s), uv(around.max(), s), zone)? {
-            return Ok(None);
+    // A pole at an end of `across` (none where both parameters close: the ends are one ring).
+    let pole_at = |s: f64| {
+        if both {
+            Ok(false)
+        } else {
+            is_pole(n, uv(around.min(), s), uv(around.max(), s), zone)
         }
-    }
+    };
+    let poles = [pole_at(across.min())?, pole_at(across.max())?];
     let other = if u_closed { ParamAxis::V } else { ParamAxis::U };
     let mut draft = Draft::new();
     let shell = draft.add_shell(ShellRecord::new(RegionId::OUTSIDE))?;
     let low = draft.add_vertex(VertexRecord::new(
         surface.point(uv(around.min(), across.min())),
     ))?;
-    let high = draft.add_vertex(VertexRecord::new(
-        surface.point(uv(around.min(), across.max())),
-    ))?;
+    let high = if both {
+        low
+    } else {
+        draft.add_vertex(VertexRecord::new(
+            surface.point(uv(around.min(), across.max())),
+        ))?
+    };
     let defect = |e| MakeError::Defect(Defect::Curve(e));
     let interval =
         |lo: f64, hi: f64| Extent1d::new(lo, hi).ok_or(MakeError::Defect(Defect::Interval));
@@ -202,22 +216,21 @@ fn seamed(
             ends,
         ))?)
     };
-    // The rings round the tube at the two ends of `across`, the seam across it at the start of
-    // `around`.
-    let round_low = nurbs_edge(
-        &mut draft,
-        other,
-        across.min(),
-        [around.min(), around.max()],
-        [low, low],
-    )?;
-    let round_high = nurbs_edge(
-        &mut draft,
-        other,
-        across.max(),
-        [around.min(), around.max()],
-        [high, high],
-    )?;
+    // The rings round the tube at the two ends of `across` (one ring where both close, a
+    // collapsed edge at a pole), the seam across it at the start of `around`.
+    let ring = |draft: &mut Draft, s: f64, at: VertexId, pole: bool| {
+        if pole {
+            Ok(draft.add_edge(EdgeGeom::new(EdgeShape::Collapsed, [at, at]))?)
+        } else {
+            nurbs_edge(draft, other, s, [around.min(), around.max()], [at, at])
+        }
+    };
+    let round_low = ring(&mut draft, across.min(), low, poles[0])?;
+    let round_high = if both {
+        round_low
+    } else {
+        ring(&mut draft, across.max(), high, poles[1])?
+    };
     let seam = nurbs_edge(
         &mut draft,
         closing,
@@ -259,19 +272,36 @@ fn seamed(
     // Counter-clockwise in uv. For `u` closed: along the low ring, up the seam at `u = hi`, back
     // along the high ring, down the seam at `u = lo`. For `v` closed the roles of the axes swap:
     // the seam is the bottom and the rings are the sides.
+    // A ring's use, or a pole's: the collapsed edge's pcurve is the side of the box the loop
+    // runs along there, start to end on the unit interval (as the generic path writes it).
+    let unit = interval(0.0, 1.0)?;
+    let ring_use = |edge, sense, s: f64, pole: bool| {
+        if !pole {
+            return Ok::<_, MakeError>(pcurve(edge, sense, line_round(s)?, ia));
+        }
+        let (a, b) = (uv(around.min(), s), uv(around.max(), s));
+        let (start, end) = if sense == Sense::Forward {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let line = Line2::new(start, end - start).map_err(defect)?;
+        Ok(pcurve(edge, Sense::Forward, line, unit))
+    };
+    let [low_pole, high_pole] = poles;
     let uses = if u_closed {
         vec![
-            pcurve(round_low, Sense::Forward, line_round(across.min())?, ia),
+            ring_use(round_low, Sense::Forward, across.min(), low_pole)?,
             pcurve(seam, Sense::Forward, line_across(around.max())?, ic),
-            pcurve(round_high, Sense::Reversed, line_round(across.max())?, ia),
+            ring_use(round_high, Sense::Reversed, across.max(), high_pole)?,
             pcurve(seam, Sense::Reversed, line_across(around.min())?, ic),
         ]
     } else {
         vec![
             pcurve(seam, Sense::Forward, line_across(around.min())?, ic),
-            pcurve(round_high, Sense::Forward, line_round(across.max())?, ia),
+            ring_use(round_high, Sense::Forward, across.max(), high_pole)?,
             pcurve(seam, Sense::Reversed, line_across(around.max())?, ic),
-            pcurve(round_low, Sense::Reversed, line_round(across.min())?, ia),
+            ring_use(round_low, Sense::Reversed, across.min(), low_pole)?,
         ]
     };
     let face = draft.add_face(FaceRecord::new(

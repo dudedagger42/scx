@@ -29,6 +29,7 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Vec3;
 use scx_nurbs::Approach;
+use scx_nurbs_surface::Boundary;
 use scx_surface::blend::{NetError, OffsetBlendError, StationCache};
 use scx_surface::{
     BlendSurface, Collapse, Cone, Definition, Offset, OffsetError, Procedural, ProceduralError,
@@ -410,29 +411,68 @@ fn defined(
     let over = over
         .and_then(|b| clamped(b, &surface.domain()))
         .ok_or(OffsetSurfaceError::NoBox)?;
+    // At a pole the surface has no normal of its own, and where rounding leaves it one it is
+    // noise: a net over its pole is asked as a revolution before any fit.
+    let pole = reaches_a_pole(surface, over);
+    if pole && let Some(made) = revolved(surface, d, aim, budget, stop)? {
+        return Ok(made);
+    }
     match surface.offset(d, over, aim, budget, stop) {
         Ok((made, map)) => Ok(SurfaceOffset::new(made, map, Route::Defined)),
-        // No normal at a pole: a revolution's offset is its offset meridian's revolution,
-        // whose normal at the pole is the meridian's (research 74 §104, `CO22`).
-        Err(e @ OffsetError::Definition(ProceduralError::NoNormal { .. })) => {
-            match offset_revolved(surface, d.mm(), aim, budget, stop) {
-                Ok(Some(o)) => Ok(SurfaceOffset::new(
-                    o.surface,
-                    UvMap::IDENTITY,
-                    Route::Revolved,
-                )),
-                Err(RevolvedError::Fold { at, radius }) => Err(OffsetSurfaceError::Collapses {
-                    part: Part::Fold {
-                        at: Point2::new(0.0, at),
-                    },
-                    radius: radius - d.mm().abs(),
-                    at: radius.copysign(d.mm()),
-                }),
-                Err(RevolvedError::Stopped) => Err(OffsetSurfaceError::Stopped),
-                Ok(None) | Err(_) => Err(from_surface(e, d.mm())),
-            }
+        Err(e @ OffsetError::Definition(ProceduralError::NoNormal { .. })) if !pole => {
+            revolved(surface, d, aim, budget, stop)?.ok_or_else(|| from_surface(e, d.mm()))
         }
         Err(e) => Err(from_surface(e, d.mm())),
+    }
+}
+
+/// Whether `over` reaches a side of a net that is one point.
+fn reaches_a_pole(surface: &Surface, over: Extent2d) -> bool {
+    let d = surface.domain();
+    let ends = |p: ParamDomain| match p {
+        ParamDomain::Bounded(e) => (e.min(), e.max()),
+        _ => (f64::NEG_INFINITY, f64::INFINITY),
+    };
+    let ((u0, u1), (v0, v1)) = (ends(d.u), ends(d.v));
+    [
+        (Boundary::UMin, over.x_min() <= u0),
+        (Boundary::UMax, over.x_max() >= u1),
+        (Boundary::VMin, over.y_min() <= v0),
+        (Boundary::VMax, over.y_max() >= v1),
+    ]
+    .into_iter()
+    .any(|(side, reached)| reached && surface.collapsed_side(side))
+}
+
+/// A revolution's offset as its offset meridian's revolution, whose normal at a pole is the
+/// meridian's (research 74 §104, `CO22`); `None` where `surface` is no revolution this offsets.
+fn revolved(
+    surface: &Surface,
+    d: Length,
+    aim: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<SurfaceOffset>, OffsetSurfaceError> {
+    match offset_revolved(surface, d.mm(), aim, budget, stop) {
+        Ok(Some(o)) => Ok(Some(SurfaceOffset::new(
+            o.surface,
+            UvMap::IDENTITY,
+            Route::Revolved,
+        ))),
+        Err(RevolvedError::Fold { at, radius }) => Err(OffsetSurfaceError::Collapses {
+            part: Part::Fold {
+                at: Point2::new(0.0, at),
+            },
+            radius: radius - d.mm().abs(),
+            at: radius.copysign(d.mm()),
+        }),
+        Err(RevolvedError::Collapses { radius }) => Err(OffsetSurfaceError::Collapses {
+            part: Part::Everywhere,
+            radius: radius - d.mm().abs(),
+            at: radius.copysign(d.mm()),
+        }),
+        Err(RevolvedError::Stopped) => Err(OffsetSurfaceError::Stopped),
+        Ok(None) | Err(_) => Ok(None),
     }
 }
 

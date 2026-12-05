@@ -43,11 +43,12 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Vec3;
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
-use scx_nurbs_surface::{About, NurbsSurface, ParamAxis};
+use scx_nurbs_surface::{About, EnclosureCause, NurbsSurface, NurbsSurfaceError, ParamAxis};
 use scx_surface::Surface;
 
 use super::net::up;
 use super::traced::{Branch, Certificate, CurveBound, End, Ends, OnSurface, Rim, Traced};
+use super::zeros::{WEIGHT_SPLITS, weight_halves};
 use crate::error::SsiError;
 
 /// The most box pairs the proof tests before it gives up and leaves the pair to the survey.
@@ -337,20 +338,7 @@ impl<'s> Shared<'s> {
             .max(d.x_max().abs())
             .max(d.y_min().abs())
             .max(d.y_max().abs());
-        let jet = self
-            .a
-            .partials_over::<1>(
-                [
-                    Ivl::new(d.x_min(), d.x_max()),
-                    Ivl::new(d.y_min(), d.y_max()),
-                ],
-                0,
-                About::Middle,
-            )
-            .ok()?;
-        let norm = |v: [Ivl; 3]| Vec3::new(v[0], v[1], v[2]).norm().hi;
-        let slope = norm(jet.get(1, 0)?) + norm(jet.get(0, 1)?);
-        let round = up(gamma(64) * (reach + slope * span));
+        let round = up(gamma(64) * (reach + slope(self.a, &d)? * span));
         let on_a = OnSurface::Within(Length::from_mm(round));
         let on_b = OnSurface::Within(Length::from_mm(up(self.e + round)));
         let dist = Length::from_mm(up(delta + self.e + round));
@@ -367,32 +355,19 @@ impl<'s> Shared<'s> {
                 continue;
             }
             let kv = curve.knot_vector().clone();
-            let (deg, k) = (kv.degree(), kv.knots());
             let at = |g: f64| match axis {
-                ParamAxis::U => [t, g],
-                ParamAxis::V => [g, t],
+                ParamAxis::U => Point2::new(t, g),
+                ParamAxis::V => Point2::new(g, t),
             };
-            let pts: Vec<[f64; 2]> = (0..kv.point_count())
-                .map(|j| {
-                    let g = k.get(j + 1..=j + deg).map_or(0.0, |w| {
-                        w.iter().sum::<f64>() / f64::from(u32::try_from(deg).unwrap_or(1))
-                    });
-                    at(g)
-                })
-                .collect();
-            let pcurve = NurbsCurve::new(kv, pts, None).ok()?;
+            let pcurve = line_on(&kv, at)?;
             let (mut curve, mut pcurve) = (curve, pcurve);
             // Along `n_a x n_b` in the caller's order, at the middle of the rim.
             let (lo, hi) = curve.knot_vector().ends();
             let mid = 0.5 * (lo + hi);
             let step = 1.0e-3 * (hi - lo);
-            let uv = |g: f64| {
-                let [x, y] = at(g);
-                Point2::new(x, y)
-            };
-            let tangent = s[0].point(uv(mid + step)) - s[0].point(uv(mid - step));
+            let tangent = s[0].point(at(mid + step)) - s[0].point(at(mid - step));
             let side = [Approach::Above; 2];
-            if let (Some(na), Some(nb)) = (s[0].normal(uv(mid), side), s[1].normal(uv(mid), side)) {
+            if let (Some(na), Some(nb)) = (s[0].normal(at(mid), side), s[1].normal(at(mid), side)) {
                 let along = tangent.dot(na.as_vec().cross(nb.as_vec()));
                 if (along < 0.0) != swap {
                     curve = curve.reversed();
@@ -415,6 +390,61 @@ impl<'s> Shared<'s> {
         }
         Some(out)
     }
+}
+
+/// An upper bound on the sum of the lengths of `n`'s two partials over `d`.
+///
+/// A rational surface whose weights the enclosure cannot prove positive over the whole box is
+/// bisected as [`derivative_bounds`](super::zeros::derivative_bounds) bisects it, and the
+/// halves' bounds joined.
+pub(super) fn slope(n: &NurbsSurface<3>, d: &Extent2d) -> Option<f64> {
+    let whole = [
+        Ivl::new(d.x_min(), d.x_max()),
+        Ivl::new(d.y_min(), d.y_max()),
+    ];
+    let [u, v] = partial_norms(n, whole, whole, WEIGHT_SPLITS)?;
+    Some(u + v)
+}
+
+/// The lengths of `n`'s two partials over `b`, upper bounds, halving `b` `depth` times at most
+/// where its weights are not proved positive ([`slope`]).
+fn partial_norms(
+    n: &NurbsSurface<3>,
+    b: [Ivl; 2],
+    whole: [Ivl; 2],
+    depth: u32,
+) -> Option<[f64; 2]> {
+    match n.partials_over::<1>(b, 0, About::Middle) {
+        Ok(jet) => {
+            let norm = |v: [Ivl; 3]| Vec3::new(v[0], v[1], v[2]).norm().hi;
+            Some([norm(jet.get(1, 0)?), norm(jet.get(0, 1)?)])
+        }
+        Err(NurbsSurfaceError::Enclosure(EnclosureCause::WeightsNotPositive { .. }))
+            if depth > 0 =>
+        {
+            let [h0, h1] = weight_halves(b, whole);
+            let [au, av] = partial_norms(n, h0, whole, depth - 1)?;
+            let [bu, bv] = partial_norms(n, h1, whole, depth - 1)?;
+            Some([au.max(bu), av.max(bv)])
+        }
+        Err(_) => None,
+    }
+}
+
+/// The straight pcurve `at`, linear in its parameter, as a B-spline on the knots `kv`: its
+/// control points are its values at the knots' averages, so the two are equal to rounding.
+pub(super) fn line_on(kv: &KnotVector, at: impl Fn(f64) -> Point2) -> Option<NurbsCurve<2>> {
+    let (deg, k) = (kv.degree(), kv.knots());
+    let points = (0..kv.point_count())
+        .map(|j| {
+            let g = k.get(j + 1..=j + deg).map_or(0.0, |w| {
+                w.iter().sum::<f64>() / f64::from(u32::try_from(deg).unwrap_or(1))
+            });
+            let p = at(g);
+            [p.x, p.y]
+        })
+        .collect();
+    NurbsCurve::new(kv.clone(), points, None).ok()
 }
 
 /// For a clamped knot vector, `ρ` (rounded up, at least `x` times the longer end span) and

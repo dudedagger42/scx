@@ -108,7 +108,8 @@ pub enum EmbossCause {
     NoWall,
     /// Several walls touch the sketch plane and the profiles reach them; a pick names one.
     AmbiguousWall,
-    /// A partial wall that is not a rectangle in angle and height.
+    /// A partial wall whose boundary is not read: an edge neither along the axis, round it,
+    /// nor a plane's cut across it, a pole, or a boundary winding round the axis.
     WallShape,
     /// A profile (from 1) reaches the wall's seam, its side or its ends: the pin's strip
     /// across a tangent plane (`emboss/{chain, flat, strip}`) is not built.

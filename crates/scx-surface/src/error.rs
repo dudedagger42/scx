@@ -23,7 +23,8 @@ use core::fmt;
 
 use scx_num::budget::{Exhausted, Stopped};
 use scx_num::error::ErrorKind;
-use scx_nurbs_surface::{CollapseCause, NurbsSurfaceError, ParamAxis};
+use scx_nurbs::arc_length::ArcLengthError;
+use scx_nurbs_surface::{AcrossError, CollapseCause, NurbsSurfaceError, ParamAxis};
 
 use crate::procedural::ProceduralError;
 
@@ -75,6 +76,15 @@ pub enum SurfaceError {
         /// The minor radius.
         minor: f64,
     },
+    /// A side point that tells neither part of a spindle torus
+    /// ([`SpindlePart::at`](crate::SpindlePart::at)): as near the one tube circle as the
+    /// other (an apex, or any point when the two parts are one sphere), or not finite.
+    SideAmbiguous {
+        /// Its distance from the torus meridian's own tube circle.
+        own: f64,
+        /// Its distance from the tube circle across the axis.
+        other: f64,
+    },
     /// An extent that is a single value along `axis` (`restrict`, `to_nurbs`): no surface
     /// has an empty domain.
     EmptyExtent {
@@ -119,6 +129,13 @@ pub enum SurfaceError {
         /// The kind.
         kind: &'static str,
     },
+    /// A seam move (`Surface::seam_moved`) of a kind whose seam is not moved here: an
+    /// analytic kind (turned about its axis by its own rules) or a procedural kind other
+    /// than an extrusion.
+    SeamNotMovable {
+        /// The kind.
+        kind: &'static str,
+    },
     /// Building, splitting or editing a NURBS surface failed (`to_nurbs`, `restrict`): a
     /// context frame over the `scx-nurbs-surface` error, whose kind it has. From finite
     /// sizes and extents `to_nurbs` reaches it only on overflow (sizes near the largest
@@ -148,6 +165,50 @@ pub enum SurfaceError {
     Exhausted(Exhausted),
     /// The caller stopped an iterating call.
     Stopped,
+    /// The length across a side, measured for an extension by a distance
+    /// ([`extend_by_distance`](crate::extend_by_distance)), could not be enclosed to its stop
+    /// (the pin's `ExtendRefusal::NotExact`): the arc length's cause.
+    Across(ArcLengthError),
+    /// The length across a side, measured for an extension by a distance past a mirror or a
+    /// ruled span ([`NurbsSurface::length_across_side`](scx_nurbs_surface::NurbsSurface::length_across_side)),
+    /// has no enclosure: its cause.
+    AcrossSide(AcrossError),
+    /// An extension by a distance did not reach it: the length across stayed short of
+    /// `distance` after the pin's 60 doublings of the extension (its `NotConverged`), or
+    /// the iso curve across has no length past the side.
+    NotReached {
+        /// The distance asked.
+        distance: f64,
+    },
+    /// A mirror or ruled extension by a distance asked past a side of the face box that is
+    /// not the end of the NURBS net (the pin's "the side is not the end of the surface's
+    /// B-spline form").
+    SideNotAtFormEnd {
+        /// The side's parameter in the face box.
+        at: f64,
+        /// The net's end there.
+        end: f64,
+    },
+    /// An extension by a distance the side's least step is already proved past: no extension
+    /// the side's knot can carry is that short (the pin answers none, the side left as it is).
+    BelowLeastStep {
+        /// The distance asked.
+        distance: f64,
+    },
+    /// A weight of the extension would not be positive within the distance asked (the pin's
+    /// `ExtendRefusal::WeightVanishes`): `workable`, where found, is a distance whose
+    /// extension has every weight positive and is met.
+    WeightVanishes {
+        /// A distance that works.
+        workable: Option<f64>,
+    },
+    /// The length across the side at the distance could not be measured to the stop, or no
+    /// extension of the form reaches it (the pin's `ExtendRefusal::NotExact`): `workable`,
+    /// where found, is the longest distance found that is met.
+    NotExact {
+        /// A distance that works.
+        workable: Option<f64>,
+    },
     /// A NURBS surface's inversion went wrong inside: a bug, not the input's fault.
     Defect {
         /// What went wrong.
@@ -171,16 +232,25 @@ impl SurfaceError {
             Self::SelfIntersecting { .. }
             | Self::NotSimilar
             | Self::NotExtendable { .. }
+            | Self::SeamNotMovable { .. }
             | Self::NurbsIntersection
             | Self::Undecided { .. } => ErrorKind::Unsupported,
             Self::EmptyExtent { .. }
+            | Self::SideAmbiguous { .. }
             | Self::OutsideDomain { .. }
             | Self::OffRail { .. }
             | Self::MapNotFinite
-            | Self::MapFlattens => ErrorKind::Refused,
+            | Self::MapFlattens
+            | Self::NotReached { .. }
+            | Self::SideNotAtFormEnd { .. }
+            | Self::BelowLeastStep { .. }
+            | Self::WeightVanishes { .. }
+            | Self::NotExact { .. } => ErrorKind::Refused,
             Self::Nurbs(e) => e.kind(),
             Self::Collapse(c) => c.kind(),
             Self::Procedural(e) => e.kind(),
+            Self::Across(e) => e.kind(),
+            Self::AcrossSide(e) => e.kind(),
             Self::Exhausted(_) => ErrorKind::Exhausted,
             Self::Stopped => ErrorKind::Cancelled,
             Self::Defect { .. } => ErrorKind::Defect,
@@ -195,6 +265,7 @@ impl SurfaceError {
             Self::Degenerate { .. } => "size_degenerate",
             Self::Negative { .. } => "size_negative",
             Self::SelfIntersecting { .. } => "torus_self_intersecting",
+            Self::SideAmbiguous { .. } => "spindle_side_ambiguous",
             Self::EmptyExtent { .. } => "extent_empty",
             Self::OutsideDomain { .. } => "extent_outside_domain",
             Self::OffRail { .. } => "node_off_rail",
@@ -202,11 +273,19 @@ impl SurfaceError {
             Self::MapFlattens => "map_flattens",
             Self::NotSimilar => "map_not_similar",
             Self::NotExtendable { .. } => "extension_unbuilt",
+            Self::SeamNotMovable { .. } => "seam_move_unbuilt",
+            Self::SideNotAtFormEnd { .. } => "extension_side_not_net_end",
+            Self::BelowLeastStep { .. } => "extension_below_least_step",
+            Self::WeightVanishes { .. } => "extension_weight_vanishes",
+            Self::NotExact { .. } => "extension_not_exact",
             Self::Nurbs(_) => "nurbs_failed",
             Self::Collapse(_) => "pole_test_refused",
             Self::Procedural(_) => "procedural_failed",
             Self::NurbsIntersection => "nurbs_intersection_unbuilt",
             Self::Undecided { .. } => "intersection_undecided",
+            Self::Across(e) => e.name(),
+            Self::AcrossSide(e) => e.name(),
+            Self::NotReached { .. } => "extension_not_reached",
             Self::Exhausted(e) => e.name(),
             Self::Stopped => Stopped.name(),
             Self::Defect { .. } => "inversion_defect",
@@ -238,6 +317,11 @@ impl fmt::Display for SurfaceError {
                 "a torus with minor radius {minor} not below its major radius {major} \
                  intersects itself"
             ),
+            Self::SideAmbiguous { own, other } => write!(
+                f,
+                "the side point is {own} from one tube circle and {other} from the other, \
+                 so it picks neither part of the spindle torus"
+            ),
             Self::EmptyExtent { axis, at } => {
                 write!(f, "the extent is the single value {at} along {axis}")
             }
@@ -254,6 +338,7 @@ impl fmt::Display for SurfaceError {
             Self::NotExtendable { axis, kind } => {
                 write!(f, "extending a {kind} along {axis} is not built yet")
             }
+            Self::SeamNotMovable { kind } => write!(f, "moving a {kind}'s seam is not built"),
             Self::Nurbs(_) => f.write_str("the NURBS surface could not be built or edited"),
             Self::Collapse(c) => write!(f, "the pole test refused: {c}"),
             Self::Procedural(_) => f.write_str("the procedural surface could not be built"),
@@ -264,10 +349,39 @@ impl fmt::Display for SurfaceError {
                 f,
                 "the curve-surface intersection could not be decided near t = {t}"
             ),
+            Self::Across(e) => write!(f, "the length across the side is not enclosed: {e}"),
+            Self::AcrossSide(e) => write!(f, "the length across the side is not enclosed: {e}"),
+            Self::NotReached { distance } => {
+                write!(f, "the extension does not reach {distance} across the side")
+            }
+            Self::SideNotAtFormEnd { at, end } => write!(
+                f,
+                "the side at {at} is not the end {end} of the NURBS net, as a mirror needs"
+            ),
+            Self::BelowLeastStep { distance } => write!(
+                f,
+                "{distance} is shorter than the least extension the side's knot can carry"
+            ),
+            Self::WeightVanishes { workable } => {
+                f.write_str("a weight of the extension would not be positive")?;
+                named(f, workable)
+            }
+            Self::NotExact { workable } => {
+                f.write_str("the length across the side is not met to its stop")?;
+                named(f, workable)
+            }
             Self::Exhausted(e) => write!(f, "{e}"),
             Self::Stopped => write!(f, "{Stopped}"),
             Self::Defect { reason } => write!(f, "the inversion failed inside: {reason}"),
         }
+    }
+}
+
+/// ", {x} works" for a distance that works.
+fn named(f: &mut fmt::Formatter<'_>, workable: Option<f64>) -> fmt::Result {
+    match workable {
+        Some(x) => write!(f, "; {x} works"),
+        None => Ok(()),
     }
 }
 
@@ -276,6 +390,8 @@ impl std::error::Error for SurfaceError {
         match self {
             Self::Nurbs(e) => Some(e),
             Self::Procedural(e) => Some(e),
+            Self::Across(e) => Some(e),
+            Self::AcrossSide(e) => Some(e),
             _ => None,
         }
     }
@@ -353,5 +469,31 @@ mod tests {
             (ErrorKind::Defect, "inversion_defect")
         );
         assert!(d.to_string().ends_with(": r"));
+        for (e, name) in [
+            (
+                SurfaceError::SideNotAtFormEnd { at: 0.5, end: 1.0 },
+                "extension_side_not_net_end",
+            ),
+            (
+                SurfaceError::BelowLeastStep { distance: 1e-12 },
+                "extension_below_least_step",
+            ),
+            (
+                SurfaceError::WeightVanishes {
+                    workable: Some(2.0),
+                },
+                "extension_weight_vanishes",
+            ),
+            (
+                SurfaceError::NotExact { workable: None },
+                "extension_not_exact",
+            ),
+        ] {
+            assert_eq!((e.kind(), e.name()), (ErrorKind::Refused, name));
+        }
+        let w = SurfaceError::WeightVanishes {
+            workable: Some(2.0),
+        };
+        assert!(w.to_string().ends_with("; 2 works"), "{w}");
     }
 }

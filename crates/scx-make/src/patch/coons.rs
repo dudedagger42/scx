@@ -7,6 +7,7 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_nurbs::{CompatibleCurves, KnotVector, NurbsCurve};
 use scx_nurbs_surface::NurbsSurface;
+use scx_nurbs_surface::coons::{self, lerp};
 
 use super::{CoonsFaces, H, PatchError, PatchSide, defect, held, looped, side_bound, target};
 use crate::Made;
@@ -142,37 +143,9 @@ fn patch(
     })
 }
 
-/// The Greville abscissae of a knot vector: `(k_(i+1) + ... + k_(i+p)) / p`.
+/// The Greville abscissae of a knot vector ([`scx_nurbs_surface::coons::greville`]).
 fn greville(kv: &KnotVector) -> Result<Vec<f64>, PatchError> {
-    let p = kv.degree();
-    let k = kv.knots();
-    let n = kv.point_count();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let s: f64 = k
-            .get(i + 1..=i + p)
-            .ok_or(defect("a Greville abscissa's knots"))?
-            .iter()
-            .sum();
-        out.push(s / p as f64);
-    }
-    // The ends exactly, so the corner rows are the sides themselves.
-    if let Some(f) = out.first_mut() {
-        *f = 0.0;
-    }
-    if let Some(l) = out.last_mut() {
-        *l = 1.0;
-    }
-    Ok(out)
-}
-
-/// `(1 - x) a + x b`.
-fn lerp(a: H, b: H, x: f64) -> H {
-    let mut out = [0.0; 4];
-    for ((o, p), q) in out.iter_mut().zip(a).zip(b) {
-        *o = (1.0 - x) * p + x * q;
-    }
-    out
+    coons::greville(kv).map_err(|_| defect("a Greville abscissa's knots"))
 }
 
 /// The two curves compatible: their shared knot vector and each one's control points.
@@ -273,33 +246,26 @@ fn net_toward(
 
 /// The Coons patch of the homogeneous curves on `[0, 1]`: `b` its `v = 0` side and `t` its
 /// `v = 1` side, both running in `u`, `l` its `u = 0` side and `r` its `u = 1` side, both
-/// running in `v`, meeting at the corners exactly (module docs of the `patch` module).
+/// running in `v`, meeting at the corners exactly (module docs of the `patch` module): the
+/// shared blend [`scx_nurbs_surface::coons::coons_net`] on the curves made compatible.
 pub(super) fn net(
     b: &NurbsCurve<4>,
     r: &NurbsCurve<4>,
     t: &NurbsCurve<4>,
     l: &NurbsCurve<4>,
 ) -> Result<NurbsSurface<3>, PatchError> {
-    let (ku, [bp, tp]) = pair(b, t)?;
-    let (kv, [lp, rp]) = pair(l, r)?;
-    let (eta, xi) = (greville(&ku)?, greville(&kv)?);
-    let (Some(&l0), Some(&l1), Some(&r0), Some(&r1)) =
-        (lp.first(), lp.last(), rp.first(), rp.last())
-    else {
-        return Err(defect("the sides' ends"));
+    let (ku, [bottom, top]) = pair(b, t)?;
+    let (kv, [left, right]) = pair(l, r)?;
+    let rows = coons::Rows {
+        bottom: &bottom,
+        top: &top,
+        left: &left,
+        right: &right,
     };
-    let (nu, nv) = (eta.len(), xi.len());
-    let mut homogeneous = Vec::with_capacity(nu * nv);
-    for ((&bi, &ti), &e) in bp.iter().zip(&tp).zip(&eta) {
-        for ((&lj, &rj), &x) in lp.iter().zip(&rp).zip(&xi) {
-            let ruled = lerp(bi, ti, x);
-            let (lc, rc) = (lerp(l0, l1, x), lerp(r0, r1, x));
-            let mut h = ruled;
-            for ((((o, l), l_ends), r), r_ends) in h.iter_mut().zip(lj).zip(lc).zip(rj).zip(rc) {
-                *o += (1.0 - e) * (l - l_ends) + e * (r - r_ends);
-            }
-            homogeneous.push(h);
-        }
-    }
+    let homogeneous = coons::coons_net(&ku, &kv, rows).map_err(|e| match e {
+        coons::CoonsError::Domain => defect("a Greville abscissa's knots"),
+        _ => defect("the net's rows"),
+    })?;
+    let (nu, nv) = (ku.point_count(), kv.point_count());
     super::from_net(ku, kv, nu, nv, &homogeneous)
 }

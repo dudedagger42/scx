@@ -15,8 +15,10 @@ use scx_brep::{
 };
 use scx_curve::{Curve, Curve2, Line2};
 use scx_make::{Defect, MakeError, PatchError};
+use scx_num::cert::{Basis, Owed, Recorded};
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::Sense;
+use scx_num::units::{Accuracy, Length};
 use scx_num::vector2d::{Point2, Vec2};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use scx_surface::Surface;
@@ -45,8 +47,13 @@ struct Corner {
     spoke: EdgeId,
 }
 
-/// The sheet of the fill's surfaces, the setback patches then the interior parts.
-pub(crate) fn sheet(surfaces: &[NurbsSurface<3>], doc: Document) -> Result<FillSheet, FillError> {
+/// The sheet of the fill's surfaces, the setback patches then the interior parts. Where the
+/// fill owes a proof (`owed`), its spokes, the edges inside it, record it.
+pub(crate) fn sheet(
+    surfaces: &[NurbsSurface<3>],
+    doc: Document,
+    owed: Option<Owed>,
+) -> Result<FillSheet, FillError> {
     use Sense::{Forward, Reversed};
     let n = surfaces.len() / 2;
     let (patches, parts) = surfaces.split_at(n);
@@ -95,6 +102,18 @@ pub(crate) fn sheet(surfaces: &[NurbsSurface<3>], doc: Document) -> Result<FillS
             ],
             spoke: edge(iso(part, ParamAxis::V, 0.0)?, [0.0, 1.0], [centre, middle])?,
         });
+    }
+    if let Some(owed) = owed {
+        // a spoke is a part's own parameter line: exact, but for the proof owed
+        let acc = Accuracy::new(Length::from_mm(f64::EPSILON));
+        let record = Arc::new(Recorded {
+            acc: acc.ok_or(defect("an exact edge's accuracy"))?,
+            basis: Basis::Sampled { owed },
+        });
+        for c in &corners {
+            let geom = draft.edge_mut(c.spoke).ok_or(defect("a spoke"))?;
+            geom.accuracy = Some(Arc::clone(&record));
+        }
     }
     let mut face = |s: &NurbsSurface<3>, uses: Vec<EdgeUse>| {
         let surface = Surface::Nurbs(Arc::new(s.clone()));

@@ -43,7 +43,7 @@ use scx_brep::op::PlainCx;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::sampled;
+use super::{boundaries, sampled};
 use scx_boolean::BooleanOp;
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, FaceId};
@@ -625,6 +625,7 @@ fn run_scx(c: &Case) -> Land {
         Ok(b) => b,
         Err(e) => return land_err(&e),
     };
+    boundaries::look(&out);
     let solid = with_cx(|cx| scx_check::check(&out, cx, Scope::Import))
         .map(|f| f.class == Class::Solid)
         .unwrap_or(false);
@@ -1937,6 +1938,7 @@ fn run_cases(cs: &[&Case], pins: &Pins) -> Vec<(Land, Land)> {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(c) = cs.get(i) else { break };
+                        boundaries::enter("offset", &c.name);
                         let row = (guarded(|| run_scx(c)), pin_land(pins, c));
                         rows.lock().expect("rows")[i] = Some(row);
                     }
@@ -2071,7 +2073,9 @@ fn offset_replay() {
         }
         writeln!(out, "{l}").expect("write");
     }
+    let mut worse = boundaries::settle("offset");
     if only.is_some() {
+        assert!(worse.is_empty(), "{}", worse.join("\n"));
         return;
     }
     let mut summary = String::new();
@@ -2083,7 +2087,6 @@ fn offset_replay() {
         std::fs::write(COUNT_FILE, &got).expect("bless");
         return;
     }
-    let mut worse = Vec::new();
     for l in got.lines().filter(|l| !l.starts_with('#')) {
         let name = l.split(' ').next().unwrap_or("");
         let Some(old) = COUNT.lines().find(|o| o.split(' ').next() == Some(name)) else {

@@ -1,0 +1,10 @@
+Defeature replay inputs, converted once with the pin
+
+Four bodies of the SMLib test files (the pin's `upstream/TestFiles/pt_TestFiles`:
+`box_with_large_fillet.smb`, `Fillet/fillet1019.smb`, `Fillet/cyl_on_box_w_fillet.smb`,
+`Defeature/extrusion.smb`), copyright NVIDIA CORPORATION & AFFILIATES, licensed under the Apache
+License, Version 2.0. Each was read by the pinned solidcore (commit 08ddd4cd091612068ad3f0e72725bd553c849054)
+and written as the pin's B-rep record by `crates/scx-pin-record/examples/smb_to_record.rs`, a
+one-off: `<name>.json.gz` holds `{"b0": record, "faces": [...]}`, `faces[i]` being the record face
+of the pin's `i`th face. The SMLib file format itself is not read by scx (Brett 12-04).
+Read by `t_defeature_replay`. Do not edit.

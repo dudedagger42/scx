@@ -724,6 +724,63 @@ fn depth_rule() {
     }
 }
 
+/// The depth rule on a cone, for a plane a hair less steep than the generators: the exact
+/// section is an ellipse (a needle about one generator, or a point at the apex) where a
+/// steeper plane's is a pair of generators. With the plane turned by `lean` about the apex in
+/// the generator's meridian and moved `off` from it, the generator leaves the plane by at most
+/// `off + L sin lean` over the extent, `L` its length from the apex: within the tolerance the
+/// answer is the tangent generator, as it is on the steeper side.
+///
+/// A plane meant to be tangent has a `lean` of rounding only. `e = nz^2 - k^2 s^2` is then at
+/// most `16 u (nz^2 + k^2 s^2)`, `u = 2^-53` (the frames' unit vectors, `tan` and the products
+/// are each a few `u`): a strip of 1e-14 of the length, far under the tolerance.
+#[test]
+fn a_cone_and_a_plane_a_hair_less_steep_than_its_generators() {
+    let line = vec![(Class::Line, Contact::Tangent)];
+    let ellipse = vec![(Class::Ellipse, Contact::Transversal)];
+    let half = 0.5;
+    let (sa, ca) = fmath::sin_cos(half);
+    let apex_z = -1.0 / fmath::tan(half);
+    let (v0, v1) = (-1.0, 1.0);
+    let length = (v1 - apex_z) / ca;
+    for sense in [Sense::Forward, Sense::Reversed] {
+        let k = cone(world(), 1.0, half, sense, TURN, [v0, v1]);
+        // The same cone down to its apex, where a short ellipse lies.
+        let whole = cone(world(), 1.0, half, sense, TURN, [apex_z, v1]);
+        let up = sense.sign();
+        let apex = p(0.0, 0.0, apex_z * up);
+        // (the cone, lean, offset into the cone, the answer)
+        for (n, (body, lean, off, want)) in [
+            // Rounding alone, either way.
+            (&k, 1e-16, 0.0, line.clone()),
+            (&k, 4e-16, 1e-16, line.clone()),
+            (&k, 4e-16, -1e-16, line.clone()),
+            // Just inside the tolerance, by the lean, the offset and both.
+            (&k, 0.9 * TOL / length, 0.0, line.clone()),
+            (&k, 0.45 * TOL / length, 0.45 * TOL, line.clone()),
+            (&k, 0.45 * TOL / length, -0.45 * TOL, line.clone()),
+            // Just outside it, through the apex: only the apex is met, off the extent.
+            (&k, 4.0 * TOL / length, 0.0, Vec::new()),
+            // Just outside it, a true needle 4 TOL deep: `e = 2 k lean`, so its
+            // semi-axes are `off / (2 lean) = 0.5` and `sqrt(off k / 2)`, about 1e-4.
+            (&whole, 4.0 * TOL, 4.0 * TOL, ellipse.clone()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (sl, cl) = fmath::sin_cos(lean);
+            // The outward normal at the generator of angle 0, leaned toward the axis's base:
+            // the plane stands off every generator but at the apex.
+            let tangent = v(ca, 0.0, -sa * up);
+            let along = v(sa, 0.0, ca * up);
+            let nrm = tangent * cl - along * sl;
+            let pl = big_plane(apex - nrm * off, nrm, v(0.0, 1.0, 0.0));
+            let got = check(&format!("{sense:?} {n}"), body, &pl, Expect::Generators);
+            assert_eq!(kinds(&got), want, "{sense:?} {n}: {got:?}");
+        }
+    }
+}
+
 #[test]
 fn torus_sections() {
     for sense in [Sense::Forward, Sense::Reversed] {

@@ -254,19 +254,49 @@ fn a_dome_in_two_faces_opens_as_one_does() {
     }
 }
 
-/// A split that meets the dome's base leaves vertices on the rim the wall ends at: the shell
-/// is the one of the whole dome or refused, never cut flat at the base.
+/// A split that meets the dome's base leaves vertices on the rim the wall ends at, and one
+/// through the top ends at the sphere's pole: the dome opens as it does in one face all the
+/// same, in the whole dome's own faces, edges and vertices.
 #[test]
-fn a_dome_split_down_to_its_base_is_the_whole_domes_or_refused() {
+fn a_dome_split_down_to_its_base_opens_as_one_does() {
+    let count = |b: &Brep| (b.faces().count(), b.edges().count(), b.vertices().count());
     for seam in SEAMS {
-        for x in [0.0, 3.0] {
-            for t in [1.0, 2.0] {
-                let b = split_dome([x, 0.0, 10.0], [1.0, 0.0, 0.0], seam);
-                if let Ok(made) = try_shell(&b, &domes(&b), t) {
-                    near(vol(&made), capsule_shell(t).0, "split down");
-                }
+        for t in [1.0, 2.0] {
+            let whole = capsule([0.0; 3], seam);
+            let (want, case) = (capsule_shell(t).0, format!("wall {t} seam {seam}"));
+            let one = shelled(&whole, &domes(&whole), t, want, &case);
+            for (x, n) in [
+                (0.0, [1.0, 0.0, 0.0]),
+                (3.0, [1.0, 0.0, 0.0]),
+                (0.0, [0.6, 0.8, 0.0]),
+                (1.0, [1.0, 0.0, 0.5]),
+            ] {
+                let case = format!("split at {x} along {n:?}, {case}");
+                let b = split_dome([x, 0.0, 10.0], n, seam);
+                // Three where the split leaves the sphere's seam between two of its faces.
+                assert!(domes(&b).len() >= 2, "{case}");
+                let made = shelled(&b, &domes(&b), t, want, &case);
+                assert_eq!(count(&made), count(&one), "{case}");
             }
         }
+    }
+}
+
+/// [`split_dome`]'s halves cut again across: four faces at the top.
+#[test]
+fn a_dome_in_four_faces_about_its_top_opens_as_one_does() {
+    for seam in SEAMS {
+        let b = split_dome([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], seam);
+        let plane = Surface::Plane(Plane::new(frame(
+            [0.0, 0.0, 10.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        )));
+        let b = with_cx(|cx| split_faces(&b, &domes(&b), &[Tool::Surface(&plane)], cx))
+            .unwrap()
+            .body;
+        assert!(domes(&b).len() >= 4);
+        shelled(&b, &domes(&b), 1.0, 124.0 * PI, &format!("seam {seam}"));
     }
 }
 

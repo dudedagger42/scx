@@ -36,7 +36,7 @@ const LINE: NurbsSurfaceError = NurbsSurfaceError::Defect {
 };
 
 /// The edited lines do not share a knot vector or a shape.
-const PIECES: NurbsSurfaceError = NurbsSurfaceError::Defect {
+pub(crate) const PIECES: NurbsSurfaceError = NurbsSurfaceError::Defect {
     why: "the edited lines do not form one net",
 };
 
@@ -100,17 +100,37 @@ impl<const D: usize> NurbsSurface<D> {
     /// [`NurbsError::Weight`] where a continued weight is not positive (the denominator may
     /// vanish past the domain), [`NurbsError::PointNotFinite`] where a new point overflows.
     pub fn extended(&self, to: Extent2d) -> Result<Self> {
+        Ok(self.extended_bounded(to)?.0)
+    }
+
+    /// [`Self::extended`], and a certified bound on how far each control coordinate of the
+    /// result (homogeneous on a rational surface, the weights counted) is from the exact
+    /// continuation's: [`CompatibleCurves::extended_bounded`](scx_nurbs::CompatibleCurves::extended_bounded)
+    /// along u, then along v from that bound. 0 where nothing is continued.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::extended`].
+    pub fn extended_bounded(&self, to: Extent2d) -> Result<(Self, f64)> {
         let d = self.domain();
         let past =
             |have: Extent1d, want: Extent1d| want.min() < have.min() || want.max() > have.max();
         let mut s = self.clone();
-        if past(d.x_interval(), to.x_interval()) {
-            [s] = s.edit_lines(ParamAxis::U, |c| Ok([c.extended(to.x_interval())?]))?;
+        let mut bound = 0.0;
+        for (axis, have, want) in [
+            (ParamAxis::U, d.x_interval(), to.x_interval()),
+            (ParamAxis::V, d.y_interval(), to.y_interval()),
+        ] {
+            if past(have, want) {
+                let (lines, b) = s
+                    .lines(axis)?
+                    .extended_bounded(want, bound)
+                    .map_err(|cause| NurbsSurfaceError::Edit { axis, cause })?;
+                s = s.with_lines(axis, lines)?;
+                bound = b;
+            }
         }
-        if past(d.y_interval(), to.y_interval()) {
-            [s] = s.edit_lines(ParamAxis::V, |c| Ok([c.extended(to.y_interval())?]))?;
-        }
-        Ok(s)
+        Ok((s, bound))
     }
 
     /// The same surface traversed the other way along `axis`, with that parameter negated:
@@ -237,7 +257,7 @@ impl<const D: usize> NurbsSurface<D> {
 
     /// The surfaces `N` edits of the lines along `axis` give: the lines as
     /// [`CompatibleCurves`], edited together.
-    fn edit_lines<const N: usize>(
+    pub(crate) fn edit_lines<const N: usize>(
         &self,
         axis: ParamAxis,
         edit: impl Fn(
@@ -538,6 +558,37 @@ mod tests {
             ParamAxis::V => v(),
         }
         .unwrap()
+    }
+
+    /// The pin's `assembly::clamped_lines`: a surface unclamped at both ends of both directions
+    /// (a periodic one written with uniform knots, and a quadratic one on knots spread past
+    /// its domain), rational or not, is clamped on the same domain and is the same surface
+    /// there; a clamped surface comes back as it is.
+    #[test]
+    fn clamping_keeps_the_surface_on_its_domain() {
+        let u = KnotVector::new(3, (-3..8).map(f64::from).collect()).unwrap();
+        let v = KnotVector::new(2, vec![-1.0, -0.5, 0.0, 1.0, 1.5, 2.0]).unwrap();
+        let (rows, cols) = (u.point_count(), v.point_count());
+        let mut points = Vec::new();
+        let mut weights = Vec::new();
+        for i in 0..rows {
+            for j in 0..cols {
+                let (x, y) = (i as f64, j as f64);
+                points.push([x + 0.3 * y, 0.1 * x * y + y, 0.05 * x * x - 0.2 * y]);
+                weights.push(1.0 + 0.25 * ((i + 2 * j) % 3) as f64);
+            }
+        }
+        let net = Net::new(rows, cols, points).unwrap();
+        for w in [None, Some(Net::new(rows, cols, weights).unwrap())] {
+            let s = NurbsSurface::new(u.clone(), v.clone(), net.clone(), w).unwrap();
+            let c = s.clamped().unwrap();
+            for axis in AXES {
+                assert!(c.knot_vector(axis).is_clamped());
+                assert_eq!(c.knot_vector(axis).ends(), s.knot_vector(axis).ends());
+            }
+            same_surface(&c, &exact(&s), 1e-12, "clamped");
+            assert_eq!(c.clamped().unwrap(), c);
+        }
     }
 
     #[test]

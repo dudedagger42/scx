@@ -75,7 +75,7 @@
 //!
 //! `A(r) = r² (1 − π/4)`; `ring_round` and `ring_chamfer` are `suite::truth`'s (Pappus).
 //!
-//! **Measured at** scx `59563c0e47a609df98ed7aafd9ad393138411985` (main, 2026-12-04).
+//! **Measured at** scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (main, 2026-12-05).
 
 #![allow(
     clippy::unwrap_used,
@@ -759,28 +759,13 @@ const KNOWN_PART_1: &[Known] = &[
     },
     Known {
         case: "10843-round-taller-than-the-plate",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built, the face the round is off runs on smoothly across the edge; no size named",
+        cause: "refused, wrong size: names 1.09, outside [1.0989, 1.1]; named size: past the named 1.09, at 1.1, not refused as blend_too_large: built, volume 2531.601774083468, 10 faces (Some(10) healed)",
         row: "I/10843-round-taller-than-the-plate",
     },
     Known {
         case: "10971-round-on-an-arc-by-a-sliver",
         cause: "unsupported: blend_unrolled (BL16): the overflow is not built, a rail does not end on the end face at the vertex (the 0.05 sliver)",
         row: "I/10971-round-on-an-arc-by-a-sliver",
-    },
-    Known {
-        case: "12030-round-on-three-cylinders-top-arcs",
-        cause: "unsupported: blend_via_setback (BL14g): the reflex corner where two rim rounds meet is a mitre turn whose round is not between two planes along a line",
-        row: "I/12030-round-on-three-cylinders-top-arcs",
-    },
-    Known {
-        case: "13819-round-just-under-the-boss-bound",
-        cause: "defect: built, but the contract finds Undecided on a face; the band ends 0.001 short of the boss's foot",
-        row: "I/13819-round-just-under-the-boss-bound",
-    },
-    Known {
-        case: "13819-round-at-the-boss-bound",
-        cause: "defect: blend_loop: a loop of the face does not close; the rail meets the boss's foot circle",
-        row: "I/13819-round-at-the-boss-bound",
     },
     Known {
         case: "13819-round-past-the-boss-bound",
@@ -1691,11 +1676,6 @@ const KNOWN_2: &[Known] = &[
         case: "20515-wall-back-4.5-then-front-6",
         cause: "refused, no size: blend_unrolled (BL16): the overflow is not built: the ball is larger than the cylinder face it rolls over onto (the fit is 5.5, the top face's width)",
         row: "I/20515-wall-back-4.5-then-front-6",
-    },
-    Known {
-        case: "core3426-chamfer-on-side-holes-of-a-tube",
-        cause: "defect: built, but the volume does not measure (scx_mass refuses the chamfered tube)",
-        row: "I/core3426-chamfer-on-side-holes-of-a-tube",
     },
 ];
 

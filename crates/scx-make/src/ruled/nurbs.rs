@@ -36,7 +36,6 @@ fn form(side: &RuledSide, which: Which) -> Result<NurbsCurve<3>, RuledError> {
         FormFault::Nurbs(e) => RuledError::Compatible(e),
         FormFault::Unsupported => RuledError::Unsupported(RuledUnsupported::Form(which)),
         FormFault::Interval => RuledError::Refused(RuledRefusal::Interval(which)),
-        FormFault::Defect(why) => defect(why),
     })
 }
 

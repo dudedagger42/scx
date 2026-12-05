@@ -33,6 +33,7 @@
 //! | `create_skin_srf_boundary_derivs`, `_continuity` (homogeneous derivative strips) | [`Skin::Open`] with [`Edge::Held`] (derivative polygons, on the row's weights when rational) or [`Edge::Homogeneous`] (the pin's homogeneous meaning) |
 //! | `create_skin_spine` with derivatives at every section (`knots_derivs`, `interp_first_derivs_and_knots` per column) | [`skin_tangents`] |
 //! | weights clamped to `[1e-3, 100]` | a weight not positive is refused (`NurbsSurface` checks) |
+//! | `create_skin_srf_boundary_continuity` with derivative surfaces (`der`, `bnd`, `cnt`) | [`skin_strips`] (its docs) |
 //!
 //! # Closed skins
 //!
@@ -51,10 +52,15 @@ use scx_num::certified::gamma;
 use scx_num::error::ErrorKind;
 use scx_nurbs::deviation::{self, DeviationError};
 use scx_nurbs::fit::{self, End, FitError, MAX_END_ORDER};
-use scx_nurbs::{Approach, BasisDerivs, CompatibleCurves, KnotVector, NurbsCurve};
+use scx_nurbs::{Approach, BasisDerivs, CompatibleCurves, KnotVector, NurbsCurve, NurbsError};
 
 use crate::fit::{Edge, SurfaceFitError, interpolate_rows, interpolate_rows_tangents};
-use crate::{Net, NurbsSurface, ParamAxis};
+use crate::{Net, NurbsSurface, NurbsSurfaceError, ParamAxis};
+
+mod rails;
+mod strips;
+
+pub use strips::{Continuity, DPER, LPER, Strip, StripSkin, skin_strips};
 
 /// The highest degree along `v` a [`Skin::Closed`] takes: its seam holds `ceil((q - 1) / 2)`
 /// derivatives at the start, at most [`MAX_END_ORDER`].
@@ -138,6 +144,62 @@ pub enum SkinError {
     Through(DeviationError),
     /// A rational skin's weights are within the bound's rounding of zero, so no bound holds.
     WeightsLost,
+    /// The sections and the strips' derivative curves of [`skin_strips`] cannot be made one
+    /// knot vector. A context frame over the curves' error.
+    Compatible(NurbsError),
+    /// A G1 [`Strip`] of [`skin_strips`] whose derivative across its side is zero at an end of
+    /// the section: no direction to keep.
+    FlatStrip {
+        /// The section (the first or the last).
+        section: usize,
+    },
+    /// The knot removal of [`skin_strips`] could not be made (a tolerance that is negative or
+    /// not finite). A context frame over the surface's error.
+    Removal(NurbsSurfaceError),
+    /// [`StripSkin::rails`] without [`StripSkin::params`]: where the sections meet the rails
+    /// is not known (the pin's `ts`, required with rails).
+    RailsNeedParams,
+    /// The rails of [`skin_strips`] do not fit the skin's knots across.
+    RailKnots(RailMismatch),
+    /// A rational skin's section whose end is not on its rail within the pin's model
+    /// tolerance (`MODEL_TOL`).
+    SectionOffRail {
+        /// The section.
+        section: usize,
+        /// The rail (0 at the sections' starts, 1 at their ends).
+        rail: usize,
+        /// The distance of the section's end from the rail at its parameter.
+        distance: f64,
+    },
+    /// A rational skin's section whose end weights cannot be made its rails' by a
+    /// reparametrisation (the pin's `reparam_end_weights`: a degenerate map).
+    EndWeights {
+        /// The section.
+        section: usize,
+    },
+    /// A strip that is not tangent to a rail at the section's end (rational skins with
+    /// rails, as the pin checks: colinear in homogeneous space for two rails, in space for
+    /// one).
+    StripNotTangent {
+        /// The section (the first or the last).
+        section: usize,
+    },
+    /// A strip whose line at a rail cannot be made G1 with it in homogeneous space (the
+    /// pin's `adjust_weight_scale`: parallel lines).
+    WeightScale {
+        /// The section (the first or the last).
+        section: usize,
+    },
+    /// A C1 strip whose derivative at a rail differs from the rail's own by more than the
+    /// pin's model tolerance.
+    StripRailC1 {
+        /// The section (the first or the last).
+        section: usize,
+        /// The rail.
+        rail: usize,
+    },
+    /// A rail could not be read or refined. A context frame over the curve's error.
+    Rail(NurbsError),
     /// A step failed through the module's own fault. A bug.
     Defect {
         /// The step.
@@ -152,10 +214,20 @@ impl SkinError {
         match self {
             Self::Fit(e) => e.kind(),
             Self::Gap(e) | Self::Through(e) => e.kind(),
-            Self::NotClosed { .. }
+            Self::Compatible(e) | Self::Rail(e) => e.kind(),
+            Self::Removal(e) => e.kind(),
+            Self::RailsNeedParams
+            | Self::RailKnots(_)
+            | Self::SectionOffRail { .. }
+            | Self::EndWeights { .. }
+            | Self::StripNotTangent { .. }
+            | Self::WeightScale { .. }
+            | Self::StripRailC1 { .. }
+            | Self::NotClosed { .. }
             | Self::Coincidence { .. }
             | Self::TooFewSections { .. }
             | Self::Seam
+            | Self::FlatStrip { .. }
             | Self::WeightsLost => ErrorKind::Refused,
             Self::ClosedDegree { .. } => ErrorKind::Unsupported,
             Self::Defect { .. } => ErrorKind::Defect,
@@ -175,6 +247,17 @@ impl SkinError {
             Self::Gap(_) => "skin_gap",
             Self::Through(_) => "skin_through",
             Self::WeightsLost => "skin_weights_lost",
+            Self::Compatible(_) => "skin_compatible",
+            Self::FlatStrip { .. } => "skin_flat_strip",
+            Self::Removal(_) => "skin_removal",
+            Self::RailsNeedParams => "skin_rails_need_params",
+            Self::RailKnots(_) => "skin_rail_knots",
+            Self::SectionOffRail { .. } => "skin_section_off_rail",
+            Self::EndWeights { .. } => "skin_end_weights",
+            Self::StripNotTangent { .. } => "skin_strip_not_tangent",
+            Self::WeightScale { .. } => "skin_weight_scale",
+            Self::StripRailC1 { .. } => "skin_strip_rail_c1",
+            Self::Rail(_) => "skin_rail",
             Self::Defect { .. } => "skin_defect",
         }
     }
@@ -199,6 +282,44 @@ impl fmt::Display for SkinError {
             Self::Gap(_) => f.write_str("the closure gap could not be bounded"),
             Self::Through(_) => f.write_str("the bound through the sections could not be formed"),
             Self::WeightsLost => f.write_str("a weight is within the bound's rounding of zero"),
+            Self::Compatible(_) => {
+                f.write_str("the sections and strips cannot share one knot vector")
+            }
+            Self::FlatStrip { section } => {
+                write!(
+                    f,
+                    "a G1 strip has no derivative at an end of section {section}"
+                )
+            }
+            Self::Removal(_) => f.write_str("the knot removal could not be made"),
+            Self::RailsNeedParams => f.write_str("rails need the sections' parameters"),
+            Self::RailKnots(m) => write!(f, "the rails do not fit the skin's knots: {m}"),
+            Self::SectionOffRail {
+                section,
+                rail,
+                distance,
+            } => write!(
+                f,
+                "section {section} ends {distance} from rail {rail}, above the model tolerance"
+            ),
+            Self::EndWeights { section } => {
+                write!(f, "section {section}'s end weights cannot be the rails'")
+            }
+            Self::StripNotTangent { section } => {
+                write!(
+                    f,
+                    "the strip at section {section} is not tangent to its rails"
+                )
+            }
+            Self::WeightScale { section } => write!(
+                f,
+                "the strip at section {section} cannot be made G1 with its rail"
+            ),
+            Self::StripRailC1 { section, rail } => write!(
+                f,
+                "the C1 strip at section {section} differs from rail {rail}'s derivative"
+            ),
+            Self::Rail(_) => f.write_str("a rail could not be read or refined"),
             Self::Defect { why } => write!(f, "internal defect: {why}"),
         }
     }
@@ -209,8 +330,32 @@ impl std::error::Error for SkinError {
         match self {
             Self::Fit(e) => Some(e),
             Self::Gap(e) | Self::Through(e) => Some(e),
+            Self::Compatible(e) | Self::Rail(e) => Some(e),
+            Self::Removal(e) => Some(e),
             _ => None,
         }
+    }
+}
+
+/// How the rails of [`skin_strips`] do not fit the skin's knots across.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RailMismatch {
+    /// The two rails are not on one knot vector.
+    Rails,
+    /// A rail's domain does not end where the knots across do (within the pin's `PTOL`).
+    Ends,
+    /// The knots across given are not of the rails' degree.
+    Degree,
+}
+
+impl fmt::Display for RailMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Rails => "the two rails are on different knots",
+            Self::Ends => "a rail's domain ends elsewhere",
+            Self::Degree => "the knots given are not of the rails' degree",
+        })
     }
 }
 

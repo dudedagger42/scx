@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::suite::judge::{Case, CaseN, Class, Invariant, Tally};
 
 /// The scx commit every family's `KNOWN` was measured at (`suite`'s module doc).
-const SCX_AT: &str = "59563c0e47a609df98ed7aafd9ad393138411985";
+const SCX_AT: &str = "2b14edd0aa518ce52554b3fdd6845d3310245911";
 
 /// A family file: its row in the report, its stem, its rows' ids and its tallies.
 struct Family {

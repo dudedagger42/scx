@@ -37,7 +37,9 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::{Region, Segment};
-use scx_taper::{Corner, Span, Taper, TaperError, TaperFaces, TaperRefusal, extrude};
+use scx_taper::{
+    Corner, Span, Taper, TaperError, TaperFaces, TaperRefusal, TaperUnsupported, extrude,
+};
 
 fn mm(v: f64) -> Length {
     Length::from_mm(v)
@@ -166,7 +168,7 @@ fn a_square_frustum_narrows_for_a_positive_angle_and_widens_for_a_negative() {
     for deg in [10.0, -10.0, 30.0] {
         let (b, f) = built(&r, &plain(), [0.0, 4.0], deg, Corner::Extend);
         assert_eq!(counts(&b), (6, 12, 8), "{deg}");
-        assert!(f.end.is_some());
+        assert!(!f.ends.is_empty());
         assert_eq!(f.walls[0].len(), 4);
         let t = fmath::tan(deg.to_radians());
         close(
@@ -222,7 +224,7 @@ fn a_circular_frustum_matches_its_closed_form() {
     for deg in [15.0, -15.0, 0.0] {
         let (b, f) = built(&r, &plain(), [0.0, 3.0], deg, Corner::Extend);
         assert_eq!(b.faces().len(), 3);
-        assert!(f.end.is_some());
+        assert!(!f.ends.is_empty());
         let top = 5.0 - 3.0 * fmath::tan(f64::to_radians(deg));
         let want = PI * 3.0 / 3.0 * (25.0 + 5.0 * top + top * top);
         close(volume(&b, Point3::new(1.0, -2.0, 1.5)), want, 1e-9);
@@ -236,7 +238,7 @@ fn a_circle_closes_to_its_apex() {
         vec![],
     );
     let (b, f) = built(&r, &plain(), [0.0, 10.0], 45.0, Corner::Extend);
-    assert!(f.end.is_none());
+    assert!(f.ends.is_empty());
     assert_eq!(b.faces().len(), 2);
     close(
         volume(&b, Point3::new(0.0, 0.0, 0.5)),
@@ -266,7 +268,7 @@ fn a_square_with_a_round_hole_matches_its_integral() {
 fn a_triangle_closes_to_its_apex_with_volume_two() {
     let r = region(polygon(&[p(0.0, 0.0), p(4.0, 0.0), p(0.0, 3.0)]), vec![]);
     let (b, f) = built(&r, &plain(), [0.0, 5.0], 45.0, Corner::Extend);
-    assert!(f.end.is_none());
+    assert!(f.ends.is_empty());
     assert_eq!((b.faces().len(), b.vertices().len()), (4, 4));
     let apex = b
         .vertices()
@@ -290,7 +292,7 @@ fn a_strip_closes_to_its_ridge() {
         )
     };
     let (b, f) = built(&strip(1e-3), &plain(), [0.0, 10.0], 45.0, Corner::Extend);
-    assert!(f.end.is_none());
+    assert!(f.ends.is_empty());
     assert_eq!((b.faces().len(), b.vertices().len()), (5, 6));
     // V = b^2 (3a - b) / (12 t), a = 2 + d, b = 2, t = 1.
     close(
@@ -387,7 +389,7 @@ fn a_quarter_disc_closes_to_its_apex() {
         vec![],
     );
     let (b, f) = built(&r, &plain(), [0.0, 20.0], 45.0, Corner::Extend);
-    assert!(f.end.is_none());
+    assert!(f.ends.is_empty());
     // The incircle touches both lines and the arc: centre (s, s), radius s, with
     // s sqrt2 + s = 10.
     let s = 10.0 / (1.0 + 2.0_f64.sqrt());
@@ -449,21 +451,152 @@ fn dumbbell() -> Region {
     )
 }
 
+/// The dumbbell's volume to height `h` at 45 degrees: below the neck's closing at 0.5,
+/// `A0 h - P h^2 / 2 + 4 h^3 / 3` for this rectilinear polygon's eight convex and four
+/// concave corners (net four convex), `A0 = 34`, `P = 34`; above it, two squares of side
+/// `s = 3 - 2 (h - 0.5)` shrinking to apexes at 2, each `(27 - s^3) / 6`.
+fn dumbbell_volume(h: f64) -> f64 {
+    let below = |h: f64| 34.0 * h - 34.0 * h * h / 2.0 + 4.0 * h * h * h / 3.0;
+    if h <= 0.5 {
+        return below(h);
+    }
+    let s = 3.0 - 2.0 * (h - 0.5);
+    below(0.5) + 2.0 * (27.0 - s * s * s) / 6.0
+}
+
+/// Where walls meet and the section goes on, the build goes on in stages (research 88,
+/// make-primitives slice 3): the dumbbell's neck closes at 0.5, and each square goes on to
+/// its apex at 2. The bulbs' sides by the neck, two profile segments below the event and one
+/// wall above it, are one face on the first segment's plane.
 #[test]
-fn walls_that_meet_are_refused_at_the_exact_height() {
-    let e = taper(&dumbbell(), &plain(), [0.0, 2.0], 45.0, Corner::Extend).unwrap_err();
-    let TaperError::Refused(TaperRefusal::WallsMeet { at, point, .. }) = e else {
-        panic!("{e:?}");
-    };
-    assert!((at.mm() - 0.5).abs() < 1e-12, "{at:?}");
-    assert!((point.z - 0.5).abs() < 1e-12, "{point:?}");
-    // Below it: A0 H - P H^2 / 2 + 4 H^3 / 3 for this rectilinear polygon's eight convex
-    // and four concave corners (net four convex), A0 = 34, P = 34.
-    let hh = 0.4;
-    let (b, _) = built(&dumbbell(), &plain(), [0.0, hh], 45.0, Corner::Extend);
+fn walls_that_meet_go_on_in_stages() {
+    for (hh, ends) in [(0.4, 1), (0.5, 2), (1.2, 2), (2.0, 0), (3.0, 0)] {
+        let (b, f) = built(&dumbbell(), &plain(), [0.0, hh], 45.0, Corner::Extend);
+        close(
+            volume(&b, Point3::new(5.0, 2.0, 0.2)),
+            dumbbell_volume(hh.min(2.0)),
+            1e-9,
+        );
+        assert_eq!(f.ends.len(), ends, "{hh}");
+        if hh > 0.5 {
+            // Segments 1 and 9 (x = 4, below and above the neck) and 3 and 7 (x = 6).
+            assert_eq!(f.walls[0][1], f.walls[0][9], "{hh}");
+            assert_eq!(f.walls[0][3], f.walls[0][7], "{hh}");
+            assert_ne!(f.walls[0][1], f.walls[0][3], "{hh}");
+            // The joined face is on the exact plane the build below the event gives that
+            // wall.
+            let (b0, f0) = built(&dumbbell(), &plain(), [0.0, 0.4], 45.0, Corner::Extend);
+            for k in [1, 3] {
+                let s = b.face(f.walls[0][k]).unwrap().surface().clone();
+                let s0 = b0.face(f0.walls[0][k]).unwrap().surface().clone();
+                assert_eq!(s, s0, "{hh} {k}");
+            }
+            // 12 walls less the 2 joined, the start cap and the end caps.
+            assert_eq!(b.faces().count(), 10 + 1 + ends, "{hh}");
+        }
+    }
+    // The record reads back to the same bytes.
+    let (b, _) = built(&dumbbell(), &plain(), [0.0, 1.2], 45.0, Corner::Extend);
+    let bytes = scx_record::encode(&b).unwrap();
+    let back =
+        scx_record::decode(&bytes, &Document::default(), scx_record::Limits::default()).unwrap();
+    assert!(back.same_content(&b));
+    assert_eq!(scx_record::encode(&back).unwrap(), bytes);
+    // Tilted, the same solid.
+    let (bt, _) = built(&dumbbell(), &tilted(), [0.0, 1.2], 45.0, Corner::Extend);
     close(
-        volume(&b, Point3::new(5.0, 2.0, 0.2)),
-        34.0 * hh - 34.0 * hh * hh / 2.0 + 4.0 * hh * hh * hh / 3.0,
+        volume(&bt, Point3::new(1250.0, -2125.0, 600.0)),
+        dumbbell_volume(1.2),
+        1e-8,
+    );
+}
+
+/// A wall whose length reaches 0 (a 10 × 4 rectangle's chamfered corner), a vertex reaching
+/// the far side (a V notch's tip), an arc's radius reaching 0, and two events in one span.
+#[test]
+fn the_shape_changes_on_the_way_up() {
+    // The chamfer 0.5 at (10, 4) closes at d0 = (0.5 √2) / (2 tan 22.5°); above it the
+    // rectangle's hip roof closes along its ridge at 2. The section at d is the rectangle
+    // (10 - 2d) × (4 - 2d) less the cut corner, whose legs shrink linearly to 0 at d0:
+    // c(d) = 0.5 (1 - d / d0). Its integral is a cubic on each side of d0 (Simpson exact).
+    let chamfer = region(
+        polygon(&[
+            p(0.0, 0.0),
+            p(10.0, 0.0),
+            p(10.0, 3.5),
+            p(9.5, 4.0),
+            p(0.0, 4.0),
+        ]),
+        vec![],
+    );
+    let d0 = 0.5 * 2f64.sqrt() / (2.0 * fmath::tan(22.5_f64.to_radians()));
+    let area = |d: f64| {
+        let c = if d < d0 { 0.5 * (1.0 - d / d0) } else { 0.0 };
+        (10.0 - 2.0 * d) * (4.0 - 2.0 * d) - c * c / 2.0
+    };
+    let simpson = |a: f64, b: f64| {
+        let n = 2;
+        let hstep = (b - a) / f64::from(n);
+        (0..=n)
+            .map(|i| {
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                w * area(a + hstep * f64::from(i))
+            })
+            .sum::<f64>()
+            * hstep
+            / 3.0
+    };
+    let (b, f) = built(&chamfer, &plain(), [0.0, 2.0], 45.0, Corner::Extend);
+    close(
+        volume(&b, Point3::new(5.0, 2.0, 0.5)),
+        simpson(0.0, d0) + simpson(d0, 2.0),
+        1e-9,
+    );
+    assert!(f.ends.is_empty());
+    // A V notch from the top whose tip, 1 above the base, meets it at d = 1 / (1 + √10):
+    // two parts go on, each closing on its own ridge.
+    let notch = region(
+        polygon(&[
+            p(0.0, 0.0),
+            p(10.0, 0.0),
+            p(10.0, 4.0),
+            p(6.0, 4.0),
+            p(5.0, 1.0),
+            p(4.0, 4.0),
+            p(0.0, 4.0),
+        ]),
+        vec![],
+    );
+    let (b, f) = built(&notch, &plain(), [0.0, 1.0], 45.0, Corner::Extend);
+    assert_eq!(f.ends.len(), 2);
+    // The base is one face, below the split and on both sides above it.
+    let base = b.face(f.walls[0][0]).unwrap();
+    assert_eq!(base.loops().count(), 1);
+    // A rounded corner whose arc reaches 0 at 1, then a ridge at 2 (two events).
+    let rounded = region(
+        vec![
+            Segment::line(p(0.0, 0.0), p(10.0, 0.0)),
+            Segment::line(p(10.0, 0.0), p(10.0, 3.0)),
+            Segment::arc(p(9.0, 3.0), p(10.0, 3.0), p(9.0, 4.0), Sense::Forward),
+            Segment::line(p(9.0, 4.0), p(0.0, 4.0)),
+            Segment::line(p(0.0, 4.0), p(0.0, 0.0)),
+        ],
+        vec![],
+    );
+    let (b, f) = built(&rounded, &plain(), [0.0, 2.0], 45.0, Corner::Extend);
+    assert!(f.ends.is_empty());
+    // The rectangle's roof less the rounded corner's missing area (1 - π/4)(1 - d)^2 below 1.
+    let rect_roof = |h: f64| 40.0 * h - 14.0 * h * h + 4.0 * h * h * h / 3.0;
+    let corner = (1.0 - PI / 4.0) / 3.0;
+    close(
+        volume(&b, Point3::new(5.0, 2.0, 0.5)),
+        rect_roof(2.0) - corner,
         1e-9,
     );
 }
@@ -536,4 +669,61 @@ fn a_drafted_half_discs_cone_wall_keeps_exact_edges_and_pcurves() {
         worst_lift < 1e-12 * 20.0,
         "pcurve off its edge by {worst_lift}"
     );
+}
+
+/// A horn: the arc of the circle about the origin (radius 10) from its tip (10, 0) up to
+/// (0, 10), a line to (5, 5) and the arc of the circle about (5, 0) (radius 5) back down to the
+/// tip. The two circles touch at the tip, so the horn narrows to a cusp there.
+fn horn() -> Region {
+    region(
+        vec![
+            Segment::arc(p(0.0, 0.0), p(10.0, 0.0), p(0.0, 10.0), Sense::Forward),
+            Segment::line(p(0.0, 10.0), p(5.0, 5.0)),
+            Segment::arc(p(5.0, 0.0), p(5.0, 5.0), p(10.0, 0.0), Sense::Reversed),
+        ],
+        vec![],
+    )
+}
+
+/// PF1059 (#24053): the horn drafted outward from its touching tip. The two circles touch at
+/// the tip, and outward the first grows while the second shrinks, so the continued carriers part
+/// at once: `Extend` and `Tangent` refuse at the tip (height 0), where the cusp used to be a
+/// `Defect(SeamMissing)`; `Round` closes it with a half turn about the tip, and the solid is the
+/// horn's area `A0 = 18.75 pi - 37.5`, its length `L0 = 7.5 pi + 5 sqrt 2` and the offset's
+/// `A(z) = A0 + L0 t z + pi t^2 z^2` (the total turning of the outline is a whole turn).
+#[test]
+fn a_horn_drafted_outward_is_rounded_at_its_tip_or_refused_there() {
+    let (a0, l0) = (18.75 * PI - 37.5, 7.5 * PI + 5.0 * 2f64.sqrt());
+    for deg in [-1.0_f64, -15.0] {
+        for corner in [Corner::Extend, Corner::Tangent] {
+            match taper(&horn(), &plain(), [0.0, 4.0], deg, corner) {
+                Err(TaperError::Unsupported(TaperUnsupported::CornerParts {
+                    at,
+                    point,
+                    between,
+                })) => {
+                    assert_eq!(at.mm(), 0.0, "{deg} {corner:?}");
+                    assert!(
+                        (point.x - 10.0).abs() < 1e-9 && point.y.abs() < 1e-9,
+                        "{point:?}"
+                    );
+                    assert_eq!(between[0].segment, 2);
+                    assert_eq!(between[1].segment, 0);
+                }
+                other => panic!("{deg} {corner:?}: {:?}", other.map(|_| ())),
+            }
+        }
+        let (b, _) = built(&horn(), &plain(), [0.0, 4.0], deg, Corner::Round);
+        let (t, h) = (fmath::tan(deg.abs().to_radians()), 4.0);
+        let want = a0 * h + l0 * t * h * h / 2.0 + PI * t * t * h * h * h / 3.0;
+        close(volume(&b, Point3::ORIGIN), want, 1e-8);
+    }
+}
+
+/// Inward the horn's tip is eaten as the draft grows: built as before.
+#[test]
+fn a_horn_drafted_inward_still_builds() {
+    for corner in [Corner::Extend, Corner::Tangent, Corner::Round] {
+        built(&horn(), &plain(), [0.0, 0.5], 3.0, corner);
+    }
 }

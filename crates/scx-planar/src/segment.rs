@@ -209,6 +209,67 @@ impl Segment {
         }
     }
 
+    /// The same segment moved by `by`: every point, centre and control point shifted, the
+    /// axes, radius and sense kept.
+    #[must_use]
+    pub fn translated(&self, by: Vec2) -> Self {
+        match *self {
+            Self::Line { start, end } => Self::line(start + by, end + by),
+            Self::Arc {
+                centre,
+                start,
+                end,
+                sense,
+            } => Self::arc(centre + by, start + by, end + by, sense),
+            Self::Circle {
+                centre,
+                radius,
+                sense,
+            } => Self::circle(centre + by, radius, sense),
+            Self::Ellipse {
+                centre,
+                major,
+                ratio,
+                start,
+                end,
+                sense,
+            } => Self::ellipse(centre + by, major, ratio, [start + by, end + by], sense),
+            Self::Cubic { start, c1, c2, end } => {
+                Self::cubic(start + by, c1 + by, c2 + by, end + by)
+            }
+        }
+    }
+
+    /// A length the segment does not exceed: a line's, an arc's and a circle's own (the
+    /// radius times the angle swept), an elliptical arc's longer semi-axis times its swept
+    /// angle, a cubic's control polygon (the curve lies in the polygon's convex hull, so is
+    /// no longer).
+    #[must_use]
+    pub fn length_bound(&self) -> f64 {
+        match *self {
+            Self::Line { start, end } => start.distance(end),
+            Self::Arc {
+                centre,
+                start,
+                end,
+                sense,
+            } => {
+                let r = start.distance(centre).max(end.distance(centre));
+                r * crate::winding::arc_sweep(centre, start, end, sense).abs()
+            }
+            Self::Circle { radius, .. } => core::f64::consts::TAU * radius,
+            Self::Ellipse { major, ratio, .. } => {
+                let sweep = self
+                    .ellipse_angles()
+                    .map_or(core::f64::consts::TAU, |(_, sweep)| sweep.abs());
+                major.length() * ratio.max(1.0) * sweep
+            }
+            Self::Cubic { start, c1, c2, end } => {
+                start.distance(c1) + c1.distance(c2) + c2.distance(end)
+            }
+        }
+    }
+
     /// The same point set traversed the other way.
     #[must_use]
     pub fn reversed(&self) -> Self {

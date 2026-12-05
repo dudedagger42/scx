@@ -26,6 +26,7 @@ use scx_planar::{
     ControlSpline, Seg2, SketchImage, SketchPiece, SketchProjectionError, circle_plane,
     classify_control, classify_pieces, coalesce_linear, line_or_point, one_arc_chain,
     plane_relation, project_arcs, project_beziers, project_ellipse, project_fit, project_points,
+    split_spline_at,
 };
 use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
@@ -407,4 +408,65 @@ fn a_native_spline_loses_its_joint_copies_and_keeps_its_ends() {
     // A limit cuts it.
     let got = classify_pieces(&xy(0.), &[SketchPiece::Spline(padded)], 4, 1e9).unwrap();
     assert!(got.len() > 1);
+}
+
+/// The pin's `a_merged_spline_cuts_back_into_its_saved_pieces`
+/// (`curve/spline_projection.rs` tests): a saved joint cuts the merged spline back there.
+#[test]
+fn a_merged_spline_cuts_back_into_its_saved_pieces() {
+    let points: Vec<Point2> = (0..9)
+        .map(|i| Point2::new(i as f64, (i as f64 * 0.9).sin()))
+        .collect();
+    let merged = scx_planar::control_spline::uniform_spline(&points, 3).unwrap();
+    let u = merged.knot_vector().knots()[6];
+    let p = merged.point(u, scx_nurbs::Approach::Below).unwrap();
+    let joint = Point2::new(p[0], p[1]);
+    let pieces = split_spline_at(&merged, &[joint], 1e-9).unwrap().unwrap();
+    let [head, tail] = pieces.as_slice() else {
+        panic!("{pieces:?}");
+    };
+    assert_eq!(head.points().first(), merged.points().first());
+    assert_eq!(tail.points().last(), merged.points().last());
+    let end = head.points().last().unwrap();
+    assert!(Point2::new(end[0], end[1]).distance(joint) < 1e-9);
+    assert_eq!(head.points().last(), tail.points().first());
+    let (lo, hi) = (merged.domain().min(), merged.domain().max());
+    assert_eq!((head.domain().min(), head.domain().max()), (lo, u));
+    // The pieces are the spline: points along each match it at the same parameter.
+    for (piece, (a, b)) in [(head, (lo, u)), (tail, (u, hi))] {
+        for i in 0..=100 {
+            let t = a + (b - a) * f64::from(i) / 100.0;
+            let (x, y) = (
+                piece.point(t, scx_nurbs::Approach::Above).unwrap(),
+                merged.point(t, scx_nurbs::Approach::Above).unwrap(),
+            );
+            assert!(Point2::new(x[0], x[1]).distance(Point2::new(y[0], y[1])) < 1e-9);
+        }
+    }
+    // A held end a little off the knot (the edge moved) still cuts at the nearest knot.
+    let near = Point2::new(joint.x + 1e-4, joint.y);
+    let moved = split_spline_at(&merged, &[near], 1e-3).unwrap().unwrap();
+    assert_eq!(moved, pieces);
+    // Two joints cut three pieces, in order, whatever order they are given in.
+    let v = merged.knot_vector().knots()[4];
+    let q = merged.point(v, scx_nurbs::Approach::Below).unwrap();
+    let three = split_spline_at(&merged, &[joint, Point2::new(q[0], q[1])], 1e-9)
+        .unwrap()
+        .unwrap();
+    assert_eq!(three.len(), 3);
+    assert_eq!(three[1].domain().min(), v);
+    // An end of the spline, or a point away from it, cuts nothing.
+    let start = merged.points()[0];
+    assert!(
+        split_spline_at(&merged, &[Point2::new(start[0], start[1])], 1e-9)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        split_spline_at(&merged, &[Point2::new(0.0, 5.0)], 1e-9)
+            .unwrap()
+            .is_none()
+    );
+    assert!(split_spline_at(&merged, &[joint], f64::NAN).is_err());
+    assert!(split_spline_at(&merged, &[joint], 0.0).is_err());
 }

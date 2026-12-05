@@ -818,7 +818,9 @@ impl<'m> Reader<'m> {
                 for &(e, sense) in ring {
                     let (eid, way) = self.commit_edge(&mut asm, e, budget, stop)?;
                     let forward = (sense == Sense::Forward) == (way == Way::Forward);
-                    uses.push((eid, if forward { Way::Forward } else { Way::Reversed }));
+                    let along = if forward { Way::Forward } else { Way::Reversed };
+                    asm.copy_use(key(Kind::Edge, e), along);
+                    uses.push((eid, along));
                 }
                 bounds.push(BoundSpec {
                     uses,

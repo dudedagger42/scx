@@ -25,7 +25,8 @@ What is here, and where it comes from at the pin:
                    crates/solidcore-ops/tests/data/assembly_extract.stp: read by t_p21.
   ops-data/        crates/solidcore-ops/tests/data/issue_20408_*.smb: read by the recorder's
                    t_slice7 call only; issue_17118_wedge_cut_over_groove_rounds.bodies.json.gz:
-                   read by t_booleans' wedge-over-groove truth test.
+                   read by t_booleans' wedge-over-groove truth test; atomic_seed2_b27.bodies.json.gz:
+                   read by t_past_end's past-an-end tests (#14846).
 
 Do not edit these files. On a pin move, check the new pin out beside this repository
 (for example ../sc-wt/scx-pin-<commit>), run `cargo xtask sync-pin-cases --pin <dir>`, update the commit above, PIN in

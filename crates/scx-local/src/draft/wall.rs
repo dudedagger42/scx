@@ -1,0 +1,318 @@
+// Written for solidcorex. Apache-2.0.
+//! The draft of a NURBS face swept straight along the pull (the side of an extruded spline
+//! outline), about a neutral plane the pull crosses: a port of the pin's `drafted_extrusion`
+//! and `wall_of` (row `PF866`, research 88 "offset port slice 6 as built").
+//!
+//! The face's surface must be such a sweep: degree 1 with two columns in one direction (the
+//! straight one), every row's two points one vector `e` apart, `e` along the pull and the
+//! same for every row, and every row's first point at one height along the pull, all to the
+//! zone. Its section on the neutral plane, `G(u)` (the rows' first points moved along the
+//! pull onto the plane: a parallel projection, so the same knots and weights), is the
+//! generator of a [`DraftWall`]: each point of the section moves along the face's outward
+//! normal by `-h tan(theta)` at height `h` along the pull, so every ruling turns by the
+//! angle about the section's tangent, `S(u, h) = G(u) + h (p - tan(theta) n(u))`. That is
+//! the pin's wall; the pin fits it from two certified offsets of the source and certifies
+//! the ruled net between them, scx builds it from its definition ([`DraftWall`]'s fold
+//! check, then its certified net, [`Procedural::new`]) and puts that net on the face. The
+//! wall stands past the face's heights by [`WALL_MARGIN`] of their span at each end, as the
+//! pin's does, so the faces beside it meet it inside the net.
+//!
+//! A drafted wall beside another drafted wall, plane, cylinder or cone along a ruling, tangent
+//! there
+//! (a smooth outline), has no transverse section with it: their edge is given
+//! ([`given_edges`]), the line through the ruling's point on the neutral plane along both
+//! faces' new ruling there, as an offset's smooth edge is (row `PF81`).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use scx_brep::{Brep, EdgeId, EdgeShape, FaceId};
+use scx_curve::{Curve, Line};
+use scx_num::extent1d::Extent1d;
+use scx_num::units::Resolution;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_nurbs::{Approach, KnotVector, NurbsCurve};
+use scx_nurbs_surface::{NurbsSurface, ParamAxis};
+use scx_surface::{DraftWall, Fold, NetProof, Procedural, ProceduralError, Surface, SurfaceError};
+
+use super::{DraftRefusal, DraftUnsupported, Move, PULL_ACROSS_PLANE, Pull};
+use crate::error::{LocalDefect, LocalError};
+
+/// How far past the face's own span of heights the wall is built, as a fraction of that
+/// span, at each end (the pin's `WALL_MARGIN`).
+pub(super) const WALL_MARGIN: f64 = 0.125;
+
+/// How a drafted face's rulings stand, for the smooth edges between it and a drafted wall
+/// ([`given_edges`]).
+pub(super) enum Lean {
+    /// A drafted wall: its generator, the generator's range and the slope `t` of
+    /// `S_v = p + t n(u)`, `n` the generator's left normal looking down the pull.
+    Wall {
+        generator: Curve,
+        range: Extent1d,
+        slope: f64,
+    },
+    /// A drafted plane: its rulings square to its hinge, scaled to rise 1 along the pull.
+    Plane { dir: Vec3 },
+    /// A drafted cylinder or cone `O + (r + k v) D(u) + v Z`: its origin, `Z` (the frame's
+    /// z times the sense) and `k`; its ruling through a point is `Z + k D`.
+    Round {
+        origin: Point3,
+        axis: Vec3,
+        slope: f64,
+    },
+}
+
+impl Lean {
+    /// A drafted plane's lean ([`Lean::Plane`]): `x` its new frame's x axis (the hinge) and
+    /// `z` its normal; `None` for rulings square to the pull.
+    pub(super) fn plane(x: Vec3, z: Vec3, p: Vec3) -> Option<Self> {
+        let dir = x.cross(z);
+        let rise = dir.dot(p);
+        (rise != 0.0 && rise.is_finite()).then(|| Self::Plane { dir: dir / rise })
+    }
+
+    /// A drafted cylinder's or cone's lean ([`Lean::Round`]).
+    pub(super) const fn round(origin: Point3, axis: Vec3, slope: f64) -> Self {
+        Self::Round {
+            origin,
+            axis,
+            slope,
+        }
+    }
+
+    /// The new ruling through the face's edge at `at` on the neutral plane: its point and
+    /// direction (rising 1 along the pull). A wall's is at its generator's end within `zone`
+    /// of `at` (`None` where neither end is there); a plane's, cylinder's or cone's is
+    /// through `at` itself (`None` at a cone's axis or for a ruling square to the pull).
+    fn ruling(&self, at: Point3, p: Vec3, zone: f64) -> Option<(Point3, Vec3)> {
+        let (generator, range, slope) = match self {
+            Self::Plane { dir } => return Some((at, *dir)),
+            &Self::Round {
+                origin,
+                axis,
+                slope,
+            } => {
+                let q = at - origin;
+                let radial = (q - axis * q.dot(axis)).normalized()?.as_vec();
+                let dir = axis + radial * slope;
+                let rise = dir.dot(p);
+                return (rise != 0.0 && rise.is_finite()).then(|| (at, dir / rise));
+            }
+            Self::Wall {
+                generator,
+                range,
+                slope,
+            } => (generator, range, *slope),
+        };
+        [
+            (range.min(), Approach::Above),
+            (range.max(), Approach::Below),
+        ]
+        .into_iter()
+        .find_map(|(u, side)| {
+            let g = generator.point(u);
+            if g.distance(at) > zone {
+                return None;
+            }
+            let d = *generator.jet::<1>(u, side).d.first()?;
+            let n = p.cross(d).normalized()?.as_vec();
+            Some((g, p + n * slope))
+        })
+    }
+
+    const fn is_wall(&self) -> bool {
+        matches!(self, Self::Wall { .. })
+    }
+}
+
+/// The drafted wall of a face on `net` (module docs), its outward sense `out` (+1 where the
+/// net's normal points out of the material): the wall's certified net as the new surface,
+/// how it moved, and its lean.
+///
+/// # Errors
+///
+/// [`DraftRefusal::NotSweptAlongPull`] for a net that is not such a sweep,
+/// [`DraftRefusal::PullInNeutralPlane`], [`DraftRefusal::WallFolds`] where the wall folds
+/// over its heights; [`DraftUnsupported::WallUndecided`] where the fold check does not decide
+/// and [`DraftUnsupported::WallNotCertified`] where the net is not certified within its aim;
+/// the wall's other errors as [`LocalDefect::Surface`].
+pub(super) fn wall_draft(
+    net: &NurbsSurface<3>,
+    out: f64,
+    d: &Pull,
+    face: FaceId,
+    res: Resolution,
+) -> Result<(Surface, Move, Lean), LocalError> {
+    let not_swept = || LocalError::from(DraftRefusal::NotSweptAlongPull { face });
+    let straight = |axis| net.degree(axis) == 1 && net.knots(axis).len() == 4;
+    let swapped = if straight(ParamAxis::V) {
+        false
+    } else if straight(ParamAxis::U) {
+        true
+    } else {
+        return Err(not_swept());
+    };
+    let across = if swapped { ParamAxis::V } else { ParamAxis::U };
+    let pts = net.points();
+    let weights = net.weights();
+    // The rows' pairs (first point, second point) along the section, with their weights.
+    let count = if swapped { pts.ncols() } else { pts.nrows() };
+    let at = |i: usize, j: usize| {
+        let (r, c) = if swapped { (j, i) } else { (i, j) };
+        let p = pts.get(r, c).copied();
+        let w = weights.map_or(Some(1.0), |w| w.get(r, c).copied());
+        p.zip(w)
+    };
+    let mut rows = Vec::with_capacity(count);
+    for i in 0..count {
+        let (Some((a, wa)), Some((b, wb))) = (at(i, 0), at(i, 1)) else {
+            return Err(not_swept());
+        };
+        if !(wa > 0.0 && wa == wb) {
+            return Err(not_swept());
+        }
+        rows.push((Point3::from(a), Point3::from(b), wa));
+    }
+    let zone = res.zone().mm();
+    let p = d.dir;
+    let &(a0, b0, _) = rows.first().ok_or_else(not_swept)?;
+    let e0 = b0 - a0;
+    for &(a, b, _) in &rows {
+        let e = b - a;
+        let lateral = e - p * e.dot(p);
+        if !((e - e0).length() <= zone && lateral.length() <= zone && (a - a0).dot(p).abs() <= zone)
+        {
+            return Err(not_swept());
+        }
+    }
+    let lambda = e0.dot(p);
+    if lambda.abs() <= zone {
+        return Err(not_swept());
+    }
+    let normal_across = p.dot(d.normal);
+    if normal_across.abs() < PULL_ACROSS_PLANE {
+        return Err(DraftRefusal::PullInNeutralPlane { face }.into());
+    }
+    // Heights along the pull above the neutral plane; the section is the rows' first points
+    // moved down to it.
+    let height = |x: Point3| (x - d.origin).dot(d.normal) / normal_across;
+    let generator_points: Vec<[f64; 3]> = rows
+        .iter()
+        .map(|&(a, _, _)| (a - p * height(a)).to_array())
+        .collect();
+    let generator_weights = weights.map(|_| rows.iter().map(|&(_, _, w)| w).collect());
+    let knots =
+        KnotVector::new(net.degree(across), net.knots(across).to_vec()).map_err(|_| not_swept())?;
+    let generator = Curve::Nurbs(Arc::new(
+        NurbsCurve::new(knots, generator_points, generator_weights).map_err(|_| not_swept())?,
+    ));
+    let ks = net.knots(across);
+    let (Some(&u0), Some(&u1)) = (ks.first(), ks.last()) else {
+        return Err(not_swept());
+    };
+    let range = Extent1d::new(u0, u1).ok_or_else(not_swept)?;
+    // The face's heights lie within its control points' (positive weights: the hull).
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &(a, b, _) in &rows {
+        for x in [a, b] {
+            lo = lo.min(height(x));
+            hi = hi.max(height(x));
+        }
+    }
+    let span = hi - lo;
+    let heights = Extent1d::new(lo - WALL_MARGIN * span, hi + WALL_MARGIN * span)
+        .filter(|h| h.max() > h.min())
+        .ok_or_else(not_swept)?;
+    // The net's normal against the generator's left normal `n = p x G'`: `G' x e` is
+    // `-lambda n` with the straight direction as v, `+lambda n` as u. The outward normal is
+    // `sigma n`, and `t n = -tan(theta) sigma n`.
+    let sigma = -out * lambda.signum() * if swapped { -1.0 } else { 1.0 };
+    let slope = -scx_num::fmath::tan(d.angle) * sigma;
+    let defect =
+        |e: ProceduralError| LocalError::from(LocalDefect::Surface(SurfaceError::Procedural(e)));
+    let folds = |e: ProceduralError| match e {
+        ProceduralError::SelfIntersecting { .. } => DraftRefusal::WallFolds { face }.into(),
+        e => defect(e),
+    };
+    let wall = DraftWall::new(&generator, range, p, slope, heights, res).map_err(folds)?;
+    if let Fold::Undecided { .. } = wall.fold() {
+        return Err(DraftUnsupported::WallUndecided { face }.into());
+    }
+    let surface = Procedural::new(wall).map_err(folds)?;
+    if !matches!(surface.proof(), NetProof::Certified { .. }) {
+        return Err(DraftUnsupported::WallNotCertified { face }.into());
+    }
+    Ok((
+        Surface::Nurbs(Arc::new(surface.net().clone())),
+        Move::Wall,
+        Lean::Wall {
+            generator,
+            range,
+            slope,
+        },
+    ))
+}
+
+/// The edges between a drafted wall and another drafted wall, plane, cylinder or cone
+/// (`leans`) that are
+/// lines along the pull where both faces' new rulings agree (module docs): each the line
+/// through its point on the wall's generator along the wall's new ruling, running as the old
+/// edge did. Rulings that differ by more than the zone over the edge's heights (a corner of
+/// the outline) are left to be met.
+pub(super) fn given_edges(
+    body: &Brep,
+    leans: &BTreeMap<FaceId, Lean>,
+    d: &Pull,
+) -> BTreeMap<EdgeId, Curve> {
+    let zone = body.resolution().zone().mm();
+    let p = d.dir;
+    let mut out = BTreeMap::new();
+    let edges: BTreeSet<EdgeId> = leans
+        .keys()
+        .filter_map(|&f| body.face(f))
+        .flat_map(|f| f.uses().map(|u| u.edge().id()).collect::<Vec<_>>())
+        .collect();
+    for e in edges {
+        let Some(edge) = body.edge(e) else { continue };
+        let faces: Vec<FaceId> = edge.fins().map(|x| x.face).collect();
+        let [fa, fb] = faces[..] else { continue };
+        let (Some(la), Some(lb)) = (leans.get(&fa), leans.get(&fb)) else {
+            continue;
+        };
+        if !(la.is_wall() || lb.is_wall()) {
+            continue;
+        }
+        // The point on a wall's generator where there is one.
+        let (la, lb) = if la.is_wall() { (la, lb) } else { (lb, la) };
+        let EdgeShape::Curve {
+            curve: Curve::Line(old),
+            ..
+        } = edge.shape()
+        else {
+            continue;
+        };
+        let w = old.direction();
+        let wn = w.dot(d.normal);
+        if wn == 0.0 {
+            continue;
+        }
+        let foot = old.origin() + w * ((d.origin - old.origin()).dot(d.normal) / wn);
+        let (Some((ga, da)), Some((_, db))) = (la.ruling(foot, p, zone), lb.ruling(foot, p, zone))
+        else {
+            continue;
+        };
+        let reach = [edge.start(), edge.end()]
+            .iter()
+            .map(|v| (v.point() - foot).dot(p).abs())
+            .fold(0.0_f64, f64::max);
+        if (da - db).length() * reach > zone {
+            continue;
+        }
+        let dir = if da.dot(w) < 0.0 { -da } else { da };
+        if let Ok(line) = Line::new(ga, dir) {
+            out.insert(e, Curve::Line(line));
+        }
+    }
+    out
+}

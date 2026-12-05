@@ -25,9 +25,9 @@
 //!
 //! [`LawRound::CrossSection`]'s sections are the ball's great circles, the same either side
 //! of a break, so the pieces' faces meet on one section. [`LawRound::RollingBall`]'s touch
-//! circles differ either side of a corner (the slope changes): the pin joins them by the
-//! corner ball's zone where the round dips there and by the pieces' crossing where it peaks.
-//! Neither is built, so such a corner is refused by name ([`SizeError::LawCornerRolling`]).
+//! circles differ either side of a corner (the slope changes): the pieces end on them, and the
+//! corner ball's zone (where its circles lie apart) or the pieces' crossing (where they run
+//! past each other) joins them ([`crate::law_corner`]).
 //!
 //! Asks with no law of several pieces or edges cost one scan of the asks and nothing else.
 
@@ -67,8 +67,7 @@ pub(crate) struct Cut {
 ///
 /// [`InsertError::Plan`] with a [`SizeError`] for a law whose `from` is not an end of its
 /// chain ([`SizeError::LawNotOnEdge`]), edges that are not one open chain from there
-/// ([`SizeError::LawChain`]), a rolling-ball law with a corner
-/// ([`SizeError::LawCornerRolling`]), or an edge that does not cut
+/// ([`SizeError::LawChain`]), or an edge that does not cut
 /// ([`SizeError::LawBreaks`]); [`InsertError::Full`] and [`InsertError::Finish`] for the
 /// draft.
 pub(crate) fn cut(
@@ -97,18 +96,8 @@ pub(crate) fn cut(
         if !placed(ask) {
             continue;
         }
-        let Some(&first) = ask.edges.first() else {
+        if ask.edges.is_empty() {
             continue;
-        };
-        if law.round() == LawRound::RollingBall
-            && let Some(j) = (1..law.pieces()).find(|&j| law.corner(j))
-        {
-            let at = law.breaks().get(j).copied().unwrap_or(f64::NAN);
-            return Err(refuse(
-                i,
-                first,
-                SizeError::LawCornerRolling { edge: first, at },
-            ));
         }
         let links = chain(body, &ask.edges, law.from()).map_err(|(e, c)| refuse(i, e, c))?;
         let total: f64 = links.iter().map(|l| l.share).sum();

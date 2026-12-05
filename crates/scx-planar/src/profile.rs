@@ -15,11 +15,13 @@
 //! | `Seg2::end()` of a bad Bezier is `Vec2::UNDEF` | none: a [`Bezier`] has an end |
 //! | points are `Vec2` | [`Point2`] |
 //! | `Loop2::{signed_area, ..}`, `Region2` | none here (areas are [`Region`](crate::Region)'s) |
+//! | `Region2::extent_along(d, eps)`, `seg_max_along`, `span_max_along` | [`Loop2::extent_along`] (the outer loop; holes lie inside it), [`Seg2::max_along`]; `d` a [`UnitVec2`], so no non-unit refusal; `None` becomes [`ProfileError`] |
+//! | `simple_loops`, `simple_loops_with_data` | [`simple_loops`], one function carrying data (use `()` for none) |
 
 use core::fmt;
 
 use scx_num::error::ErrorKind;
-use scx_num::vector2d::Point2;
+use scx_num::vector2d::{Point2, UnitVec2, Vec2};
 
 /// Highest degree of a [`Bezier`].
 pub const MAX_BEZIER_DEGREE: usize = 9;
@@ -37,6 +39,16 @@ pub enum ProfileError {
         /// The degree asked for.
         degree: usize,
     },
+    /// The loop has no segment.
+    EmptyLoop,
+    /// The tolerance is not finite and above 0.
+    Tolerance,
+    /// A segment is malformed: a coordinate, radius, start or sweep that is not finite, a
+    /// radius not above 0, an arc of more than two turns, a weight that is not finite and
+    /// above 0.
+    Malformed,
+    /// A span would not tighten to the tolerance within [`MAX_EXTENT_PIECES`] halvings.
+    NotTight,
 }
 
 impl ProfileError {
@@ -51,6 +63,10 @@ impl ProfileError {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::BezierDegree { .. } => "profile_bezier_degree",
+            Self::EmptyLoop => "profile_empty_loop",
+            Self::Tolerance => "profile_tolerance",
+            Self::Malformed => "profile_malformed",
+            Self::NotTight => "profile_not_tight",
         }
     }
 }
@@ -62,6 +78,15 @@ impl fmt::Display for ProfileError {
                 f,
                 "a Bezier of degree {degree} is not one (1 to {MAX_BEZIER_DEGREE})"
             ),
+            Self::EmptyLoop => f.write_str("the loop has no segment"),
+            Self::Tolerance => f.write_str("the tolerance is not finite and above 0"),
+            Self::Malformed => f.write_str("a segment is malformed"),
+            Self::NotTight => {
+                write!(
+                    f,
+                    "a span did not tighten within {MAX_EXTENT_PIECES} pieces"
+                )
+            }
         }
     }
 }
@@ -290,4 +315,269 @@ impl Loop2 {
             segs: self.segs.iter().rev().map(Seg2::reversed).collect(),
         }
     }
+}
+
+/// The most pieces [`Loop2::extent_along`] halves one span into before it gives up (the
+/// pin's `MAX_EXTENT_PIECES`).
+pub const MAX_EXTENT_PIECES: usize = 4096;
+
+/// A homogeneous control point `[x w, y w, w]`.
+pub type H2 = [f64; 3];
+
+fn h(p: Point2, w: f64) -> H2 {
+    [p.x * w, p.y * w, w]
+}
+
+fn finite2(p: Point2) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+/// The point of a homogeneous control point.
+fn point_of(p: H2) -> Point2 {
+    Point2::new(p[0] / p[2], p[1] / p[2])
+}
+
+/// A span split in half (de Casteljau at 1/2): the left and the right halves.
+fn halves(c: &[H2]) -> (Vec<H2>, Vec<H2>) {
+    let mut q = c.to_vec();
+    let mut left: Vec<H2> = q.first().copied().into_iter().collect();
+    let mut right: Vec<H2> = q.last().copied().into_iter().collect();
+    while q.len() > 1 {
+        q = q
+            .iter()
+            .zip(q.iter().skip(1))
+            .map(|(&[ax, ay, aw], &[bx, by, bw])| {
+                [(ax + bx) * 0.5, (ay + by) * 0.5, (aw + bw) * 0.5]
+            })
+            .collect();
+        left.extend(q.first().copied());
+        right.extend(q.last().copied());
+    }
+    right.reverse();
+    (left, right)
+}
+
+impl Seg2 {
+    /// Its homogeneous Bézier spans, in the direction it runs: a line one span of degree 1,
+    /// an arc rational quadratic spans of at most a quarter turn each (the middle weight the
+    /// cosine of half the span's angle, Piegl and Tiller section 7.3), the others their own
+    /// control points. `None` for an arc of a non-finite or more than two turns' sweep.
+    #[must_use]
+    pub fn spans(&self) -> Option<Vec<Vec<H2>>> {
+        Some(match *self {
+            Self::Line { a, b } => vec![vec![h(a, 1.0), h(b, 1.0)]],
+            Self::Arc {
+                centre,
+                radius,
+                start,
+                sweep,
+            } => {
+                if !(sweep.is_finite() && sweep.abs() <= 2.0 * core::f64::consts::TAU) {
+                    return None;
+                }
+                // (at most eight quarter turns: the cast is of a small whole number)
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let n = (sweep.abs() / core::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+                #[allow(clippy::cast_precision_loss)]
+                let step = sweep / n as f64;
+                let half = step * 0.5;
+                let w = scx_num::fmath::cos(half);
+                let at = |angle: f64, r: f64| {
+                    let (s, c) = scx_num::fmath::sin_cos(angle);
+                    Point2::new(centre.x + r * c, centre.y + r * s)
+                };
+                (0..n)
+                    .map(|i| {
+                        #[allow(clippy::cast_precision_loss)]
+                        let a = start + step * i as f64;
+                        vec![
+                            h(at(a, radius), 1.0),
+                            h(at(a + half, radius / w), w),
+                            h(at(a + step, radius), 1.0),
+                        ]
+                    })
+                    .collect()
+            }
+            Self::Cubic { p0, p1, p2, p3 } => {
+                vec![vec![h(p0, 1.0), h(p1, 1.0), h(p2, 1.0), h(p3, 1.0)]]
+            }
+            Self::Conic { a, apex, b, w } => vec![vec![h(a, 1.0), h(apex, w), h(b, 1.0)]],
+            Self::Bezier(b) => vec![b.controls().iter().map(|&q| h(q, 1.0)).collect()],
+        })
+    }
+
+    /// The greatest `d . p` over the points `p` of the segment: a line's ends; an arc's ends,
+    /// or its circle's point along `d` where the arc passes it; any other curve to within
+    /// `eps`, by halving its spans until their control points' projections bound the extreme
+    /// that tightly (the pin's `seg_max_along`).
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError::Tolerance`] for an `eps` not finite and above 0;
+    /// [`ProfileError::Malformed`]; [`ProfileError::NotTight`].
+    pub fn max_along(&self, d: UnitVec2, eps: f64) -> Result<f64, ProfileError> {
+        self.max_along_by(d.as_vec(), eps)
+    }
+
+    /// [`Seg2::max_along`] along `d`, unit within rounding (its negation is, too).
+    fn max_along_by(&self, d: Vec2, eps: f64) -> Result<f64, ProfileError> {
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(ProfileError::Tolerance);
+        }
+        let along = |p: Point2| d.x * p.x + d.y * p.y;
+        match *self {
+            Self::Line { a, b } => {
+                if !(finite2(a) && finite2(b)) {
+                    return Err(ProfileError::Malformed);
+                }
+                Ok(along(a).max(along(b)))
+            }
+            Self::Arc {
+                centre,
+                radius,
+                start,
+                sweep,
+            } => {
+                if !(finite2(centre)
+                    && radius.is_finite()
+                    && radius > 0.0
+                    && start.is_finite()
+                    && sweep.is_finite())
+                {
+                    return Err(ProfileError::Malformed);
+                }
+                let (Some(from), Some(to)) = (self.start(), self.end()) else {
+                    return Err(ProfileError::Malformed);
+                };
+                let ends = along(from).max(along(to));
+                // The circle's point furthest along `d` is at angle `atan2(d)`; the arc holds
+                // it when that angle lies within its sweep.
+                let toward = scx_num::fmath::atan2(d.y, d.x);
+                let into = ((toward - start) * sweep.signum()).rem_euclid(core::f64::consts::TAU);
+                Ok(if into <= sweep.abs() {
+                    along(centre) + radius
+                } else {
+                    ends
+                })
+            }
+            _ => {
+                let mut best = f64::NEG_INFINITY;
+                for span in self.spans().ok_or(ProfileError::Malformed)? {
+                    best = best.max(span_max_along(&span, d.x, d.y, eps)?);
+                }
+                Ok(best)
+            }
+        }
+    }
+}
+
+/// The greatest `d . p` over a homogeneous Bézier span with positive weights, within `eps`:
+/// the span lies in its control points' hull, so their greatest projection bounds it above
+/// and its ends' bound it below; halve until the two meet (the pin's `span_max_along`).
+fn span_max_along(span: &[H2], dx: f64, dy: f64, eps: f64) -> Result<f64, ProfileError> {
+    let along = |q: &H2| {
+        let p = point_of(*q);
+        dx * p.x + dy * p.y
+    };
+    let ends = |s: &[H2]| match (s.first(), s.last()) {
+        (Some(a), Some(b)) => Ok(along(a).max(along(b))),
+        _ => Err(ProfileError::Malformed),
+    };
+    let hull = |s: &[H2]| s.iter().map(along).fold(f64::NEG_INFINITY, f64::max);
+    if span.len() < 2
+        || !span
+            .iter()
+            .all(|q| q[2] > 0.0 && q.iter().all(|c| c.is_finite()))
+    {
+        return Err(ProfileError::Malformed);
+    }
+    let mut best = ends(span)?;
+    let mut stack = vec![span.to_vec()];
+    let mut pieces = 0_usize;
+    while let Some(s) = stack.pop() {
+        pieces += 1;
+        if pieces > MAX_EXTENT_PIECES {
+            return Err(ProfileError::NotTight);
+        }
+        best = best.max(ends(&s)?);
+        if hull(&s) <= best + eps {
+            continue;
+        }
+        let (left, right) = halves(&s);
+        stack.push(left);
+        stack.push(right);
+    }
+    if best.is_finite() {
+        Ok(best)
+    } else {
+        Err(ProfileError::Malformed)
+    }
+}
+
+impl Loop2 {
+    /// Its extent along the unit direction `d`: the least and the greatest `d . p` over its
+    /// points (the pin's `Region2::extent_along` of the outer loop; its holes lie inside it).
+    /// Lines and arcs exactly; conics and Béziers to within `eps` ([`Seg2::max_along`]).
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError::EmptyLoop`]; those of [`Seg2::max_along`].
+    pub fn extent_along(&self, d: UnitVec2, eps: f64) -> Result<(f64, f64), ProfileError> {
+        if !(eps.is_finite() && eps > 0.0) {
+            return Err(ProfileError::Tolerance);
+        }
+        if self.segs.is_empty() {
+            return Err(ProfileError::EmptyLoop);
+        }
+        let (d, back) = (d.as_vec(), -d.as_vec());
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for seg in &self.segs {
+            hi = hi.max(seg.max_along_by(d, eps)?);
+            lo = lo.min(-seg.max_along_by(back, eps)?);
+        }
+        if lo.is_finite() && hi.is_finite() {
+            Ok((lo, hi))
+        } else {
+            Err(ProfileError::Malformed)
+        }
+    }
+}
+
+/// A closed loop, each segment with a key for where it starts and data to carry, split where
+/// it passes a point twice (`same` keys for two of its segments) into loops that pass every
+/// point once (the pin's `simple_loops_with_data`; for no data use `()`). Each split leaves
+/// two shorter loops, so the work is bounded by the segment count. Each loop comes with the
+/// data of its segments, in order.
+pub fn simple_loops<K: Clone, T: Clone>(
+    segs: Vec<(K, Seg2, T)>,
+    same: impl Fn(&K, &K) -> bool,
+) -> Vec<(Loop2, Vec<T>)> {
+    let mut todo = vec![segs];
+    let mut out = Vec::new();
+    while let Some(segs) = todo.pop() {
+        let repeat = segs.iter().enumerate().find_map(|(i, a)| {
+            segs.iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, b)| same(&a.0, &b.0))
+                .map(|(j, _)| (i, j))
+        });
+        if let Some((i, j)) = repeat {
+            // segments i..j close a loop of their own; the rest, from j round to i, another
+            let inner: Vec<(K, Seg2, T)> = segs.get(i..j).map_or_default(<[_]>::to_vec);
+            let rest: Vec<(K, Seg2, T)> = segs
+                .get(j..)
+                .into_iter()
+                .flatten()
+                .chain(segs.get(..i).into_iter().flatten())
+                .cloned()
+                .collect();
+            todo.push(inner);
+            todo.push(rest);
+        } else {
+            let (segs, data) = segs.into_iter().map(|(_, s, data)| (s, data)).unzip();
+            out.push((Loop2 { segs }, data));
+        }
+    }
+    out
 }

@@ -16,6 +16,9 @@ use scx_import_sc::record::{
 };
 use scx_num::error::ErrorKind;
 
+/// An edit of an offset definition's record.
+type OffsetEdit = fn(&mut OffsetDefinitionRecord);
+
 fn refused(b: &Brep) -> (Site, C) {
     let Err(e) = b.validate() else {
         panic!("accepted")
@@ -515,6 +518,7 @@ fn free() -> SupportRecord {
         kind: SupportKindRecord::Free,
         form: net(),
         revolution: None,
+        plane: None,
     }
 }
 
@@ -764,6 +768,50 @@ fn blend_definitions_are_checked_for_structure() {
         None
     );
 
+    // Offsets.
+    let offset_with = |f: OffsetEdit| {
+        let mut d = OffsetDefinitionRecord {
+            base: net(),
+            distance: -0.5,
+            bound: 1e-6,
+            map: ParameterMapRecord {
+                a: [0.0; 2],
+                b: [1.0; 2],
+                swapped: false,
+            },
+        };
+        f(&mut d);
+        blend_why(BlendDefinition::Offset(Box::new(d)))
+    };
+    let bad_offset: [(OffsetEdit, Option<(&str, W)>); 8] = [
+        (|_| {}, None),
+        (
+            |o| o.base.v_knots.push(1.0),
+            Some(("offset.base", W::SurfaceKnotCount)),
+        ),
+        (
+            |o| o.distance = f64::NAN,
+            Some(("offset", W::DefinitionNumbers)),
+        ),
+        (
+            |o| o.bound = f64::INFINITY,
+            Some(("offset", W::DefinitionNumbers)),
+        ),
+        (
+            |o| o.map.a[1] = f64::NAN,
+            Some(("offset", W::DefinitionNumbers)),
+        ),
+        (
+            |o| o.distance = 0.0,
+            Some(("offset.distance", W::OffsetDistance)),
+        ),
+        (|o| o.bound = -1e-9, Some(("offset.bound", W::OffsetBound))),
+        (|o| o.map.b[0] = 0.0, Some(("offset.map", W::OffsetMap))),
+    ];
+    for (edit, want) in bad_offset {
+        assert_eq!(offset_with(edit), want);
+    }
+
     // Exact rounds.
     assert_eq!(
         blend_why(exact_with(|r| r.supports[0] =
@@ -867,4 +915,196 @@ fn bad_circles_and_intervals_are_refused() {
     assert_eq!(refused(&b), (Site::Edge(0), C::EmptyInterval));
     b.edges[0].interval = [f64::NAN, 1.0];
     assert_eq!(refused(&b), (Site::Edge(0), C::Coordinate));
+}
+
+fn sweep_why(f: impl FnOnce(&mut scx_import_sc::record::sweep::SweepDefinition)) -> Option<C> {
+    let mut d = common::record_samples::sweep();
+    f(&mut d);
+    Surface::Sweep {
+        definition: Box::new(d),
+    }
+    .validate(MAX_ITEMS)
+    .err()
+    .map(|e| e.cause)
+}
+
+#[test]
+fn sweep_definitions_are_checked_for_structure_in_the_pins_order() {
+    use scx_import_sc::record::SweepWhy as W;
+    use scx_import_sc::record::sweep::{MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepMotion};
+    type Edit = Box<dyn Fn(&mut scx_import_sc::record::sweep::SweepDefinition)>;
+    let motion = |f: fn(
+        &mut [f64; 3],
+        &mut f64,
+        &mut Option<scx_import_sc::record::sweep::RadialLaw>,
+    )|
+     -> Edit {
+        Box::new(move |d| {
+            let SweepMotion::Screw {
+                axis, pitch, law, ..
+            } = &mut d.motion;
+            f(axis, pitch, law);
+        })
+    };
+    assert_eq!(sweep_why(|_| {}), None);
+    assert_eq!(
+        sweep_why(|d| {
+            let SweepMotion::Screw { law, .. } = &mut d.motion;
+            *law = None;
+        }),
+        None,
+        "a sweep without a law"
+    );
+    let cases: Vec<(Edit, C)> = vec![
+        (
+            Box::new(|d| {
+                d.profile = Curve::Line {
+                    start: [0.0; 3],
+                    end: [1.0, 0.0, 0.0],
+                }
+            }),
+            C::Sweep(W::Profile),
+        ),
+        (motion(|a, _, _| a[2] = 1.1), C::Sweep(W::Axis)),
+        (motion(|_, p, _| *p = 0.0), C::Sweep(W::Pitch)),
+        (
+            motion(|_, _, l| {
+                l.as_mut().unwrap().offsets.pop();
+            }),
+            C::Sweep(W::LawCounts),
+        ),
+        (
+            motion(|_, _, l| {
+                let l = l.as_mut().unwrap();
+                l.angles = vec![0.0; MAX_LAW + 1];
+                l.offsets = vec![0.0; MAX_LAW + 1];
+            }),
+            C::Sweep(W::LawCounts),
+        ),
+        (
+            motion(|_, _, l| l.as_mut().unwrap().angles = vec![1.0, 1.0]),
+            C::Sweep(W::LawAngles),
+        ),
+        (
+            motion(|_, _, l| l.as_mut().unwrap().direction = [0.0, 0.0, 1.0]),
+            C::Sweep(W::LawDirection),
+        ),
+        (
+            Box::new(|d| {
+                d.stations = vec![0.0];
+                d.half_angles = vec![];
+            }),
+            C::Sweep(W::Stations),
+        ),
+        (
+            Box::new(|d| {
+                d.stations = (0..=MAX_STATIONS).map(|i| i as f64).collect();
+                d.half_angles = vec![0.1; MAX_STATIONS];
+            }),
+            C::Sweep(W::Stations),
+        ),
+        (
+            Box::new(|d| d.half_angles.push(0.1)),
+            C::Sweep(W::HalfAngleCount),
+        ),
+        (Box::new(|d| d.stations[2] = 0.5), C::Sweep(W::StationOrder)),
+        (Box::new(|d| d.half_angles[0] = 0.0), C::Sweep(W::HalfAngle)),
+        (
+            Box::new(|d| d.half_angles[1] = MAX_HALF_ANGLE * 1.01),
+            C::Sweep(W::HalfAngle),
+        ),
+        (Box::new(|d| d.bound = -1e-9), C::Sweep(W::Bound)),
+        (Box::new(|d| d.bound = 1e3 * 1.01), C::Sweep(W::Bound)),
+        (Box::new(|d| d.map.b[1] = 0.0), C::Sweep(W::MapScale)),
+        (Box::new(|d| d.map.a[0] = f64::NAN), C::Coordinate),
+        (motion(|_, p, _| *p = f64::INFINITY), C::Coordinate),
+    ];
+    for (i, (edit, want)) in cases.into_iter().enumerate() {
+        assert_eq!(sweep_why(edit), Some(want), "case {i}");
+    }
+    // The half angle at its widest is accepted.
+    assert_eq!(sweep_why(|d| d.half_angles[0] = MAX_HALF_ANGLE), None);
+}
+
+#[test]
+fn a_blend_offset_is_checked_with_its_blend_and_numbers() {
+    use BlendWhy as W;
+    type Case = (fn(&mut BlendOffsetRecord), Option<(&'static str, W)>);
+    let with = |f: fn(&mut BlendOffsetRecord)| {
+        let mut o = BlendOffsetRecord {
+            blend: ProceduralBlendRecord {
+                definition: procedural(None),
+                net: net(),
+            },
+            distance: 0.5,
+            net_bound: 1e-6,
+        };
+        f(&mut o);
+        blend_why(BlendDefinition::BlendOffset(Box::new(o)))
+    };
+    let cases: [Case; 8] = [
+        (|_| {}, None),
+        (
+            |o| o.distance = f64::NAN,
+            Some(("blend_offset.distance", W::DefinitionNumbers)),
+        ),
+        (
+            |o| o.distance = 0.0,
+            Some(("blend_offset.distance", W::OffsetDistance)),
+        ),
+        (|o| o.distance = -0.5, None),
+        (
+            |o| o.net_bound = f64::INFINITY,
+            Some(("blend_offset.net_bound", W::DefinitionNumbers)),
+        ),
+        (
+            |o| o.net_bound = -1e-9,
+            Some(("blend_offset.net_bound", W::OffsetBound)),
+        ),
+        (
+            |o| o.blend.net.v_knots.push(1.0),
+            Some(("net", W::SurfaceKnotCount)),
+        ),
+        // The offset blend counts as the outer level: two more nest, a third is too deep.
+        (
+            |o| {
+                let mut inner = None;
+                for _ in 0..3 {
+                    inner = Some(ProceduralBlendRecord {
+                        definition: procedural(inner.take()),
+                        net: net(),
+                    });
+                }
+                o.blend.definition = procedural(inner);
+            },
+            Some(("definition.supports", W::TooDeep)),
+        ),
+    ];
+    for (i, (edit, want)) in cases.into_iter().enumerate() {
+        assert_eq!(with(edit), want, "case {i}");
+    }
+}
+
+#[test]
+fn a_plane_support_needs_finite_numbers_and_scales() {
+    use BlendWhy as W;
+    let plane_with = |f: fn(&mut PlaneSupportRecord)| {
+        proc(|d| {
+            let mut s = common::record_samples::plane_support();
+            if let SupportRecord::Nurbs { form, plane, .. } = &mut s {
+                *form = net();
+                f(plane.as_mut().unwrap());
+            }
+            d.supports[0] = s;
+        })
+    };
+    assert_eq!(blend_why(plane_with(|_| {})), None);
+    assert_eq!(
+        blend_why(plane_with(|p| p.uv_scale[1] = 0.0)),
+        Some(("definition.supports", W::PlaneSupport))
+    );
+    assert_eq!(
+        blend_why(plane_with(|p| p.x_axis[0] = f64::NAN)),
+        Some(("definition.supports", W::PlaneSupport))
+    );
 }

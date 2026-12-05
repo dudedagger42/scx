@@ -678,7 +678,7 @@ fn bend_zone(
     // the `b` panel's tangent line.
     let (near_line, far_line) = (-setback, width - setback);
     let (near, far) = (bend.ends.near, bend.ends.far);
-    let outer = |p: PanelId| dev.panel(p).map_or(&[][..], |f| f.outline.outer());
+    let outline = |p: PanelId| dev.panel(p).map(|f| &f.outline);
     let mut fits = Vec::new();
     let zone = if width > 0.0 && (near.1 > near.0 || far.1 > far.0) {
         let (n0, n1, f0, f1) = (
@@ -702,7 +702,7 @@ fn bend_zone(
                     thickness,
                     rule,
                     frame,
-                    (outer(joint.a.panel), outer(joint.b.panel)),
+                    (outline(joint.a.panel), outline(joint.b.panel)),
                     (from, to),
                     budget,
                 )
@@ -790,9 +790,9 @@ fn bend_zone(
         let mut side = |relief: Relief, u: f64, way: f64| match (relief, tail) {
             (Relief::Outline, Tail::Keep) => {
                 Ok(
-                    side_reach(flat.outline.outer(), frame, (line, depth), u, way, budget)
+                    side_reach(&flat.outline, frame, (line, depth), u, way, budget)
                         .map_err(refused)?
-                        .map(|x| x + way * REACH_TOL),
+                        .map(|(x, y)| (x + way * REACH_TOL, y + way * REACH_TOL)),
                 )
             }
             _ => Ok::<_, Refusal>(None),
@@ -805,33 +805,50 @@ fn bend_zone(
             (Tail::Trim, _) => (u0.min(u1) - reach, u0.max(u1) + reach),
             (Tail::Keep, None) => continue,
             (Tail::Keep, Some((lo, hi))) => (
-                sides.0.unwrap_or_else(|| {
-                    if lo >= u0 - EDGE_TOL || relieved(bend.relief.0) {
-                        u0 - reach
-                    } else {
-                        u0
-                    }
-                }),
-                sides.1.unwrap_or_else(|| {
-                    if hi <= u1 + EDGE_TOL || relieved(bend.relief.1) {
-                        u1 + reach
-                    } else {
-                        u1
-                    }
-                }),
+                sides.0.map_or_else(
+                    || {
+                        if lo >= u0 - EDGE_TOL || relieved(bend.relief.0) {
+                            u0 - reach
+                        } else {
+                            u0
+                        }
+                    },
+                    |(x, y)| x.min(y),
+                ),
+                sides.1.map_or_else(
+                    || {
+                        if hi <= u1 + EDGE_TOL || relieved(bend.relief.1) {
+                            u1 + reach
+                        } else {
+                            u1
+                        }
+                    },
+                    |(x, y)| x.max(y),
+                ),
             ),
         };
         if s1 > s0 {
-            // Past each end by what the tail asks, along the end's own line; square across just
-            // past a side the end follows.
+            // Past each end by what the tail asks, along the end's own line; just past a side
+            // the end follows, on each of the band's lines (`far` its far one).
             let (e0, e1) = (s0 - u0, s1 - u1);
-            let at_start = |across: f64| sides.0.unwrap_or_else(|| end_at(starts, across) + e0);
-            let at_end = |across: f64| sides.1.unwrap_or_else(|| end_at(ends, across) + e1);
+            let on = |(x, y): (f64, f64), far: bool| if far { y } else { x };
+            let at_start = |far: bool| {
+                let across = if far { line + depth } else { line };
+                sides
+                    .0
+                    .map_or_else(|| end_at(starts, across) + e0, |s| on(s, far))
+            };
+            let at_end = |far: bool| {
+                let across = if far { line + depth } else { line };
+                sides
+                    .1
+                    .map_or_else(|| end_at(ends, across) + e1, |s| on(s, far))
+            };
             let corners = [
-                frame.at(at_start(line), line),
-                frame.at(at_end(line), line),
-                frame.at(at_end(line + depth), line + depth),
-                frame.at(at_start(line + depth), line + depth),
+                frame.at(at_start(false), line),
+                frame.at(at_end(false), line),
+                frame.at(at_end(true), line + depth),
+                frame.at(at_start(true), line + depth),
             ];
             let region = Outline::new(polygon(&corners), Vec::new()).map_err(|e| {
                 SheetError::Defect(SheetDefect::Trim {

@@ -3,7 +3,7 @@
 
 use scx_brep::op::{Done, Outcome};
 use scx_brep::{Brep, Changes};
-use scx_brep::{EdgeId, Entity, Operand, VertexId};
+use scx_brep::{EdgeId, Entity, FaceId, Operand, VertexId};
 use scx_num::units::Length;
 use std::borrow::Cow;
 
@@ -69,6 +69,10 @@ pub struct StitchReport {
     /// What the stitch left open because it could not prove the answer, in the order of
     /// the result's ids.
     pub left: Vec<Left>,
+    /// Each lamina sliver taken out of its sheet before the stitch, by sheet then id: a
+    /// face whose every curve edge is open and proved within coincidence of its other edges
+    /// all along it (the pin's `remove_laminar_slivers`). It is in no result.
+    pub removed: Vec<(Operand, FaceId)>,
 }
 
 impl StitchReport {

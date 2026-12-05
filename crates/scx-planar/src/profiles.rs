@@ -310,7 +310,7 @@ const ELLIPSE_TURN_CHORDS: u32 = 96;
 
 /// Where a flat piece of the arrangement came from.
 #[derive(Debug, Clone, Copy)]
-enum Origin {
+pub(crate) enum Origin {
     /// An input line, arc or circle, as joined.
     Plain(usize),
     /// The chord from `s0` to `s1` (the parameter of [`Segment::point_at`]) of `seg`, the
@@ -332,7 +332,7 @@ impl Origin {
 }
 
 /// How many chords stand for the general segment `seg`.
-fn chords(seg: &Segment) -> usize {
+pub(crate) fn chords(seg: &Segment) -> usize {
     match seg.ellipse_angles() {
         Some((_, sweep)) => {
             let need = f64::from(ELLIPSE_TURN_CHORDS) * sweep.abs() / TAU;
@@ -345,7 +345,7 @@ fn chords(seg: &Segment) -> usize {
 }
 
 /// The point of `seg` at `s`, its own ends exactly at 0 and 1.
-fn at(seg: &Segment, s: f64) -> Point2 {
+pub(crate) fn at(seg: &Segment, s: f64) -> Point2 {
     if s <= 0.0 {
         seg.start()
     } else if s >= 1.0 {
@@ -393,10 +393,16 @@ fn exact_loop(segs: &[Segment], faces: &[usize], origins: &[Origin], zone: f64) 
         .filter_map(|&f| origins.get(f).copied())
         .filter(|o| matches!(o, Origin::Chord { .. }))
         .collect();
+    exact_loop_on(segs, &chords, zone)
+}
+
+/// [`exact_loop`] against `chords` (all `Origin::Chord`) that the loop may lie on, however
+/// they were gathered: a region Boolean gives every chord of both operands.
+pub(crate) fn exact_loop_on(segs: &[Segment], chords: &[Origin], zone: f64) -> Vec<Segment> {
     if chords.is_empty() {
         return segs.to_vec();
     }
-    let tags: Vec<Option<Run>> = segs.iter().map(|s| on_chords(s, &chords, zone)).collect();
+    let tags: Vec<Option<Run>> = segs.iter().map(|s| on_chords(s, chords, zone)).collect();
     let n = segs.len();
     let joins = |i: usize| -> bool {
         let prev = tags.get((i + n - 1) % n).copied().flatten();

@@ -24,7 +24,7 @@
 //! the slanted box corner as a body of volume 0, or one off by 0.046. Those figures are the
 //! sentinels this file exists for, not truths: every expectation here is a closed form.
 //!
-//! **`KNOWN`** was measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the commit in
+//! **`KNOWN`** was measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the commit in
 //! `suite`'s module doc), through the `blend-suite` integration branch: of the 16 rows, the two
 //! uncut box references are right; the 12 L-block rows are unsupported by name
 //! (`blend_unrolled`, BL16: a split line inside the concave band), where the uncut L-block
@@ -237,16 +237,6 @@ const KNOWN: &[Known] = &[
         row: "W/lblock-2strips-floor",
     },
     Known {
-        case: "lblock-1strip-y19-*",
-        cause: L_CAUSE,
-        row: "W/lblock-1strip-y19",
-    },
-    Known {
-        case: "lblock-1strip-y17.5-*",
-        cause: L_CAUSE,
-        row: "W/lblock-1strip-y17.5",
-    },
-    Known {
         case: "lblock-3strips-floor-*",
         cause: L_CAUSE,
         row: "W/lblock-3strips-floor",
@@ -262,7 +252,12 @@ const KNOWN: &[Known] = &[
         row: "W/lblock-joined-2strips",
     },
     Known {
-        case: "box-slant-corner-*",
+        case: "box-slant-corner-g2",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "W/box-slant-corner",
+    },
+    Known {
+        case: "box-slant-corner-chamfer",
         cause: "differs from unsplit: blend_unrolled (BL16) on the cut: the overflow is not built, the ask is not a circular round of a radius (the slanted cut runs inside both bands); the reference builds its truth",
         row: "W/box-slant-corner",
     },

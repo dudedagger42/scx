@@ -1,12 +1,12 @@
 // Written for solidcorex. Apache-2.0.
 //! A corner of one body on a curved NURBS edge of the other, inside the edge (research 88
 //! `N1a`): placed through the edge's foot where the edge lies in the plane of a face at the
-//! corner, refused at the edge where no such face holds it.
+//! corner, and where none does too (PF694).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 // The operands' geometry, not code under test.
 #![allow(clippy::disallowed_methods)]
 
-use scx_boolean::{BooleanError, BooleanOp, BooleanUnsupported, boolean};
+use scx_boolean::{BooleanError, BooleanOp, boolean};
 use scx_brep::op::{PlainCx, Scratch};
 use scx_brep::{Brep, Document};
 use scx_check::Contacts;
@@ -90,9 +90,12 @@ fn a_corner_on_a_spline_rim_in_its_own_plane_joins() {
 }
 
 /// The same corner on a wedge tilted about the rim's tangent: no face at it lies in the
-/// rim's plane, so the edge is refused by name, as before.
+/// rim's plane, and it is placed through the edge's foot all the same, as the pin's
+/// `drop_point` places it (PF694). The wedge meets the slab at that corner alone: the union is
+/// the two solids joined at a point, of the sum of their volumes, each difference is its first
+/// operand, and the two have nothing in common.
 #[test]
-fn a_corner_on_a_spline_rim_out_of_its_plane_is_refused_at_the_edge() {
+fn a_corner_on_a_spline_rim_out_of_its_plane_meets_it_there() {
     let tilted = Frame::new(
         Point3::new(2.0, 2.75, 1.0),
         Vec3::new(0.0, 0.6, 0.8),
@@ -110,10 +113,15 @@ fn a_corner_on_a_spline_rim_out_of_its_plane_is_refused_at_the_edge() {
         1.0,
     );
     let slab = slab();
-    for (a, b) in [(&slab, &wedge), (&wedge, &slab)] {
-        assert!(matches!(
-            run(a, b, BooleanOp::Union),
-            Err(BooleanError::Unsupported(BooleanUnsupported::Nurbs { .. }))
-        ));
+    for (a, b, va) in [(&slab, &wedge, 10.1), (&wedge, &slab, 1.75)] {
+        let union = run(a, b, BooleanOp::Union).unwrap();
+        assert_eq!(union.regions().count(), 3, "two solids and the outside");
+        let v = volume(&union);
+        assert!((v - (10.1 + 1.75)).abs() <= 1e-9, "{v}");
+        let v = volume(&run(a, b, BooleanOp::Subtract).unwrap());
+        assert!((v - va).abs() <= 1e-9, "{v} want {va}");
+        let doc = Document::default();
+        let common = boolean(a, b, BooleanOp::Intersect, &mut PlainCx::new().cx(&doc)).unwrap();
+        assert!(common.body.faces().next().is_none());
     }
 }

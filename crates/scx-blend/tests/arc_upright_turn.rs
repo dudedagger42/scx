@@ -13,11 +13,11 @@
 //! about the vertical through `(sqrt((R + s c)^2 - c^2), c)`. Everything else follows from
 //! those two: where the rails end, the mitre's ends, and the volume, the part less the union of
 //! what the two rounds take.
-#![allow(clippy::unwrap_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4};
 
-use scx_blend::{BlendAsk, BlendOptions, CornerError, InsertError, Size, blend_with};
+use scx_blend::{BlendAsk, BlendOptions, InsertError, Size, blend_with};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape};
 use scx_check::{Class, Contacts, Scope};
@@ -27,7 +27,7 @@ use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::Point3;
+use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::blend::Section;
 use scx_testkit::bodies::made::{self, Region, Segment, Span};
 use scx_testkit::relations::{self as rel, Map};
@@ -365,10 +365,12 @@ fn rails_that_reach_the_sharp_edge_together_close_in_one_mitre() {
     }
 }
 
-/// Where the top round is the deeper and the front does not hold its axis, its cut has no
-/// closed form: refused in either order, never built with the upright run on.
+/// Where the top round is the deeper and the front does not hold its axis, its cut by the
+/// front has no closed form: the pin marches the torus and the front
+/// (`calc_fillet_int_side_face`), and so does scx (sampled, `Owed::SideFaceTurn`). Before,
+/// it was refused. The corner is the true one, in either order.
 #[test]
-fn a_torus_cut_off_its_axis_is_refused() {
+fn a_torus_cut_off_its_axis_is_marched() {
     for (wall, front) in [
         (Wall::Hollow, -0.4),
         (Wall::Hollow, -0.1),
@@ -376,21 +378,8 @@ fn a_torus_cut_off_its_axis_is_refused() {
         (Wall::Crown, -0.6),
         (Wall::Crown, -1.0),
     ] {
-        let part = wall.part(front);
-        for swap in [false, true] {
-            let got = blended(&part, front, 1.0, swap, None);
-            assert!(
-                matches!(
-                    got,
-                    Err(InsertError::CornerSolve {
-                        cause: CornerError::Apart { .. },
-                        ..
-                    })
-                ),
-                "{wall:?} front {front}: {:?}",
-                got.err()
-            );
-        }
+        assert!(truth(wall, front, 1.0).top_deep);
+        sweep(wall, front, &[1.0]);
     }
 }
 
@@ -437,4 +426,78 @@ fn a_mirrored_and_a_turned_part_round_the_same() {
             }
         }
     }
+}
+
+/// The pin's D prism (`issue_2343_curved_setback.rs`, `d_prism_case`): a disc of radius 10
+/// less `x > 4`, 10 high, its top's chord rounded 2 and its top's arc 3. At each end of the
+/// chord the chord's round (a cylinder) and the arc's (a torus) turn on the top across the
+/// upright sharp edge, their side rails reaching it apart: the torus runs on and is cut by
+/// the flat face, off its axis, marched (sampled, `Owed::SideFaceTurn`). Before, it was
+/// refused `ViaSetback { Turn(Mitre), NotPlanar }`. The volume is the prism less the union
+/// of what the two rounds take: at height `z` the D of the disc of radius `10 - w_t(z)`
+/// less `x > 4 - w_c(z)`, `w` each round's section's depth from its face.
+#[test]
+fn the_d_prism_chord_and_arc_turn_across_the_upright() {
+    let doc = Document::default();
+    let up = |o: Point3| Frame::new(o, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    let mm = Length::from_mm;
+    let disc = made::cylinder(&up(Point3::new(0.0, 0.0, 0.0)), mm(10.0), mm(10.0), &doc)
+        .unwrap()
+        .body;
+    let cut = made::block(
+        &up(Point3::new(4.0, -50.0, -50.0)),
+        [mm(50.0), mm(100.0), mm(100.0)],
+        &doc,
+    )
+    .unwrap()
+    .body;
+    let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let part = scx_boolean::boolean(&disc, &cut, scx_boolean::BooleanOp::Subtract, &mut cx)
+        .unwrap()
+        .body;
+    let chord = edge_at(&part, Point3::new(4.0, 0.0, 10.0));
+    let arc = edge_at(&part, Point3::new(-10.0, 0.0, 10.0));
+    let asks = [(chord, 2.0), (arc, 3.0)].map(|(e, r)| BlendAsk {
+        edges: vec![e],
+        size: Size::Radius(mm(r)),
+        section: Section::Circle,
+    });
+    let body = blend_with(&part, &asks, &BlendOptions::default(), &mut cx)
+        .unwrap()
+        .done
+        .body;
+    let report = scx_check::check(&body, &mut cx, Scope::Import).unwrap();
+    assert_eq!(report.class, Class::Solid, "{report:?}");
+    assert_eq!(body.faces().count(), 6);
+    // the disc of radius `r` less `x > a`
+    let d = |r: f64, a: f64| {
+        core::f64::consts::PI * r * r - (r * r * fmath::acos(a / r) - a * (r * r - a * a).sqrt())
+    };
+    let slice = |z: f64| {
+        let depth = |r: f64, top: f64| {
+            let h = z - (top - r);
+            if h > 0.0 {
+                r - (r * r - h * h).max(0.0).sqrt()
+            } else {
+                0.0
+            }
+        };
+        d(10.0 - depth(3.0, H), 4.0 - depth(2.0, H))
+    };
+    // over the top 3 by `z = 10 - s^2`, smooth in `s`, split where the chord's round starts
+    let n = 4000;
+    let part_of = |a: f64, b: f64| {
+        let h = (b - a) / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let s = a + h * (f64::from(i) + 0.5);
+                slice(H - s * s) * 2.0 * s * h
+            })
+            .sum::<f64>()
+    };
+    let truth =
+        7.0 * d(10.0, 4.0) + part_of(0.0, 2.0_f64.sqrt()) + part_of(2.0_f64.sqrt(), 3.0_f64.sqrt());
+    let v = mass(&body);
+    assert!((v - truth).abs() < 1e-7 * truth, "volume {v}, {truth}");
 }

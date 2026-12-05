@@ -54,7 +54,7 @@ use scx_num::vector3d::Point3;
 use crate::Surface;
 
 pub use close::TangentClose;
-pub use exact::{ExactRound, linear};
+pub use exact::{ExactRound, Still, linear};
 pub use law::{LAW_VALUES, Law, LawError, LawRound, Measure};
 pub use net::{
     BlendNet, NetError, NetFit, NetParts, PartsCause, SpanBound, SpanClaim, SpanProof, Undecided,

@@ -6,8 +6,9 @@
 //!
 //! [`Intersection`] is where two surfaces meet within their extents: [`Intersection::Empty`],
 //! [`Intersection::Coincident`] (one surface, over the pieces of the patches' overlap, each a
-//! polygon in both surfaces' uv), or
-//! [`Intersection::Pieces`], the curves and isolated points. Each [`IntersectionCurve`] is one
+//! polygon in both surfaces' uv),
+//! [`Intersection::Pieces`], the curves and isolated points, or [`Intersection::Mixed`],
+//! coincident pieces with curves and points elsewhere (an extrusion partly in a plane). Each [`IntersectionCurve`] is one
 //! connected piece: an exact [`Curve`] kind (a line, a circle, an ellipse, a parabola, a
 //! hyperbola's branch, or a rational quartic NURBS for a nodal pair's lobe) and the span of its parameter inside both extents. A curve runs along `n_a x n_b`, the first surface's
 //! normal across the second's (each with its sense); where the surfaces are tangent along
@@ -32,6 +33,8 @@
 //!   cylinder's and tangent to it (Viviani's curve), and two cylinders of unequal radii at
 //!   right angles, internally tangent (the tangent tee): the nodal pairs, two exact rational
 //!   quartic lobes through the node by projection from it (research 74 §82);
+//! - a ring torus and a plane touching its inner equator: the third nodal pair, from
+//!   [`section_by_plane`];
 //! - a screw sweep's wall and a cylinder on its axis: the helices where the profile meets
 //!   the radius (`screw.rs`, row `PF19-a4`);
 //! - every other pair: [`Closed::General`] for now (63 SS2).
@@ -44,7 +47,7 @@
 //! | cylinder | an ellipse, a circle, two lines or one tangent line, or empty | an ellipse too long for its precision |
 //! | cone | an ellipse, a circle, a parabola (the plane parallel to a generator), the branch of a hyperbola on the nappe (steeper), two generators or one tangent generator, the apex, or empty | a conic too long for its precision and not within the tolerance of a parabola |
 //! | sphere | a circle or a touch point, or empty | never |
-//! | torus | one or two circles across the axis, a touch point on the tube's outside, two meridian circles along it, two Villarceau circles (the plane through the centre tangent to the tube twice, the two branch points), or empty | every other plane (a spiric section), and a Villarceau plane on part of the tube |
+//! | torus | one or two circles across the axis, a touch point on the tube's outside, two meridian circles along it, two Villarceau circles (the plane through the centre tangent to the tube twice, the two branch points), the figure of eight of a plane touching the inner equator, or near enough to it that the curve stands within the tolerance (the nodal pairs, the one branch point), or empty | every other plane (a spiric section), and a Villarceau plane on part of the tube |
 //! | procedural extrusion | coincident when certified in the plane over its whole extent (the pin's `plane_patch` certificate, `extruded.rs`, row `PT64c`), or empty | every extrusion not certified in the plane, and one only partly in it |
 //!
 //! A section within the tolerance of a simpler one is that one: a cylinder or cone cut
@@ -119,14 +122,16 @@ mod overlap;
 mod quadric;
 mod screw;
 mod section;
+mod swept;
 mod touch;
 
+pub use nodal::tangent_tee;
 use section::Order;
 
 use scx_curve::Curve;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
-use scx_num::units::{Accuracy, Resolution, coincident};
+use scx_num::units::{Accuracy, Length, Resolution, coincident};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
 use scx_surface::{Closed, Plane, Surface};
@@ -149,6 +154,10 @@ pub struct IntersectionCurve {
     pub span: Extent1d,
     /// How the surfaces meet along it.
     pub contact: Contact,
+    /// How far the true section may stand from the curve, where a closed form answers a near
+    /// pair with the exact one's curve and proves it: a plane nearly touching a ring torus's
+    /// inner equator. Zero everywhere else. An edge made of the curve records it.
+    pub near: Length,
 }
 
 /// An isolated point of an intersection.
@@ -190,6 +199,19 @@ pub enum Intersection {
     /// extents' overlap (at least one; module docs): two planes, two concentric spheres of
     /// one radius, or two surfaces of revolution on one axis with one meridian.
     Coincident(Vec<Overlap>),
+    /// The surfaces are one surface over these pieces, and meet along these curves and at
+    /// these points elsewhere (at least one piece, and one curve or point): a surface of
+    /// extrusion with a stretch of its generator in a plane along the sweep, crossing it
+    /// elsewhere (row `PT64c`).
+    Mixed {
+        /// The pieces of the extents' overlap where the surfaces are one, as
+        /// [`Intersection::Coincident`]'s.
+        overlaps: Vec<Overlap>,
+        /// The curves, as [`Intersection::Pieces`]'.
+        curves: Vec<IntersectionCurve>,
+        /// The isolated points.
+        points: Vec<IntersectionPoint>,
+    },
     /// Nowhere within the extents. Final: no other algorithm is asked.
     Empty,
 }
@@ -207,16 +229,26 @@ impl Intersection {
     /// The same intersection seen from the other surface: the extents swapped. The curves
     /// are built for the order asked, so nothing else changes here.
     fn swapped(self) -> Self {
+        let flip = |pieces: Vec<Overlap>| -> Vec<Overlap> {
+            pieces
+                .into_iter()
+                .map(|o| Overlap {
+                    on_a: o.on_b,
+                    on_b: o.on_a,
+                })
+                .collect()
+        };
         match self {
-            Self::Coincident(pieces) => Self::Coincident(
-                pieces
-                    .into_iter()
-                    .map(|o| Overlap {
-                        on_a: o.on_b,
-                        on_b: o.on_a,
-                    })
-                    .collect(),
-            ),
+            Self::Coincident(pieces) => Self::Coincident(flip(pieces)),
+            Self::Mixed {
+                overlaps,
+                curves,
+                points,
+            } => Self::Mixed {
+                overlaps: flip(overlaps),
+                curves,
+                points,
+            },
             other => other,
         }
     }
@@ -241,9 +273,17 @@ pub fn intersect(
     let [acc_a, acc_b] = acc;
     let tol = coincident(res, acc_a, acc_b);
     match (a, b) {
-        (_, Surface::Plane(p)) => section::section(a, ae, p, be, tol, Order::PlaneSecond),
+        (_, Surface::Plane(p)) => section::section(a, ae, p, be, tol, res, Order::PlaneSecond),
         (Surface::Plane(p), _) => {
-            section::section(b, be, p, ae, tol, Order::PlaneFirst).map(Intersection::swapped)
+            section::section(b, be, p, ae, tol, res, Order::PlaneFirst).map(Intersection::swapped)
+        }
+        (Surface::Nurbs(n), Surface::Cylinder(c)) => {
+            swept::cylinder(n, ae, (b, c), be, tol.mm(), res.zone().mm(), true)
+                .map_or_else(|| coaxial::coaxial(a, ae, b, be, tol), Closed::Solved)
+        }
+        (Surface::Cylinder(c), Surface::Nurbs(n)) => {
+            swept::cylinder(n, be, (a, c), ae, tol.mm(), res.zone().mm(), false)
+                .map_or_else(|| coaxial::coaxial(a, ae, b, be, tol), Closed::Solved)
         }
         (Surface::Procedural(w), Surface::Cylinder(c)) => {
             match screw::screw_cylinder(w, ae, (b, c), be, tol.mm(), true) {
@@ -277,7 +317,7 @@ pub fn section_by_plane(
     pe: &Extent2d,
     tol: Resolution,
 ) -> Closed<Intersection> {
-    section::section(s, se, plane, pe, tol.zone(), Order::PlaneSecond)
+    section::section(s, se, plane, pe, tol.zone(), tol, Order::PlaneSecond)
 }
 
 #[cfg(test)]

@@ -286,9 +286,9 @@ fn the_scaled_contraction_does_not_depend_on_a_parameters_unit() {
     for k in [0.0009765625, 1.0, 1024.0] {
         let (c, m) = with_unit(k);
         let d = super::foot_scales(&c).unwrap();
-        let n = super::scaled_norm(&m, d);
+        let n = scx_algo::krawczyk::scaled_contraction(&m, &d);
         assert!((0.25..0.25 + 1e-12).contains(&n), "{k}: {n}");
-        let plain = super::scaled_norm(&m, [1.0; 4]);
+        let plain = scx_algo::krawczyk::scaled_contraction(&m, &[1.0; 4]);
         assert!(k == 1.0 || plain > 1.0, "{k}: {plain}");
     }
     // an unknown that moves nothing has no scale

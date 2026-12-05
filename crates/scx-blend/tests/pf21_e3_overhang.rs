@@ -133,66 +133,14 @@ fn overhang_volume() -> f64 {
         + 10.0 / 6.0 * (100.0 + 2.0 * d) * (50.0 + 2.0 * d)
 }
 
-/// The area of the round's whole section and the first moment about the edge's level
-/// `z = 10` of the part above that level. The section about the edge
-/// E is the kite of side `t = r tan(theta / 2)` less the sector of `theta`; the slices are
-/// taken by width at each height, 400,000 of them.
-fn section(r: f64) -> (f64, f64) {
-    let th = THETA_DEG.to_radians();
-    let t = r * (th / 2.0).tan();
-    let (e, f1, c, f2) = (
-        (0.0, 0.0),
-        (0.0, -t),
-        (-r, -t),
-        (-t * th.sin(), t * th.cos()),
-    );
-    let poly = [e, f1, c, f2];
-    let (zmin, zmax) = (-t, t * th.cos());
-    let n = 400_000;
-    let dz = (zmax - zmin) / f64::from(n);
-    let (mut area, mut above) = (0.0, 0.0);
-    for i in 0..n {
-        let z = zmin + (f64::from(i) + 0.5) * dz;
-        let mut ys = Vec::new();
-        for j in 0..4 {
-            let ((x1, y1), (x2, y2)) = (poly[j], poly[(j + 1) % 4]);
-            if (y1 > z) != (y2 > z) {
-                ys.push(x1 + (x2 - x1) * (z - y1) / (y2 - y1));
-            }
-        }
-        ys.sort_by(f64::total_cmp);
-        let dzc = z - c.1;
-        let hole = (dzc.abs() < r).then(|| {
-            let h = (r * r - dzc * dzc).sqrt();
-            (c.0 - h, c.0 + h)
-        });
-        let mut w = 0.0;
-        for &[a, b] in ys.as_chunks::<2>().0 {
-            w += match hole {
-                None => b - a,
-                Some((lo, hi)) => (b.min(lo) - a).max(0.0) + (b - a.max(hi)).max(0.0),
-            };
-        }
-        area += w * dz;
-        if z > 0.0 {
-            above += w * z * dz;
-        }
-    }
-    (area, above)
-}
-
-/// The volume of the body after rounding `length` of edge: the input, the round's section
-/// along the edge, and its two ends, each cut by the end faces: the box's end below the
-/// edge's level and the block's tapered end above it, so each end adds `tan(theta)` times
-/// the section's first moment above the level.
+/// The volume of the body after rounding `edges` of these lengths by `r`: the input, and along
+/// each edge the section `r² (tan(θ/2) - θ/2)`, the kite between the two faces and the round's
+/// axis less the round's sector. The round ends at both ends on the box's end plane, which is
+/// square to the edge.
 fn want(r: f64, edges: &[f64]) -> f64 {
-    let (area, above) = section(r);
-    let k = THETA_DEG.to_radians().tan();
-    overhang_volume()
-        + edges
-            .iter()
-            .map(|l| l * area + 2.0 * k * above)
-            .sum::<f64>()
+    let th = THETA_DEG.to_radians();
+    let area = r * r * ((th / 2.0).tan() - th / 2.0);
+    overhang_volume() + edges.iter().map(|l| l * area).sum::<f64>()
 }
 
 fn round(b: &Brep, picks: &[[f64; 3]], r: f64) -> Brep {
@@ -216,10 +164,15 @@ fn the_overhanging_block_has_its_closed_form_volume() {
 
 /// Each long edge of the loop alone: a concave edge between the box's side and the block's
 /// tapered side, ending at four-edge vertices where neither end face holds the other's
-/// corner edge. The pin refused it (#3330); here it builds, valid, with the faces and edges
-/// the pin's fix gives, and its volume is the section along the edge plus each end cut by
-/// the end faces (the pin's end is one extended plane at the box's end, and so differs by
-/// `tan(theta)` times the first moment about the level of the section's whole).
+/// corner edge. The pin refused it (#3330); here it builds, valid.
+///
+/// Each end is one plane, the box's end, the squarer to the edge of the two end faces (row
+/// PF922). The pin's fix (#23767) also ends each on one plane, but takes the first face in the
+/// order round the vertex: the box's end at one end of the edge and the block's tapered end,
+/// extended, at the other. Its volume is so less by `tan(θ)` times the section's first moment
+/// about the edge's level: 121397.023878 at 2 for a long edge, against 121397.037385 here
+/// (`bug:blend-end-on-squarer-wall`). It has 11 faces, 25 edges and 16
+/// vertices, and so has scx: each cap on a box's end is part of that end (row PF934).
 #[test]
 fn one_concave_edge_under_an_overhanging_tapered_block_rounds() {
     let e = [0.0, -25.0, 10.0];

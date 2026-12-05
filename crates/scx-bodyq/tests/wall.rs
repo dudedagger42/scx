@@ -16,11 +16,12 @@ use crate::along_common;
 
 use along_common::doc;
 use scx_bodyq::{
-    Apart, BodyqError, BodyqRefusal, CylinderFace, Facing, FacingCylinders, FacingPlanes, Holds,
-    Line3, Meeting, Moved, Near, OutwardPlane, PlaneAt, Wall, Wrap, axial_range_in, cylinder_face,
-    facing_cylinders, facing_planes, from_frame, in_frame, is_face_on_plane, is_point_on_plane,
-    is_square_plane_at_height, material_toward_axis, move_edge_onto_line, onto_plane,
-    outward_plane, planes_meeting, polygon_area, round_directions, wall_frame, wall_holds,
+    Apart, BodyqError, BodyqRefusal, CylinderFace, DraftedPlanes, Facing, FacingCylinders,
+    FacingPlanes, Holds, Line3, Meeting, Moved, Near, OutwardPlane, PlaneAt, Wall, Wrap,
+    axial_range_in, cylinder_face, drafted_planes, facing_cylinders, facing_planes, from_frame,
+    in_frame, is_face_on_plane, is_point_on_plane, is_square_plane_at_height, material_toward_axis,
+    move_edge_onto_line, onto_plane, outward_plane, planes_meeting, polygon_area, round_directions,
+    wall_frame, wall_holds,
 };
 use scx_num::fmath;
 use scx_num::frame::Frame;
@@ -1038,4 +1039,369 @@ fn a_point_or_a_face_is_on_a_plane_by_its_corners() {
         is_face_on_plane(z, &[], z, mm(7.0), &n),
         Err(BodyqError::Refused(BodyqRefusal::Corners))
     );
+}
+
+// ---- drafted planes (#23826) ---------------------------------------------------------------
+
+/// A wedge drafted by `deg`: the top through (0, 0, 2) tilted about y, the bottom the plane
+/// z = 0 facing down, its point far along x and y so nothing rests on the origin.
+fn wedge(deg: f64) -> (OutwardPlane, OutwardPlane) {
+    let t = deg.to_radians();
+    (
+        plane([0.0, 0.0, 2.0], [-fmath::sin(t), 0.0, fmath::cos(t)]),
+        plane([7.0, 3.0, 0.0], [0.0, 0.0, -1.0]),
+    )
+}
+
+fn drafted(f: Facing<DraftedPlanes>) -> DraftedPlanes {
+    match f {
+        Facing::Pair(x) => x,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Where the line `from + s dir` meets `plane`.
+fn hit(from: Point3, dir: Vec3, plane: &OutwardPlane) -> Point3 {
+    let s = plane.point.distance_along(from, plane.outward) / dir.dot(plane.outward);
+    from + dir * s
+}
+
+#[test]
+fn a_wedges_bisector_halves_the_draft_and_reads_the_thickness_between_the_planes() {
+    let (top, bottom) = wedge(10.0);
+    let d = drafted(drafted_planes(&top, &bottom, &near(100.0)).unwrap());
+    assert!((d.draft - 10.0_f64.to_radians()).abs() < 1e-14, "{d:?}");
+    // The bisector's normal makes half the draft with each plane's normal (against the second).
+    let m = d.bisector.outward;
+    let half = 5.0_f64.to_radians();
+    assert!((m.dot(top.outward) - fmath::cos(half)).abs() < 1e-14);
+    assert!((m.dot(bottom.outward) + fmath::cos(half)).abs() < 1e-14);
+    assert!((m.length() - 1.0).abs() < 1e-15 && (d.x.length() - 1.0).abs() < 1e-15);
+    assert!(d.x.dot(m).abs() < 1e-15 && d.y.dot(m).abs() < 1e-15 && d.x.dot(d.y).abs() < 1e-15);
+    // The planes meet on the line z = 0, x = -2 / tan 10 deg; the bisector holds it.
+    let on_line = p(-2.0 / fmath::tan(10.0_f64.to_radians()), 40.0, 0.0);
+    assert!(on_line.distance_along(d.bisector.point, m).abs() < 1e-12);
+    assert!(d.thickness(on_line).unwrap().mm().abs() < 1e-12);
+    // At a bisector point the thickness is the bisector's normal line between the planes.
+    for at in [0.0, 5.0, 30.0] {
+        let q = d.bisector.point + d.y * at;
+        let between = hit(q, m, &top).distance(hit(q, m, &bottom));
+        let t = d.thickness(q).unwrap().mm();
+        assert!(
+            (t - between).abs() < 1e-12 * between.max(1.0),
+            "{at}: {t} vs {between}"
+        );
+    }
+}
+
+#[test]
+fn past_the_line_the_planes_meet_in_the_thickness_is_negative() {
+    let (top, bottom) = wedge(10.0);
+    let d = drafted(drafted_planes(&top, &bottom, &near(100.0)).unwrap());
+    // In front of both planes: below z = 0 and beyond the line on the open side.
+    assert!(d.thickness(p(-40.0, 0.0, -1.0)).unwrap().mm() < 0.0);
+    assert!(d.thickness(p(0.0, 0.0, 1.0)).unwrap().mm() > 0.0);
+}
+
+#[test]
+fn parallel_or_same_way_planes_are_not_drafted() {
+    let n = near(100.0);
+    let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+    assert_eq!(
+        drafted_planes(&top, &plane([0.0; 3], [0.0, 0.0, -1.0]), &n).unwrap(),
+        Facing::Apart(Apart::Parallel)
+    );
+    // Tilted under coincidence over the reach: one line, so a facing pair, not a draft.
+    let tiny = n.coincidence().mm() / n.reach().mm() * 0.25;
+    assert_eq!(
+        drafted_planes(
+            &top,
+            &plane([0.0; 3], [fmath::sin(tiny), 0.0, -fmath::cos(tiny)]),
+            &n
+        )
+        .unwrap(),
+        Facing::Apart(Apart::Parallel)
+    );
+    // Past it the same pair is a draft, the one facing_planes calls tilted.
+    let past = n.coincidence().mm() / n.reach().mm() * 4.0;
+    let d = drafted(
+        drafted_planes(
+            &top,
+            &plane([0.0; 3], [fmath::sin(past), 0.0, -fmath::cos(past)]),
+            &n,
+        )
+        .unwrap(),
+    );
+    assert!(
+        (d.draft - past).abs() < 1e-15 * past.max(1.0) + 1e-20,
+        "{d:?}"
+    );
+    // Normals that do not point apart: a right angle, the same way, or anywhere between.
+    for nb in [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.2]] {
+        assert_eq!(
+            drafted_planes(&top, &plane([0.0; 3], nb), &n).unwrap(),
+            Facing::Apart(Apart::SameWay),
+            "{nb:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plane_moves_behind_itself_by_the_inset() {
+    let a = plane([1.0, 2.0, 3.0], [0.0, 0.0, 4.0]);
+    let i = a.inset(mm(0.5)).unwrap();
+    assert_eq!(i.outward, v(0.0, 0.0, 1.0));
+    assert!((i.point.distance_along(a.point, i.outward) + 0.5).abs() < 1e-15);
+    let back = a.inset(mm(-0.5)).unwrap();
+    assert!((back.point.z - 3.5).abs() < 1e-15);
+}
+
+#[test]
+fn planes_far_from_the_origin_give_the_same_wall() {
+    let (top, bottom) = wedge(10.0);
+    let d = drafted(drafted_planes(&top, &bottom, &near(100.0)).unwrap());
+    let shift = v(1e6, -2e6, 5e5);
+    let moved = |x: &OutwardPlane| OutwardPlane {
+        point: x.point + shift,
+        outward: x.outward,
+    };
+    let far = drafted(drafted_planes(&moved(&top), &moved(&bottom), &near(100.0)).unwrap());
+    assert_eq!(far.draft, d.draft);
+    let q = p(0.0, 0.0, 1.0);
+    let (t, tf) = (
+        d.thickness(q).unwrap().mm(),
+        far.thickness(q + shift).unwrap().mm(),
+    );
+    assert!((t - tf).abs() < 1e-9, "{t} vs {tf}");
+    assert!(
+        (far.bisector.point - shift)
+            .distance_along(d.bisector.point, d.bisector.outward)
+            .abs()
+            < 1e-9
+    );
+}
+
+#[test]
+fn a_normal_of_any_finite_length_gives_one_wall() {
+    let (top, bottom) = wedge(20.0);
+    let d = drafted(drafted_planes(&top, &bottom, &near(100.0)).unwrap());
+    for k in [1e-200, 1e-3, 7.0, 1e200] {
+        let scaled = |x: &OutwardPlane| OutwardPlane {
+            point: x.point,
+            outward: x.outward * k,
+        };
+        let s = drafted(drafted_planes(&scaled(&top), &scaled(&bottom), &near(100.0)).unwrap());
+        assert!((s.draft - d.draft).abs() < 1e-14, "{k}");
+        let q = p(3.0, 1.0, 0.5);
+        assert!((s.thickness(q).unwrap().mm() - d.thickness(q).unwrap().mm()).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_drafted_walls_thickness_grows_along_its_gradient() {
+    let (top, bottom) = wedge(10.0);
+    let d = drafted(drafted_planes(&top, &bottom, &near(100.0)).unwrap());
+    let g = d.gradient();
+    assert!(g.dot(d.bisector.outward).abs() < 1e-15 && g.dot(d.x).abs() < 1e-15);
+    assert!((g.length() - 2.0 * fmath::tan(5.0_f64.to_radians())).abs() < 1e-14);
+    let q = d.bisector.point;
+    let step = v(4.0, 9.0, -1.0);
+    let grown = d.thickness(q + step).unwrap().mm() - d.thickness(q).unwrap().mm();
+    assert!((grown - g.dot(step)).abs() < 1e-12);
+}
+
+#[test]
+fn the_contact_offset_is_the_thickest_times_half_the_draft() {
+    let (top, bottom) = wedge(10.0);
+    let d = drafted(drafted_planes(&top, &bottom, &near(100.0)).unwrap());
+    let o = d.contact_offset(mm(4.0)).unwrap().mm();
+    assert!((o - 4.0 * 10.0_f64.to_radians() * 0.5).abs() < 1e-15);
+    assert_eq!(d.contact_offset(mm(0.0)).unwrap().mm(), 0.0);
+}
+
+#[test]
+fn drafted_hostile_input_is_refused() {
+    let n = near(100.0);
+    let (top, bottom) = wedge(10.0);
+    let refused = |r: BodyqRefusal| Some(BodyqError::Refused(r));
+    for bad in [
+        plane([f64::NAN, 0.0, 0.0], [0.0, 0.0, -1.0]),
+        plane([0.0, 0.0, 0.0], [0.0, f64::INFINITY, -1.0]),
+    ] {
+        assert_eq!(
+            drafted_planes(&top, &bad, &n).err(),
+            refused(BodyqRefusal::NotFinite)
+        );
+        assert_eq!(
+            drafted_planes(&bad, &bottom, &n).err(),
+            refused(BodyqRefusal::NotFinite)
+        );
+    }
+    assert!(drafted_planes(&top, &plane([0.0; 3], [0.0; 3]), &n).is_err());
+    let d = drafted(drafted_planes(&top, &bottom, &n).unwrap());
+    assert_eq!(
+        d.thickness(p(f64::NAN, 0.0, 0.0)).err(),
+        refused(BodyqRefusal::NotFinite)
+    );
+    assert_eq!(
+        d.thickness(p(f64::MAX, 0.0, -f64::MAX)).err(),
+        refused(BodyqRefusal::NotFinite)
+    );
+    assert_eq!(
+        d.contact_offset(mm(-1.0)).err(),
+        refused(BodyqRefusal::NotPositive)
+    );
+    assert_eq!(
+        d.contact_offset(mm(f64::INFINITY)).err(),
+        refused(BodyqRefusal::NotFinite)
+    );
+    assert_eq!(
+        top.inset(mm(f64::NAN)).err(),
+        refused(BodyqRefusal::NotFinite)
+    );
+    assert_eq!(
+        plane([f64::MAX, 0.0, 0.0], [-1.0, 0.0, 0.0])
+            .inset(mm(f64::MAX))
+            .err(),
+        refused(BodyqRefusal::NotFinite)
+    );
+}
+
+#[test]
+fn a_drafted_wall_holds_the_wedge_behind_both_faces() {
+    // The bottom z = 0 facing down, the top through (0, 0, 2) tilted 5 degrees about y.
+    let t = 5.0_f64.to_radians();
+    let wall = Wall::Drafted {
+        first: plane([0.0, 0.0, 2.0], [-fmath::sin(t), 0.0, fmath::cos(t)]),
+        second: plane([0.0; 3], [0.0, 0.0, -1.0]),
+    };
+    // Inside, on either face, and 10 along x where the top has risen 10 tan 5 degrees.
+    let rise = 2.0 + 10.0 * fmath::tan(t);
+    let inside = [
+        p(0.0, 0.0, 1.0),
+        p(0.0, 5.0, 0.0),
+        p(10.0, 0.0, rise - 1e-9),
+    ];
+    assert_eq!(wall_holds(&wall, &inside, mm(0.0)).unwrap(), Holds::Yes);
+    // Above the top, below the bottom, and past the line the faces meet in.
+    for q in [p(0.0, 0.0, 2.1), p(0.0, 0.0, -0.1), p(-30.0, 0.0, 0.0)] {
+        assert_eq!(
+            wall_holds(&wall, &[p(0.0, 0.0, 1.0), q], mm(0.0)).unwrap(),
+            Holds::No { point: 1 },
+            "{q:?}"
+        );
+    }
+    // The slack reaches a little out of the wall.
+    assert_eq!(
+        wall_holds(&wall, &[p(0.0, 0.0, -0.05)], mm(0.1)).unwrap(),
+        Holds::Yes
+    );
+    let bad = Wall::Drafted {
+        first: plane([0.0; 3], [0.0; 3]),
+        second: plane([0.0; 3], [0.0, 0.0, -1.0]),
+    };
+    assert!(wall_holds(&bad, &[p(0.0, 0.0, 0.0)], mm(0.0)).is_err());
+}
+
+// PF114 (#24713): the wall-coordinate helpers of a profile wrapped onto a wall that a cut
+// bounds (the pin's `surface::cylinder_wall` tests, re-derived by hand).
+
+#[test]
+fn the_angle_about_an_axis_runs_from_radial_towards_tangent() {
+    let (z, x, y, o) = (
+        v(0.0, 0.0, 1.0),
+        v(1.0, 0.0, 0.0),
+        v(0.0, 1.0, 0.0),
+        p(0.0, 0.0, 0.0),
+    );
+    let a = scx_bodyq::angle_about(p(0.0, 2.0, 5.0), o, z, x, y);
+    assert!((a - core::f64::consts::FRAC_PI_2).abs() < 1e-15);
+    let a = scx_bodyq::angle_about(p(-3.0, 0.0, -1.0), o, z, x, y);
+    assert!((a - core::f64::consts::PI).abs() < 1e-15);
+    assert_eq!(scx_bodyq::height_along(p(0.0, 2.0, 5.0), o, z), 5.0);
+}
+
+#[test]
+fn lines_along_and_circles_round_an_axis_are_told_within_coincidence() {
+    let (z, o, n) = (v(0.0, 0.0, 1.0), p(0.0, 0.0, 0.0), near(20.0));
+    let c = n.coincidence().mm();
+    let along = |a: Point3, b: Point3| scx_bodyq::line_along_axis(a, b, z, &n).unwrap();
+    assert!(along(p(1.0, 1.0, 0.0), p(1.0, 1.0, 4.0)));
+    // off by half the coincidence at its far end, and by twice it
+    assert!(along(p(1.0, 1.0, 0.0), p(1.0 + 0.5 * c, 1.0, 4.0)));
+    assert!(!along(p(1.0, 1.0, 0.0), p(1.0 + 2.0 * c, 1.0, 4.0)));
+    assert!(!along(p(1.0, 1.0, 0.0), p(2.0, 1.0, 4.0)));
+    // a zero or non-finite axis is no direction
+    assert!(scx_bodyq::line_along_axis(o, p(5.0, 0.0, 3.0), v(0.0, 0.0, 0.0), &n).is_err());
+    assert!(scx_bodyq::line_along_axis(o, p(5.0, 0.0, 3.0), v(f64::NAN, 0.0, 1.0), &n).is_err());
+    let circle = |at: [f64; 3], up: [f64; 3], r: f64| {
+        let f = Frame::new(
+            p(at[0], at[1], at[2]),
+            v(up[0], up[1], up[2]),
+            v(1.0, 0.0, 0.0),
+        )
+        .or_else(|| {
+            Frame::new(
+                p(at[0], at[1], at[2]),
+                v(up[0], up[1], up[2]),
+                v(0.0, 1.0, 0.0),
+            )
+        })
+        .unwrap();
+        scx_curve::Circle::new(f, mm(r), scx_num::frame::Sense::Forward).unwrap()
+    };
+    let round = |c: &scx_curve::Circle, r: f64| scx_bodyq::circle_round_axis(c, o, z, mm(r), &n);
+    assert!(round(&circle([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], 2.0), 2.0));
+    assert!(round(&circle([0.0, 0.0, 3.0], [0.0, 0.0, -1.0], 2.0), 2.0));
+    // centre off the axis, another radius, or a tilted plane
+    assert!(!round(&circle([1.0, 0.0, 3.0], [0.0, 0.0, 1.0], 2.0), 2.0));
+    assert!(!round(&circle([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], 5.0), 2.0));
+    let t = core::f64::consts::FRAC_1_SQRT_2;
+    assert!(!round(&circle([0.0, 0.0, 3.0], [0.0, t, t], 2.0), 2.0));
+    assert!(!round(&circle([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], 2.0), 0.0));
+}
+
+#[test]
+fn a_slanted_cut_of_a_wall_unrolls_to_a_cosine() {
+    // The plane z = x + 1 across the wall of radius 2 about z: the ellipse centred (0, 0, 1)
+    // with radii 2 sqrt 2 along (1, 0, 1) / sqrt 2 and 2 along y. On the wall at angle phi,
+    // x = 2 cos phi, so z = 1 + 2 cos phi: zc 1, p 2, q 0.
+    let s = core::f64::consts::FRAC_1_SQRT_2;
+    let (z, x, y, o, n) = (
+        v(0.0, 0.0, 1.0),
+        v(1.0, 0.0, 0.0),
+        v(0.0, 1.0, 0.0),
+        p(0.0, 0.0, 0.0),
+        near(10.0),
+    );
+    let ellipse = |at: [f64; 3], xa: Vec3, ya: Vec3, a: f64, b: f64| {
+        let f = Frame::new(p(at[0], at[1], at[2]), xa.cross(ya), xa).unwrap();
+        scx_curve::Ellipse::new(f, mm(a), mm(b), scx_num::frame::Sense::Forward).unwrap()
+    };
+    let cut = ellipse([0.0, 0.0, 1.0], v(s, 0.0, s), y, 2.0 * 2f64.sqrt(), 2.0);
+    let w = scx_bodyq::ellipse_on_wall(&cut, o, z, x, y, mm(2.0), &n).unwrap();
+    assert!((w.zc - 1.0).abs() < 1e-14 && (w.p - 2.0).abs() < 1e-14 && w.q.abs() < 1e-14);
+    assert!((w.height(0.0) - 3.0).abs() < 1e-14);
+    // The wave's box over its middle crest and to its trough: 1 + 2 cos(x / 2) peaks at
+    // x = 0 (3) and is lowest at x = 2 pi (-1).
+    let b = w.bounds(-1.0, 1.0);
+    assert!((b[3] - 3.0).abs() < 1e-14 && (b[2] - w.height(1.0)).abs() < 1e-14);
+    let b = w.bounds(0.5, 2.0 * core::f64::consts::PI + 0.5);
+    assert!(
+        (b[2] + 1.0).abs() < 1e-14
+            && b[3]
+                == w.height(0.5)
+                    .max(w.height(0.5 + 2.0 * core::f64::consts::PI))
+    );
+    // a whole turn or more holds both extremes
+    let b = w.bounds(0.3, 40.0);
+    assert!((b[2] + 1.0).abs() < 1e-14 && (b[3] - 3.0).abs() < 1e-14);
+    // a circle the wall does not hold, or one off the axis, is refused
+    let wide = ellipse([0.0, 0.0, 0.0], x, y, 3.0, 2.0);
+    assert!(scx_bodyq::ellipse_on_wall(&wide, o, z, x, y, mm(2.0), &n).is_none());
+    let off = ellipse([0.5, 0.0, 1.0], v(s, 0.0, s), y, 2.0 * 2f64.sqrt(), 2.0);
+    assert!(scx_bodyq::ellipse_on_wall(&off, o, z, x, y, mm(2.0), &n).is_none());
+    for r in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
+        assert!(scx_bodyq::ellipse_on_wall(&cut, o, z, x, y, mm(r), &n).is_none());
+    }
 }

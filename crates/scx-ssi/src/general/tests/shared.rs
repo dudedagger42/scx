@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent2d::Extent2d;
+use scx_num::interval::Ivl;
 use scx_nurbs::{Approach, KnotVector};
-use scx_nurbs_surface::{Net, NurbsSurface};
+use scx_nurbs_surface::{About, EnclosureCause, Net, NurbsSurface, NurbsSurfaceError};
 use scx_surface::Surface;
 
-use super::super::shared::shared_rims;
+use super::super::shared::{shared_rims, slope};
 use super::super::{End, Ends, Rim};
 use super::{run, zone};
 
@@ -125,4 +126,46 @@ fn rims_apart_by_more_than_an_eighth_of_the_tolerance_are_not_shared() {
     .unwrap();
     assert!(out.is_none());
     assert_eq!(budget.used(), 0);
+}
+
+/// A rational patch whose weights the interval form cannot prove positive over the whole box
+/// (weights of 1e-3 inside and 1 at the ends, degree 7 across): the slope is still bounded, by halves of
+/// the box (row PF907), and holds the partials at every point of a grid.
+#[test]
+fn a_slope_is_bounded_where_the_whole_box_cannot_prove_the_weights() {
+    let ku = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let kv = KnotVector::new(7, [0.0; 8].into_iter().chain([1.0; 8]).collect()).unwrap();
+    let (mut pts, mut ws) = (Vec::new(), Vec::new());
+    for i in 0..2_u32 {
+        for j in 0..8_u32 {
+            let (x, y) = (f64::from(i), f64::from(j) / 7.0);
+            pts.push([x, y, y * y]);
+            ws.push(if j == 0 || j == 7 { 1.0 } else { 1e-3 });
+        }
+    }
+    let n = NurbsSurface::new(
+        ku,
+        kv,
+        Net::new(2, 8, pts).unwrap(),
+        Some(Net::new(2, 8, ws).unwrap()),
+    )
+    .unwrap();
+    let d = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+    let whole = [Ivl::new(0.0, 1.0), Ivl::new(0.0, 1.0)];
+    assert!(matches!(
+        n.partials_over::<1>(whole, 0, About::Middle),
+        Err(NurbsSurfaceError::Enclosure(
+            EnclosureCause::WeightsNotPositive { .. }
+        ))
+    ));
+    let bound = slope(&n, &d).unwrap();
+    let s = Surface::Nurbs(Arc::new(n));
+    for i in 0..=16 {
+        for j in 0..=16 {
+            let uv = d.evaluate(f64::from(i) / 16.0, f64::from(j) / 16.0);
+            let jet = s.jet::<1>(uv, [Approach::Above; 2]);
+            let len = |v: Option<scx_num::vector3d::Vec3>| v.unwrap().length();
+            assert!(len(jet.get(1, 0)) + len(jet.get(0, 1)) <= bound);
+        }
+    }
 }

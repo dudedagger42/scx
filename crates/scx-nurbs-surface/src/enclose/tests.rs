@@ -242,6 +242,46 @@ fn piece_is_over_inside_a_span() {
     }
 }
 
+/// Inside the domain the continued enclosure is `partials_over`'s, bit for bit. A box past
+/// the domain's end in `u` that crosses the knot line `v = 0.25` (the march's span at a
+/// patch's corner on a knot line, booleans/3604) is enclosed on the end piece in `u`, cut at
+/// the knot line in `v`: it holds the exact partials of the part inside the domain, and is
+/// the hull of the two pieces' enclosures.
+#[test]
+fn continued_past_the_domain_crosses_knot_lines_inside() {
+    for rational in [false, true] {
+        let d = data(rational, false);
+        let (s, t) = (build(&d), d.exact().unwrap());
+        for uv in boxes() {
+            if let Ok(j) = s.partials_over::<2>(uv, 0, About::Middle) {
+                assert_eq!(
+                    j,
+                    s.partials_over_continued::<2>(uv, 0, About::Middle)
+                        .unwrap()
+                );
+            }
+        }
+        let past = [Ivl::new(0.9, 1.05), Ivl::new(0.2, 0.3)];
+        assert!(s.partials_over::<2>(past, 0, About::Middle).is_err());
+        let j = s
+            .partials_over_continued::<2>(past, 0, About::Middle)
+            .unwrap();
+        check_holds(&t, &j, [Ivl::new(0.9, 1.0), past[1]], [0.0; 3]);
+        let below = s
+            .partials_over_piece::<2>([3, 3], [past[0], Ivl::new(0.2, 0.25)], About::Middle)
+            .unwrap();
+        let above = s
+            .partials_over_piece::<2>([3, 4], [past[0], Ivl::new(0.25, 0.3)], About::Middle)
+            .unwrap();
+        assert_eq!(j, hull(&below, &above));
+        // A knot line crossed below the continuity asked is refused as inside.
+        assert!(
+            s.partials_over_continued::<2>(past, 3, About::Middle)
+                .is_err()
+        );
+    }
+}
+
 /// An expansion's partials over the box it was taken from are the piece form's bits; over
 /// the box grown, its middle, a box beside it and a point off its middle they hold the exact
 /// partials. Taken one point wide, it serves boxes at that point and refuses others.

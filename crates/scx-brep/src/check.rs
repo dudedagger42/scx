@@ -17,7 +17,7 @@ pub(crate) use geometry::joint_off_pole;
 mod orient;
 mod radial;
 
-pub(crate) use geometry::wraps;
+pub(crate) use geometry::{jumps, past_a_period};
 
 use std::collections::BTreeSet;
 

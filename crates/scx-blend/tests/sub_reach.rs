@@ -178,18 +178,13 @@ fn a_chamfer_short_of_the_edge_across_meets_its_face_at_the_ridge() {
 }
 
 /// Two rounds `2g` short of each other at the reach: the rounds are tangent to the top, so
-/// there is no ridge to drop to, and the blend is refused as too large with a fit that
-/// builds, never left without a body or a cause.
+/// there is no ridge to drop to. The pin names no fit (their bands do not meet) and builds
+/// them; the face between, narrower than the reach, is consumed, the vertices at its ends
+/// recording the certified gap to the rails they join.
 #[test]
-fn rounds_at_the_reach_are_refused_with_the_fit() {
+fn rounds_at_the_reach_build_with_the_sliver_consumed() {
     let (b, es) = wall();
     let d = 1.0 - 1e-5;
-    match run(&b, &[round(&es, d)]) {
-        Err(InsertError::TooLarge { fits, .. }) => {
-            assert!(fits < d);
-            let q = 1.0 - core::f64::consts::FRAC_PI_4;
-            check(&b, &[round(&es, fits)], 600.0 - 60.0 * fits * fits * q, 8);
-        }
-        other => panic!("{other:?}"),
-    }
+    let q = 1.0 - core::f64::consts::FRAC_PI_4;
+    check(&b, &[round(&es, d)], 600.0 - 60.0 * d * d * q, 7);
 }

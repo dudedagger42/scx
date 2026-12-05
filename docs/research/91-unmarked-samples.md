@@ -16,7 +16,7 @@ counterpart, not that there is none.
 
 | # | Where | Accepted on samples | A wrong answer looks like | Pin method | Kind | What happens to it |
 |---|---|---|---|---|---|---|
-| 1 | `scx-surface/src/pcurve.rs` `pcurve_of` (355; `SAMPLES` = 9, line 78) | A NURBS curve lies on a plane, cylinder, cone, sphere or torus, and its pcurve is "exact", when 9 evenly spaced points are within the tolerance. `chart_check::certify` proves only that the curve clears the axis and which period copy to take, not its distance. `fit_pcurve` then returns `Exact`, and `scx-blend` `on_support_exact` (geom.rs:1748) states a bound of 0 | An edge that leaves its face between the 9 points is recorded as exactly on it: a leak in the mesh, a wrong area or volume | `solidcore-kernel/src/eval/pcurve.rs` `On::exact` (1465) with `On::lifts` (1726): 17 even points and every span's middle, so the pin also samples, but more closely | None yet; 99 is kept for it | Untagged for now: see "Row 1" below |
+| 1 | `scx-surface/src/pcurve.rs` `pcurve_of` (355; `SAMPLES` = 9, line 78) | A NURBS curve lies on a plane, cylinder, cone, sphere or torus, and its pcurve is "exact", when 9 evenly spaced points are within the tolerance. `chart_check::certify` proves only that the curve clears the axis and which period copy to take, not its distance. `fit_pcurve` then returns `Exact`, and `scx-blend` `on_support_exact` (geom.rs:1748) states a bound of 0 | An edge that leaves its face between the 9 points is recorded as exactly on it: a leak in the mesh, a wrong area or volume | `solidcore-kernel/src/eval/pcurve.rs` `On::exact` (1465) with `On::lifts` (1726): 17 even points and every span's middle, so the pin also samples, but more closely | `CurveOnSurface` (99) | proved where a bound decides it, else tagged: see "Row 1 as built" below |
 | 2 | `scx-check/src/cross.rs` `unshared` (719), `followed` (762) | A branch of two faces' intersection follows their shared edge when 9 points do; that stretch is then left out of the crossing search. The doc says so, the verdict does not | The contract check calls a body sound although two neighbouring faces cross between two points | None found; scx's own | None fits: a verdict, not a result's accuracy | a verdict: `PF847` |
 | 3 | `scx-import-sc/src/build/geom.rs` `sampled_off` (185), `sampled_on` (508) | The file's label (circle, cylinder and so on) replaces its NURBS form when samples of the form lie on it (surfaces: 16 a span, at most 4096). The form is dropped. `turn` (247) and `form_normal_opposes` (482, one middle point) read the interval and the sense the same way. The module doc says a certificate is open | An imported face or edge has another shape than the file's, with no accuracy recorded | None found | None fits | curve half proved in `PF848`; the surface half looks for a bound from the net first |
 | 4 | `scx-import-sc/src/open.rs` `off` (429), `measured` | Under `Trust::Heal`, a pcurve found off its edge raises that use's bound to the reported gap, `Basis::Measured`. The gap is the largest of finish's 9 points. A file's pcurve (`build.rs:911`) and a spline body's (`scx-make/src/spline_body.rs:331`) go in as `Given` with `bound: None`, so finish's 9 points are all that is checked when the body is built | A recorded accuracy smaller than the real gap; later operations trust it | None found | None fits; `Measured` is not a bound, but a reader takes the number as the accuracy | proved in `PF848` |
@@ -37,7 +37,7 @@ and the same on a cylinder of radius 10, at a tolerance of 5e-6: `pcurve_of` ans
 the pcurve's image is 1 mm from the curve at parameter 1/16. The test was not kept. No real body with
 this fault was looked for at first; the next paragraph is that search.
 
-**Row 1, untagged for now (12-04).** `PF846`'s probe logged every spline written on an analytic surface
+**Row 1, the search for a real body (12-04).** `PF846`'s probe logged every spline written on an analytic surface
 by the fillets, `blend_replay` and Booleans corpora and by the tests of `scx-make`, `scx-offset` and
 `scx-blend`. It ran on `PF800`'s unfinished branch, not on main, and some calls could not be decided, so
 it shows that nothing was found, not that nothing is there.
@@ -48,8 +48,14 @@ it shows that nothing was found, not that nothing is there.
 - A tag on every such use on a curved surface would reach up to 129 corpus cases, up to 79 of them built
   rows that say `truth` or `truth+pin`. Both are upper limits, as an edge need not reach the finished
   body. A distance check would prove many of them, so the tag would make the record less true.
-- `Owed` 99 follows once `PF800` is merged, only for what its record and the cheap proofs (a plane by
-  control points, the curve's own chart) leave unproved. The rest of `PF846` waits for parity.
+- `Owed` 99 came after `PF800`, only for what its record and the cheap proofs leave unproved: the next
+  paragraph. The rest of `PF846` waits for parity.
+
+**Row 1 as built (12-04).** `pcurve_of` still looks at 9 points. The two places that write a body from its
+answer now bound the gap between them: the pcurve writer (`scx-brep` pcurve.rs, for the uses it makes and
+the ones it is given) and the blends (`scx-blend` insert.rs `owe_between`, over the new edges). Research
+88, "Owed 99 as built", has the bounds and what they answered. Other callers of `pcurve_of` that write
+uses themselves (`PF818`'s list, below) are as they were.
 
 ## Notes on several places
 

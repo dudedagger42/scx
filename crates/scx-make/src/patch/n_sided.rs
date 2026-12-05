@@ -21,6 +21,7 @@ use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 use super::curvature::{inner_jump, outer_jump};
 use super::hermite::{Hermite, add, bezier, end_derivatives, hermite, hermite_net, scale, sub};
 use super::join::{Edge, facing_against, outer_tangency, tangency};
+use super::on_curved::{off_apex, tangent_field, twist_on};
 use super::{
     CurvatureJump, CurvedFaces, H, InnerJoin, MAX_SIDES, MIN_SIDES, NSidedFaces, Neighbour,
     OuterJoin, PatchError, PatchRefusal, PatchSide, PatchUnsupported, Tangency, TangentFaces,
@@ -76,13 +77,19 @@ fn n_sided_within(
 /// directions, the rest as [`n_sided`]. Each outer side's tangency to its neighbour is bounded
 /// ([`OuterJoin`]); the side's derivatives at its corners are the next sides', so the sides
 /// must meet where the neighbours meet tangent to both (a corner of a blend's hole: a
-/// cylinder's section and a plane's spring meet at the cylinder's rail).
+/// cylinder's section and a plane's spring meet at the cylinder's rail). Beside a cone or a
+/// sphere, whose normal turns along the side, the derivative across each half is built
+/// exactly tangent to it (module `on_curved`): a cone's or a sphere's spring at a setback
+/// corner beside a curved face (#2343).
 ///
 /// # Errors
 ///
 /// As [`n_sided`], and [`PatchRefusal::Neighbours`] where the neighbours do not match the
 /// sides one for one, [`PatchRefusal::Neighbour`] for a zero or not finite normal, axis or
-/// origin, [`PatchUnsupported::Lead`] where a middle's projected lead is shorter than the zone.
+/// origin (a cone's axis not a unit vector), [`PatchUnsupported::Lead`] where a middle's
+/// projected lead is shorter than the zone, [`PatchUnsupported::CurvedSide`] where a half
+/// beside a cone or a sphere is not one polynomial piece of degree at most 9 or the
+/// neighbour's normal or the side's tangent vanishes at its end.
 pub fn n_sided_tangent(
     sides: &[PatchSide],
     neighbours: &[Neighbour],
@@ -139,6 +146,14 @@ fn n_sided_curvature_within(
     cx: &mut Cx<'_>,
     budget: &mut Budget,
 ) -> Result<Made<CurvedFaces>, PatchError> {
+    if let Some(k) = neighbours
+        .iter()
+        .position(|nb| nb.cross_curvature().is_none())
+    {
+        return Err(PatchError::Unsupported(PatchUnsupported::CurvedNeighbour(
+            k,
+        )));
+    }
     let doc = cx.doc;
     let stop = cx.stop;
     let (made, patches) = tangent(sides, neighbours, *doc, budget, stop)?;
@@ -204,6 +219,19 @@ fn tangent(
                 ok(Vec3::new(origin.x, origin.y, origin.z)) && ok(axis) && axis.length() > 0.0
             }
             Neighbour::Sweep { axis } => ok(axis) && axis.length() > 0.0,
+            Neighbour::Cone {
+                origin,
+                axis,
+                radius,
+                slope,
+            } => {
+                ok(Vec3::new(origin.x, origin.y, origin.z))
+                    && ok(axis)
+                    && (axis.dot(axis) - 1.0).abs() <= 8.0 * f64::EPSILON
+                    && radius.is_finite()
+                    && slope.is_finite()
+            }
+            Neighbour::Sphere { centre } => ok(Vec3::new(centre.x, centre.y, centre.z)),
         };
         if !valid {
             return Err(PatchError::Refused(PatchRefusal::Neighbour(k)));
@@ -294,6 +322,14 @@ fn build(
     }
     let zone = doc.resolution().zone().mm();
     let work = looped(sides, zone)?;
+    // a cone has no normal at its apex: a side beside one is held off it
+    if let Some(nbs) = neighbours {
+        for (j, (side, nb)) in work.iter().zip(nbs).enumerate() {
+            if !off_apex(&side.work, nb) {
+                return Err(PatchError::Unsupported(PatchUnsupported::ConeApex(j)));
+            }
+        }
+    }
     // The halves, A from the side's start to its middle and B from the middle on, sharing
     // the middle's homogeneous point.
     let mut halves = Vec::with_capacity(n);
@@ -336,9 +372,11 @@ fn build(
         Ok(tangent_to(nb, project(*m), d))
     };
     let mut inner_curves = Vec::with_capacity(n);
+    let mut leads = Vec::with_capacity(n);
     for (j, (_, m, _)) in halves.iter().enumerate() {
         let e = spoke(j)?;
         let lead = onto(j, sub(c, *m))?;
+        leads.push(lead);
         if neighbours.is_some() {
             let p = project(*m);
             let along = Vec3::new(
@@ -365,12 +403,16 @@ fn build(
         let [b0, _] = end_derivatives(b)?;
         let [_, a1] = end_derivatives(a)?;
         let (e, next) = (spoke(j)?, spoke(j + 1)?);
-        let d = hermite(
-            b0,
-            onto(j, sub(next, b0))?,
-            next,
-            scale(lambda, add(e, next)),
-        )?;
+        let mut twist = onto(j, sub(next, b0))?;
+        // beside a cone or a sphere the twist keeps the lead tangent along the side too
+        if let (Some(nb), Some(&lead), Some(&p)) = (
+            neighbours.and_then(|nbs| nbs.get(j)),
+            leads.get(j),
+            b.points().first(),
+        ) {
+            twist = twist_on(nb, p, b0, lead, twist);
+        }
+        let d = hermite(b0, twist, next, scale(lambda, add(e, next)))?;
         minus.push(across_before(l, &d, beta1, sub(b0, a1))?);
         plus.push(d);
     }
@@ -387,7 +429,8 @@ fn build(
         ) else {
             return Err(defect("a patch's sides"));
         };
-        patches.push(patch(b, a, li, lj, dl, mj)?);
+        let beside = |k: usize| neighbours.and_then(|nbs| nbs.get(k)).map(|nb| (k, nb));
+        patches.push(patch(b, a, li, lj, dl, mj, [beside(i), beside(j)])?);
     }
     let Sheet {
         body,
@@ -473,6 +516,21 @@ fn tangent_to(neighbour: &Neighbour, p: Point3, d: H) -> H {
         Neighbour::Cylinder { axis, .. } | Neighbour::Sweep { axis } => {
             let k = e.dot(axis) / axis.dot(axis);
             [k * axis.x, k * axis.y, k * axis.z, 0.0]
+        }
+        Neighbour::Cone { .. } | Neighbour::Sphere { .. } => {
+            // the tangent plane at `p`, as a plane's of the normal there
+            let normal = neighbour.surface_normal(p).unwrap_or(e);
+            let nn = normal.dot(normal);
+            if nn.is_nan() || nn <= 0.0 {
+                return d;
+            }
+            let k = e.dot(normal) / nn;
+            [
+                d[0] - k * normal.x,
+                d[1] - k * normal.y,
+                d[2] - k * normal.z,
+                d[3],
+            ]
         }
     }
 }
@@ -568,7 +626,12 @@ fn across_before(
 /// Patch `i`: bottom `B_i`, right `A_(i+1)`, top `L_(i+1)` reversed, left `L_i`, the
 /// derivative across the left `dl` (into this patch across `L_i`) and across the top the
 /// negated `minus` of `L_(i+1)` reversed, the free sides' cross derivatives cubic between
-/// their ends' and the twist at the outer corner 0.
+/// their ends' and the twist at the outer corner 0. Beside a cone or a sphere (`beside`,
+/// the bottom's and the right's neighbours with their sides' indices) the free side's cross
+/// derivative is the one exactly tangent to it ([`tangent_field`]), and the outer corner's
+/// twist is moved along the normal to keep it so to first order there, where both sides are
+/// beside one ([`twist_on`]).
+#[allow(clippy::too_many_arguments)]
 fn patch(
     b: &NurbsCurve<4>,
     a: &NurbsCurve<4>,
@@ -576,6 +639,7 @@ fn patch(
     next: &NurbsCurve<4>,
     dl: &NurbsCurve<4>,
     minus: &NurbsCurve<4>,
+    beside: [Option<(usize, &Neighbour)>; 2],
 ) -> Result<NurbsSurface<3>, PatchError> {
     let top = unit(&next.reversed())?;
     let across_top = unit(&minus.reversed())?;
@@ -591,9 +655,25 @@ fn patch(
     let [_, td1] = end_derivatives(&top)?;
     let [t00, t01] = end_derivatives(dl)?;
     let [_, t11] = end_derivatives(&across_top)?;
-    let t10 = [0.0; 4];
-    let across_bottom = hermite(ld0, t00, ad0, t10)?;
-    let across_right = hermite(bd1, t10, td1, t11)?;
+    let [on_bottom, on_right] = beside.map(|x| x.filter(|(_, nb)| nb.cross_curvature().is_none()));
+    let mut t10 = [0.0; 4];
+    if let (Some((_, nbb)), Some((_, nba)), Some(&pb), Some(&pa)) =
+        (on_bottom, on_right, b.points().last(), a.points().first())
+    {
+        t10 = twist_on(nbb, pb, bd1, ad0, t10);
+        t10 = twist_on(nba, pa, ad0, bd1, t10);
+    }
+    let field = |side: &NurbsCurve<4>, on: Option<(usize, &Neighbour)>, ends, twists| {
+        let [p0, p1]: [H; 2] = ends;
+        let [m0, m1]: [H; 2] = twists;
+        match on {
+            Some((k, nb)) => tangent_field(side, nb, ends, twists)?
+                .ok_or(PatchError::Unsupported(PatchUnsupported::CurvedSide(k))),
+            None => hermite(p0, m0, p1, m1),
+        }
+    };
+    let across_bottom = field(b, on_bottom, [ld0, ad0], [t00, t10])?;
+    let across_right = field(a, on_right, [bd1, td1], [t10, t11])?;
     hermite_net(&Hermite {
         bottom: b,
         top: &top,

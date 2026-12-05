@@ -1381,7 +1381,9 @@ impl Grid {
                 }
             }
         }
-        s.segments.extend(slits);
+        s.segments.extend_from_slice(&slits);
+        slits.dedup();
+        s.creases.extend(slits);
         s.sided = true;
         Ok(())
     }

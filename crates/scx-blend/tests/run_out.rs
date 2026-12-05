@@ -304,6 +304,42 @@ fn a_rail_s_end_past_its_side_edge_s_vertex_is_proved_as_far_as_it_was_traced() 
     }
 }
 
+/// The slant's wall with the bar's end a convex cylinder of radius 10.5 about `(40, 0)`
+/// instead: the round of radius 2 has its wall rail at `y = 12`, above the cylinder's highest
+/// line `y = 10.5`, so that rail never meets the end face's surface and the round would run
+/// on past it. It is refused `PassesOverEndFace` (the pin's
+/// `largest_ball_ending_on_end_face`) with the radius whose wall rail still meets the
+/// cylinder, `0.5` less the fit margin.
+#[test]
+fn a_rail_passing_over_its_end_face_is_refused_with_the_radius_that_ends_on_it() {
+    let wall = [(-100.0, 0.0), (100.0, 0.0), (100.0, 20.0), (-100.0, 20.0)];
+    let wall = extrude(poly(&wall), 8.0, 16.0);
+    let (c, rad) = (q(40.0, 0.0), 10.5);
+    let top = q(40.0 + (rad * rad - 100.0_f64).sqrt(), 10.0);
+    let bar = vec![
+        Segment::line(q(-60.0, 0.0), q(40.0 + rad, 0.0)),
+        Segment::arc(c, q(40.0 + rad, 0.0), top, Sense::Forward),
+        Segment::line(top, q(-60.0, 10.0)),
+        Segment::line(q(-60.0, 10.0), q(-60.0, 0.0)),
+    ];
+    let body = unite(&wall, &extrude(bar, 0.0, 8.0));
+    let ask = BlendAsk {
+        edges: vec![edge_at(&body, p(0.5 * (top.x - 60.0), 10.0, 8.0))],
+        size: Size::Radius(mm(2.0)),
+        section: Section::Circle,
+    };
+    let got = run(&body, &[ask]);
+    let Err(InsertError::Geom {
+        cause: GeomError::PassesOverEndFace { fits, .. },
+        ..
+    }) = got
+    else {
+        panic!("{:?}", got.err());
+    };
+    // the wall rail at the cylinder's top line, less a thousand of the zone
+    assert!((fits - 0.49).abs() <= 1e-6, "fits {fits}");
+}
+
 /// The same past the vertex of a circle (the pin's `556` fillet): the round of radius 0.5 in
 /// the box's edge `x = 40, z = 0` ends on the boss. Its rail on the bottom, `x = 39.5`, passes
 /// the vertex `(40, 8)` and ends on the boss's circle run on, half a millimetre past it.

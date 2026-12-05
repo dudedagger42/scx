@@ -658,3 +658,30 @@ fn a_pcurve_the_writer_did_not_prove_is_still_refused() {
         );
     }
 }
+
+/// `gaps` is the check's gap findings alone (the pin's `Bad Gap` tests as `heal::bad_gaps`
+/// asks them): on the edge moved off its face, and on a clean block, the same gap findings
+/// and undecided questions as the whole check under each scope.
+#[test]
+fn the_gaps_alone_are_the_checks_gaps() {
+    let only = |b: &Brep, scope| {
+        let doc = Document::with_resolution(b.resolution());
+        let settings = Settings::new();
+        let mut scratch = Scratch::default();
+        let stop = Stop::new();
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        scx_check::gaps(b, &mut cx, scope).unwrap()
+    };
+    for scope in [Scope::Import, Scope::Stitched, Scope::Full] {
+        for (b, _, _) in [
+            off_face(0, 10.0 * ACC, Some(ACC)),
+            off_face(1, ACC / 10.0, Some(ACC)),
+        ] {
+            let all = found(&b, scope);
+            let g = only(&b, scope);
+            assert_eq!(g.list.iter().collect::<Vec<_>>(), gaps(&all), "{scope:?}");
+            assert_eq!(g.undecided, all.undecided, "{scope:?}");
+            assert_eq!(g.class, all.class);
+        }
+    }
+}

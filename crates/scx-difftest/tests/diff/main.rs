@@ -16,6 +16,7 @@
 )]
 
 pub mod berns;
+pub mod boundaries;
 pub mod facade;
 pub mod harness;
 pub mod odes;
@@ -35,6 +36,7 @@ pub mod t_algo;
 pub mod t_bern;
 pub mod t_blend_replay;
 pub mod t_bodies;
+pub mod t_boolean_inputs;
 pub mod t_booleans;
 pub mod t_btree;
 pub mod t_cadir_replay;
@@ -69,6 +71,7 @@ pub mod t_offset;
 pub mod t_offset_replay;
 pub mod t_open_conic;
 pub mod t_p21;
+pub mod t_past_end;
 pub mod t_pbox;
 pub mod t_pcurve;
 pub mod t_pcurve_write;

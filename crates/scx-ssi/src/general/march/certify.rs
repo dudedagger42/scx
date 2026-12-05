@@ -10,7 +10,7 @@ use scx_nurbs_surface::ParamAxis;
 use super::super::traced::CurveBound;
 use super::{
     Approach, Arc, Certificate, Corr, Fix, Hermite, Ivl, Length, March, OnSurface, Point2, Point3,
-    SsiError, Vec2, Vec3, Vert, coord, frame, gamma, set_coord, solve4, span_length, up,
+    SsiError, State, Vec2, Vec3, Vert, coord, frame, gamma, set_coord, solve4, span_length, up,
 };
 use scx_nurbs_surface::{About, Expansion, NurbsSurface};
 
@@ -28,6 +28,10 @@ const NODE_DEPTH: u32 = 6;
 /// curve).
 const MAX_DEPTH: u32 = 60;
 
+/// A knot line where a surface's first partials differ across it by more than this part of
+/// their size is a turn of the curve (`March::sided`); a smaller difference is rounding.
+const JUMP: f64 = 1e-9;
+
 /// One surface's NURBS form, for the enclosures.
 pub(super) fn nurbs(
     s: &scx_surface::Surface,
@@ -41,28 +45,16 @@ pub(super) fn nurbs(
 
 /// The partials of `n` to order `N` over the box `uv`: inside the domain, over it with the
 /// knot lines crossed at least `continuity` times differentiable
-/// ([`NurbsSurface::partials_over`]); past the domain, the one piece the box's part inside
-/// lies in, continued (the piece a parameter outside the domain evaluates); else `None`.
+/// ([`NurbsSurface::partials_over`]); past the domain, on the end pieces continued (the
+/// pieces a parameter outside the domain evaluates), the part inside cut at its knot lines
+/// as inside ([`NurbsSurface::partials_over_continued`]); else `None`.
 fn jets<const N: usize>(
     n: &NurbsSurface<3>,
     uv: [Ivl; 2],
     continuity: usize,
 ) -> Option<SurfaceJet<[Ivl; 3], N>> {
-    let d = n.domain();
-    let [u, v] = uv;
-    let inside = u.lo >= d.x_min() && u.hi <= d.x_max() && v.lo >= d.y_min() && v.hi <= d.y_max();
-    if inside {
-        return n.partials_over::<N>(uv, continuity, About::Middle).ok();
-    }
-    let piece = |axis: ParamAxis, t: Ivl, lo: f64, hi: f64| {
-        let kv = n.knot_vector(axis);
-        let a = kv.span(t.lo.clamp(lo, hi), Approach::Above).ok()?;
-        let b = kv.span(t.hi.clamp(lo, hi), Approach::Below).ok()?;
-        (a == b).then_some(a)
-    };
-    let su = piece(ParamAxis::U, u, d.x_min(), d.x_max())?;
-    let sv = piece(ParamAxis::V, v, d.y_min(), d.y_max())?;
-    n.partials_over_piece::<N>([su, sv], uv, About::Middle).ok()
+    n.partials_over_continued::<N>(uv, continuity, About::Middle)
+        .ok()
 }
 
 /// One surface's first partials over a span's box and over that box widened about its
@@ -70,18 +62,23 @@ fn jets<const N: usize>(
 /// Where the box lies inside one piece, the piece's expansion at the box's middle serves
 /// both: over the box it is [`jets`]'s enclosure bit for bit, over the widened box (in the
 /// same piece) the Taylor form about that middle, certified as [`jets`]'s is. Elsewhere
-/// each is [`jets`]'s.
+/// each is [`jets`]'s, except for a span ending on a knot line its surface turns across
+/// (`Vert::arrive`): there the widened box reads the span's own piece beyond the line, as a
+/// span at the rim reads its edge piece beyond the extent ([`jets`]), the other piece's
+/// partials being no part of the span's surface.
 struct Firsts<'n> {
     n: &'n NurbsSurface<3>,
     /// The expansion, with the closed knot interval of its piece in `u` and in `v`.
     near: Option<(Expansion<'n, 3, 1>, [[f64; 2]; 2])>,
+    /// The span ends on a line its surface turns across: the piece serves any box.
+    own: bool,
 }
 
 impl<'n> Firsts<'n> {
-    fn new(n: &'n NurbsSurface<3>, uv: [Ivl; 2]) -> Self {
+    fn new(n: &'n NurbsSurface<3>, uv: [Ivl; 2], own: bool) -> Self {
         let near = piece(n, uv)
             .and_then(|(span, cell)| Some((n.expansion::<1>(span, uv, About::Middle).ok()?, cell)));
-        Self { n, near }
+        Self { n, near, own }
     }
 
     /// The first partials over `uv`, as [`jets`] encloses them.
@@ -89,7 +86,7 @@ impl<'n> Firsts<'n> {
         if let Some((e, [cu, cv])) = &self.near {
             let [u, v] = uv;
             let within = |t: Ivl, [lo, hi]: [f64; 2]| lo <= t.lo && t.hi <= hi;
-            if within(u, *cu) && within(v, *cv) {
+            if self.own || (within(u, *cu) && within(v, *cv)) {
                 return e.partials_over(uv).ok();
             }
         }
@@ -232,7 +229,8 @@ impl March<'_, '_> {
             vs.len().saturating_sub(1)
         ];
         loop {
-            for i in self.limit(&mut vs, closed) {
+            let moved = self.sided(&mut vs, closed);
+            for i in moved.into_iter().chain(self.limit(&mut vs, closed)) {
                 for j in [i.wrapping_sub(1), i] {
                     if let Some(s) = spans.get_mut(j) {
                         s.proved = None;
@@ -255,15 +253,17 @@ impl March<'_, '_> {
                 }
                 self.budget.charge(1)?;
                 self.stop.check()?;
-                let at = Hermite::new(a.p, a.t, b.p, b.t).point(0.5);
-                match self.span(&a, &b, s, &nodes) {
+                // The span reads its end `b` with the tangent it arrives with.
+                let b_in = b.arriving();
+                let at = Hermite::new(a.p, a.t, b.p, b_in.t).point(0.5);
+                match self.span(&a, &b_in, s, &nodes) {
                     Verdict::Proved(p) => out_s.push(Span {
                         proved: Some(p),
                         ..*s
                     }),
                     Verdict::Knot { k, axis, at } => {
                         cut = true;
-                        match self.knot_vert(&a, &b, k, axis, at)? {
+                        match self.knot_vert(&a, &b_in, k, axis, at)? {
                             // A cut within the resolution of an end is that end (points
                             // within it are one point): the end is on the knot line to
                             // rounding (two surfaces' knot lines a rounding apart), so its
@@ -272,6 +272,7 @@ impl March<'_, '_> {
                             Some(m) if (m.p - a.p).length() <= self.res => {
                                 if let Some(l) = out_v.last_mut() {
                                     set_coord(&mut l.uv, k, axis, at);
+                                    l.sided = false;
                                 }
                                 if let Some(l) = out_s.last_mut() {
                                     l.proved = None;
@@ -279,6 +280,7 @@ impl March<'_, '_> {
                                 if closed && i == 0 {
                                     if let Some(l) = vs.last_mut() {
                                         set_coord(&mut l.uv, k, axis, at);
+                                        l.sided = false;
                                     }
                                     if let Some(l) = spans.last_mut() {
                                         l.proved = None;
@@ -289,6 +291,7 @@ impl March<'_, '_> {
                             Some(m) if (b.p - m.p).length() <= self.res => {
                                 if let Some(n) = vs.get_mut(i + 1) {
                                     set_coord(&mut n.uv, k, axis, at);
+                                    n.sided = false;
                                 }
                                 if let Some(n) = spans.get_mut(i + 1) {
                                     n.proved = None;
@@ -296,6 +299,7 @@ impl March<'_, '_> {
                                 if closed && i + 2 == vs.len() {
                                     if let Some(f) = out_v.first_mut() {
                                         set_coord(&mut f.uv, k, axis, at);
+                                        f.sided = false;
                                     }
                                     if let Some(f) = out_s.first_mut() {
                                         f.proved = None;
@@ -318,7 +322,11 @@ impl March<'_, '_> {
                             ..*s
                         };
                         let short = (b.p - a.p).length() <= self.res || s.depth >= MAX_DEPTH;
-                        let m = if short { None } else { self.mid_vert(&a, &b)? };
+                        let m = if short {
+                            None
+                        } else {
+                            self.mid_vert(&a, &b_in)?
+                        };
                         match (m, conceded) {
                             (Some(m), _) => {
                                 cut = true;
@@ -365,6 +373,140 @@ impl March<'_, '_> {
         ))
     }
 
+    /// Each vertex not yet `sided`: where it lies on a knot line of a NURBS side across which
+    /// the side's first partials may jump (the knot's multiplicity is the degree), strictly
+    /// inside the domain, its tangent and velocities from the pieces its spans lie on, the
+    /// span after's as `t` and `vel` and the span before's as `arrive` where they differ
+    /// (`Vert::arrive`): the curve may turn there, and a span reads its own side's surface.
+    /// The vertices changed, by index.
+    fn sided(&self, vs: &mut [Vert], closed: bool) -> Vec<usize> {
+        let n = vs.len();
+        let mut changed = Vec::new();
+        for i in 0..n {
+            let Some(&v) = vs.get(i) else { continue };
+            if v.sided {
+                continue;
+            }
+            // A closed branch's first vertex is its last.
+            let prev = match i.checked_sub(1) {
+                Some(j) => vs.get(j),
+                None if closed => n.checked_sub(2).and_then(|j| vs.get(j)),
+                None => None,
+            }
+            .copied();
+            let next = if i + 1 < n {
+                vs.get(i + 1)
+            } else if closed {
+                vs.get(1)
+            } else {
+                None
+            }
+            .copied();
+            let w = self.sided_vert(v, prev.as_ref(), next.as_ref());
+            if let Some(x) = vs.get_mut(i) {
+                if w.t != x.t || w.vel != x.vel || w.arrive != x.arrive {
+                    changed.push(i);
+                }
+                *x = w;
+            }
+        }
+        changed
+    }
+
+    /// [`Self::sided`] for the vertex `v` between `prev` and `next`.
+    fn sided_vert(&self, v: Vert, prev: Option<&Vert>, next: Option<&Vert>) -> Vert {
+        let v = Vert { sided: true, ..v };
+        if v.node.is_some() {
+            return v;
+        }
+        let (Some(&ua), Some(&ub)) = (v.uv.first(), v.uv.get(1)) else {
+            return v;
+        };
+        let mut out = [self.side(0).sides_at(ua), self.side(1).sides_at(ub)];
+        let mut inn = out;
+        let mut on = false;
+        for (k, (o, i)) in out.iter_mut().zip(inn.iter_mut()).enumerate() {
+            let scx_surface::Surface::Nurbs(n) = self.side(k).s else {
+                continue;
+            };
+            for (axis, pa) in [(0, ParamAxis::U), (1, ParamAxis::V)] {
+                let kv = n.knot_vector(pa);
+                let d = kv.domain();
+                let x = coord(&v.uv, k, axis);
+                let line = x > d.min()
+                    && x < d.max()
+                    && kv
+                        .breakpoints()
+                        .any(|(at, mult)| at == x && mult >= kv.degree());
+                if !line || !self.jumps(k, axis, v.uv) {
+                    continue;
+                }
+                let toward = |w: Option<&Vert>| {
+                    let y = coord(&w?.uv, k, axis);
+                    if y > x {
+                        Some(Approach::Above)
+                    } else if y < x {
+                        Some(Approach::Below)
+                    } else {
+                        None
+                    }
+                };
+                // A span along the line, or a free end, reads the other span's piece.
+                let (after, before) = match (toward(next), toward(prev)) {
+                    (Some(a), Some(b)) => (a, b),
+                    (Some(a), None) => (a, a),
+                    (None, Some(b)) => (b, b),
+                    (None, None) => continue,
+                };
+                if let (Some(oa), Some(ia)) = (o.get_mut(axis), i.get_mut(axis)) {
+                    *oa = after;
+                    *ia = before;
+                    on = true;
+                }
+            }
+        }
+        if !on {
+            return v;
+        }
+        let tangent = |side: [[Approach; 2]; 2]| -> Option<(Vec3, [Vec2; 2])> {
+            let [sa, sb] = side;
+            let ja = self.side(0).eval_from(ua, sa)?;
+            let jb = self.side(1).eval_from(ub, sb)?;
+            let fr = frame(&State::new(v.uv, &[ja, jb]))?;
+            let sign = if fr.t.dot(v.t) >= 0.0 { 1.0 } else { -1.0 };
+            let [a, b] = fr.vel;
+            Some((fr.t * sign, [a * sign, b * sign]))
+        };
+        let (Some((t, vel)), Some(arr)) = (tangent(out), tangent(inn)) else {
+            return v;
+        };
+        Vert {
+            t,
+            vel,
+            arrive: (arr != (t, vel)).then_some(arr),
+            ..v
+        }
+    }
+
+    /// Whether surface `k`'s first partials at `uv` differ across its knot line there on
+    /// `axis` by more than [`JUMP`] of their size: a line of multiplicity the degree where
+    /// the surface is in fact smooth (a rational arc's joint) is no turn.
+    fn jumps(&self, k: usize, axis: usize, uv: [Point2; 2]) -> bool {
+        let sd = self.side(k);
+        let Some(&at) = uv.get(k) else { return false };
+        let (mut lo, mut hi) = (sd.sides_at(at), sd.sides_at(at));
+        if let (Some(l), Some(h)) = (lo.get_mut(axis), hi.get_mut(axis)) {
+            *l = Approach::Below;
+            *h = Approach::Above;
+        }
+        match (sd.eval_from(at, lo), sd.eval_from(at, hi)) {
+            (Some(a), Some(b)) => [(a.su, b.su), (a.sv, b.sv)]
+                .iter()
+                .any(|&(x, y)| (x - y).length() > JUMP * x.length().max(y.length())),
+            _ => false,
+        }
+    }
+
     /// Fritsch-Carlson's limit on the pcurves' tangents (73 §24): on each surface and axis,
     /// where a span's Bézier points leave the extent, each end's velocity component is cut
     /// so the span is monotone between its ends (`alpha, beta >= 0`, `alpha^2 + beta^2 <=
@@ -377,6 +519,7 @@ impl March<'_, '_> {
                 let mut f = vec![1.0_f64; vs.len()];
                 for (i, w) in vs.windows(2).enumerate() {
                     let [a, b] = w else { continue };
+                    let b = &b.arriving();
                     let delta = span_length(a.p, a.t, b.p, b.t);
                     let x0 = coord(&a.uv, k, axis);
                     let x1 = coord(&b.uv, k, axis);
@@ -424,12 +567,16 @@ impl March<'_, '_> {
                 }
                 for (i, (v, g)) in vs.iter_mut().zip(f).enumerate() {
                     if g < 1.0 {
-                        let [va, vb] = &mut v.vel;
-                        let w = if k == 0 { va } else { vb };
-                        if axis == 0 {
-                            w.x *= g;
-                        } else {
-                            w.y *= g;
+                        // Both of a kink's velocities: the cut keeps either span monotone.
+                        let arrive = v.arrive.as_mut().map(|(_, vel)| vel);
+                        for vel in core::iter::once(&mut v.vel).chain(arrive) {
+                            let [va, vb] = vel;
+                            let w = if k == 0 { va } else { vb };
+                            if axis == 0 {
+                                w.x *= g;
+                            } else {
+                                w.y *= g;
+                            }
                         }
                         changed.push(i);
                     }
@@ -519,7 +666,7 @@ impl March<'_, '_> {
         let k = if a.node.is_some() || b.node.is_some() {
             None
         } else {
-            self.krawczyk(&c, &pc, on, a.t + b.t)
+            self.krawczyk(&c, &pc, on, a.t + b.t, [a, b])
         };
         let dist = k.unwrap_or(f64::INFINITY).min(direct);
         if dist <= DISTANCE * self.tol {
@@ -533,7 +680,13 @@ impl March<'_, '_> {
         let late = s.depth >= NODE_DEPTH;
         let retry =
             late && stuck && k.is_none() && !s.stuck && a.node.is_none() && b.node.is_none();
-        let conceded = (k.is_some() || direct <= cap).then_some(Proved { on, dist });
+        // A gap within the coincidence holds the curve up to the node's error from it, on a
+        // hyperbola: a span from the node no longer than twice that has no point of the curve
+        // on the plane across its middle, so no split can shorten it.
+        let gap = [a, b]
+            .iter()
+            .any(|v| v.node.is_some_and(|e| (b.p - a.p).length() <= 2.0 * e));
+        let conceded = (k.is_some() || direct <= cap || gap).then_some(Proved { on, dist });
         if late
             && (k.is_some() || direct <= near || (stuck && !retry))
             && let Some(p) = conceded
@@ -660,8 +813,15 @@ impl March<'_, '_> {
     /// A vertex's terms of the span residual on surface `k` (the surface's point and tangent
     /// defect there): a function of the vertex alone, kept because a vertex ends the spans
     /// either side of it at every depth they are split to.
-    fn end_terms(&mut self, k: usize, n: &NurbsSurface<3>, v: &Vert) -> Option<(f64, f64)> {
+    fn end_terms(
+        &mut self,
+        k: usize,
+        n: &NurbsSurface<3>,
+        v: &Vert,
+        other: &Vert,
+    ) -> Option<(f64, f64)> {
         let uv = *v.uv.get(k)?;
+        let piece = self.end_piece(k, n, v, other);
         let vel = *v.vel.get(k)?;
         let key = [
             k as u64,
@@ -675,18 +835,64 @@ impl March<'_, '_> {
             v.t.x.to_bits(),
             v.t.y.to_bits(),
             v.t.z.to_bits(),
-            0,
+            piece.map_or(0, |[a, b]| 1 + ((a as u64) << 32) + b as u64),
         ];
         if let Some(&hit) = self.ends.get(&key) {
             return Some(hit);
         }
-        let j = jets::<1>(n, [iv(uv.x), iv(uv.y)], 0)?;
+        let pt = [iv(uv.x), iv(uv.y)];
+        let j = match piece {
+            Some(pc) => n.partials_over_piece::<1>(pc, pt, About::Middle).ok()?,
+            None => jets::<1>(n, pt, 0)?,
+        };
         let s = part(&j, 0, 0)?;
         let e = s - iv3(v.p - Point3::new(0.0, 0.0, 0.0));
         let d = part(&j, 1, 0)? * iv(vel.x) + part(&j, 0, 1)? * iv(vel.y) - iv3(v.t);
         let out = (mag3(e), mag3(d));
         self.ends.insert(key, out);
         Some(out)
+    }
+
+    /// The pieces of surface `k` the span from `v` toward `other` reads at `v`, where `v`
+    /// lies on a knot line across which the first partials jump ([`Self::jumps`]): the
+    /// piece on `other`'s side there (on its own side elsewhere); `None` off such lines,
+    /// where the point's enclosure holds every piece meeting there.
+    fn end_piece(
+        &self,
+        k: usize,
+        n: &NurbsSurface<3>,
+        v: &Vert,
+        other: &Vert,
+    ) -> Option<[usize; 2]> {
+        let mut on = false;
+        let mut pieces = [0usize; 2];
+        for (axis, pa) in [(0, ParamAxis::U), (1, ParamAxis::V)] {
+            let kv = n.knot_vector(pa);
+            let d = kv.domain();
+            let x = coord(&v.uv, k, axis);
+            let y = coord(&other.uv, k, axis);
+            let line = x > d.min()
+                && x < d.max()
+                && y != x
+                && kv
+                    .breakpoints()
+                    .any(|(at, mult)| at == x && mult >= kv.degree())
+                && self.jumps(k, axis, v.uv);
+            let side = if line {
+                on = true;
+                if y > x {
+                    Approach::Above
+                } else {
+                    Approach::Below
+                }
+            } else if x >= d.max() {
+                Approach::Below
+            } else {
+                Approach::Above
+            };
+            *pieces.get_mut(axis)? = kv.span(x, side).ok()?;
+        }
+        on.then_some(pieces)
     }
 
     /// The residual `|S_k(p(t)) - c(t)|` of the span on surface `k`, bounded (module
@@ -703,8 +909,8 @@ impl March<'_, '_> {
         delta: f64,
     ) -> Option<f64> {
         let n = self.side(k).n.clone()?;
-        let (e0, d0) = self.end_terms(k, &n, a)?;
-        let (e1, d1) = self.end_terms(k, &n, b)?;
+        let (e0, d0) = self.end_terms(k, &n, a, b)?;
+        let (e1, d1) = self.end_terms(k, &n, b, a)?;
         let ends = up(e0.max(e1) + up(4.0 / 27.0 * delta * (d0 + d1)));
         let bx = box2(pc);
         let dl = iv(delta);
@@ -770,6 +976,7 @@ impl March<'_, '_> {
         pc: &[[Point2; 4]; 2],
         on: [f64; 2],
         along: Vec3,
+        ends: [&Vert; 2],
     ) -> Option<f64> {
         let [b0, .., b3] = c.b;
         // Across the chord; across `along` (the ends' tangents) where the chord is too short
@@ -781,7 +988,15 @@ impl March<'_, '_> {
         let fsum = up(on[0] + on[1]);
         let f = [fsum, fsum, fsum, up(0.5 * fsum)];
         // The mid Jacobian from the boxes' first partials.
-        let (fa, fb) = (Firsts::new(na, xa), Firsts::new(nb, xb));
+        // A span ending on a line its surface turns across reads its own piece there.
+        let [ea, eb] = ends;
+        let own = |k: usize, n: &NurbsSurface<3>| {
+            self.end_piece(k, n, ea, eb).is_some() || self.end_piece(k, n, eb, ea).is_some()
+        };
+        let (fa, fb) = (
+            Firsts::new(na, xa, own(0, na)),
+            Firsts::new(nb, xb, own(1, nb)),
+        );
         let ja = fa.over(xa)?;
         let jb = fb.over(xb)?;
         let mid = |v: Vec3<Ivl>| v.map(Ivl::mid);
@@ -915,7 +1130,7 @@ mod tests {
         let n = surface();
         let r = Ivl::new;
         let x = [r(0.2, 0.3), r(0.1, 0.2)];
-        let f = Firsts::new(&n, x);
+        let f = Firsts::new(&n, x, false);
         assert!(f.near.is_some());
         // Over the box: `jets`'s bits.
         assert_eq!(f.over(x), jets::<1>(&n, x, 0));
@@ -954,6 +1169,114 @@ mod tests {
             assert_eq!(f.over(uv), jets::<1>(&n, uv, 0));
         }
         let line = [r(0.2, 0.3), Ivl::from(0.15)];
-        assert!(Firsts::new(&n, line).near.is_none());
+        assert!(Firsts::new(&n, line, false).near.is_none());
+    }
+
+    /// A roof: two planes meeting in a ridge along y at x = 0, z = 1, as one bilinear NURBS
+    /// patch whose knot line u = 0.5 is the ridge (only continuous there), x and y over
+    /// `[-2, 2]`.
+    fn roof() -> NurbsSurface<3> {
+        let u = KnotVector::new(1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+        let v = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let mut points = Vec::new();
+        for (x, z) in [(-2.0, 0.0), (0.0, 1.0), (2.0, 0.0)] {
+            for y in [-2.0, 2.0] {
+                points.push([x, y, z]);
+            }
+        }
+        NurbsSurface::new(u, v, Net::new(3, 2, points).unwrap(), None).unwrap()
+    }
+
+    #[test]
+    fn a_branch_across_a_crease_turns_there_at_a_triple_knot() {
+        use scx_num::frame::{Frame, Sense};
+        use scx_surface::{Sphere, Surface};
+        // A NURBS sphere of radius 1.5 about the origin through the roof: an arc of a
+        // circle on each plane, turning where it crosses the ridge at y = sqrt(1.25).
+        let ball = Sphere::new(
+            Frame::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            )
+            .unwrap(),
+            Length::from_mm(1.5),
+            Sense::Forward,
+        )
+        .unwrap();
+        let se = scx_num::extent2d::Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap();
+        let a = Surface::Nurbs(Arc::new(ball.to_nurbs(&se).unwrap()));
+        let r = roof();
+        let re = r.domain();
+        let b = Surface::Nurbs(Arc::new(r));
+        let tol = 1e-7;
+        let mut budget = scx_num::budget::Budget::unlimited();
+        let stop = scx_num::budget::Stop::new();
+        // The curve's points over angles about z either side of the ridge (`x = 0`).
+        let at = |th: f64| {
+            let c = scx_num::fmath::cos(th).abs();
+            let q = 1.0 + 0.25 * c * c;
+            let rho = (c + (c * c + 5.0 * q).sqrt()) / (2.0 * q);
+            Point3::new(
+                rho * scx_num::fmath::cos(th),
+                rho * scx_num::fmath::sin(th),
+                1.0 - 0.5 * rho * c,
+            )
+        };
+        let mut pts = Vec::new();
+        for i in 0..=8 {
+            let p = at(core::f64::consts::FRAC_PI_2 - 0.5 + 0.125 * f64::from(i));
+            let ua = a
+                .invert(p, None, Some(&se), &mut budget, &stop)
+                .unwrap()
+                .into_foot()
+                .at;
+            let ub = Point2::new((p.x + 2.0) / 4.0, (p.y + 2.0) / 4.0);
+            pts.push(([ua, ub], p));
+        }
+        let mut m = March::new([&a, &b], [&se, &re], &[], tol, 1e-9, &mut budget, &stop);
+        let mut vs = Vec::new();
+        for (k, &(uv, p)) in pts.iter().enumerate() {
+            let st = m.state(uv).unwrap();
+            let fr = frame(&st).unwrap();
+            let next = pts.get(k + 1).map_or_else(|| p - pts[k - 1].1, |q| q.1 - p);
+            let sign = if fr.t.dot(next) >= 0.0 { 1.0 } else { -1.0 };
+            vs.push(March::vert(&st, &fr, sign));
+        }
+        let run = super::super::Run {
+            verts: vs,
+            start: super::super::Cut::Rim(super::super::Rim::Both),
+            end: super::super::Cut::Rim(super::super::Rim::Both),
+        };
+        let br = m.branch(run, 0, false).unwrap().unwrap();
+        let kv = br.curve.knot_vector();
+        let turns: Vec<f64> = kv
+            .breakpoints()
+            .filter(|&(_, mult)| mult == 3)
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(turns.len(), 1, "{kv:?}");
+        let q = br.curve.point(turns[0], Approach::Above).unwrap();
+        assert!(q[0].abs() <= 1e-9 && (q[2] - 1.0).abs() <= 1e-9, "{q:?}");
+        assert!((q[1] - 1.25_f64.sqrt()).abs() <= 1e-9, "{q:?}");
+        // The arcs' points on both surfaces: the certificate's bound holds.
+        let d = kv.domain();
+        for i in 0..=200 {
+            let t = d.min() + (d.max() - d.min()) * f64::from(i) / 200.0;
+            let q = br.curve.point(t, Approach::Above).unwrap();
+            let p = Point3::new(q[0], q[1], q[2]);
+            let on_ball = ((p - Point3::new(0.0, 0.0, 0.0)).length() - 1.5).abs();
+            let on_roof = (p.z - (1.0 - 0.5 * p.x.abs())).abs();
+            assert!(on_ball <= 4.0 * tol && on_roof <= 4.0 * tol, "{p:?}");
+        }
+        // No split piled up at the ridge: every span within a factor of four of the
+        // longest (the points are split alike, each to the step the tolerance allows).
+        let mut ts: Vec<f64> = kv.breakpoints().map(|(t, _)| t).collect();
+        ts.dedup();
+        let gaps: Vec<f64> = ts.windows(2).map(|w| w[1] - w[0]).collect();
+        let (lo, hi) = gaps
+            .iter()
+            .fold((f64::MAX, 0.0_f64), |(l, h), &g| (l.min(g), h.max(g)));
+        assert!(lo >= 0.25 * hi, "{kv:?}");
     }
 }

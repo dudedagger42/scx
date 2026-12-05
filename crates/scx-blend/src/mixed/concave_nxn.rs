@@ -350,23 +350,24 @@ pub(crate) fn corner(
             let d = p - top_plane.frame().origin();
             [d.dot(*top_plane.frame().x()), d.dot(*top_plane.frame().y())]
         };
+        let table = patch(MixedStep::Table);
         let on = [
-            (
+            Some((
                 round(&srf_k).map_err(patch)?,
-                uv_curve(&[[uk0, 0.0], [uk1, 1.0]]),
-            ),
-            (
+                uv_curve(&[[uk0, 0.0], [uk1, 1.0]]).ok_or(table)?,
+            )),
+            Some((
                 Arc::new(Surface::Plane(*top_plane)),
-                uv_curve(&[chart(tb), chart(x), chart(ta)]),
-            ),
-            (
+                uv_curve(&[chart(tb), chart(x), chart(ta)]).ok_or(table)?,
+            )),
+            Some((
                 round(&srf_b).map_err(patch)?,
-                uv_curve(&[[ub, 0.0], [ub, 1.0]]),
-            ),
-            (
+                uv_curve(&[[ub, 0.0], [ub, 1.0]]).ok_or(table)?,
+            )),
+            Some((
                 round(&srf_a).map_err(patch)?,
-                uv_curve(&[[ua, 0.0], [ua, 1.0]]),
-            ),
+                uv_curve(&[[ua, 0.0], [ua, 1.0]]).ok_or(table)?,
+            )),
         ];
         pin_fill([&side_k.0, &conic, &side_b.0, &side_a.0], on).map_err(patch)?
     } else {
@@ -533,38 +534,72 @@ const FIELD_PIECES: usize = 4;
 /// fitted by its value and exact derivative as [`FIELD_PIECES`] cubic Hermite pieces (the
 /// derivative at a stored end read just inside it, [`TangentField::fit_jet`]), the
 /// corners' twists the mean of the two fields' (`sm_CreateCoonsSrf`). `on` holds each side's
-/// support and the side's uv on it over `[0, 1]`.
-fn pin_fill(sides: [&Crv; 4], on: [(Arc<Surface>, Option<Curve2>); 4]) -> Result<Srf, MixedStep> {
+/// support and the side's uv on it over `[0, 1]`; a side without one must be a point (a
+/// three-sided patch's free side, the pin's degenerate curve that lies on no surface in
+/// `corner_blend_4`), its cross tangent the cubic `t0, t0, t1, t1` between the two
+/// neighbours' end tangents.
+///
+/// # Errors
+///
+/// [`MixedStep::FreeSideNotPoint`] for a side without support that is not a point;
+/// [`MixedStep::SideLeavesTangentPlane`] where a field has no normal; [`MixedStep::Table`].
+pub(super) fn pin_fill(
+    sides: [&Crv; 4],
+    on: [Option<(Arc<Surface>, Curve2)>; 4],
+) -> Result<Srf, MixedStep> {
     let [c0, c1, d0, d1] = sides;
     // each side's ends' neighbours: the v sides' fields run from d0's to d1's derivative,
     // the u sides' from c0's to c1's, at the side's own end parameter
     let ends = [(d0, d1, 0.0), (d0, d1, 1.0), (c0, c1, 0.0), (c0, c1, 1.0)];
     let unit_over = Extent1d::new(0.0, 1.0).ok_or(MixedStep::Table)?;
     let mut ribbons = Vec::with_capacity(4);
-    for ((side, (support, uv)), (from, to, at)) in sides.into_iter().zip(on).zip(ends) {
-        let uv = uv.ok_or(MixedStep::Table)?;
-        let field = TangentField::new(uv, unit_over, support, tangent(from, at)?, tangent(to, at)?)
-            .map_err(|_| MixedStep::Table)?;
-        let jet = |t: f64, toward: f64| {
-            field
-                .fit_jet(t, toward)
-                .map_err(|_| MixedStep::SideLeavesTangentPlane)
+    for ((side, support), (from, to, at)) in sides.into_iter().zip(on).zip(ends) {
+        let (t0, t1) = (tangent(from, at)?, tangent(to, at)?);
+        let f = if let Some((support, uv)) = support {
+            let field =
+                TangentField::new(uv, unit_over, support, t0, t1).map_err(|_| MixedStep::Table)?;
+            let jet = |t: f64, toward: f64| {
+                field
+                    .fit_jet(t, toward)
+                    .map_err(|_| MixedStep::SideLeavesTangentPlane)
+            };
+            let mut f = Crv::default();
+            for i in 0..=FIELD_PIECES {
+                f.brk.push(i as f64 / FIELD_PIECES as f64);
+            }
+            for w in f.brk.clone().windows(2) {
+                let &[a, b] = w else { continue };
+                let ((pa, da), (pb, db)) = (jet(a, b)?, jet(b, a)?);
+                let (ma, mb) = (da * (b - a), db * (b - a));
+                f.seg.push(vec![
+                    algebra::dir(pa),
+                    algebra::dir(pa + ma * (1.0 / 3.0)),
+                    algebra::dir(pb - mb * (1.0 / 3.0)),
+                    algebra::dir(pb),
+                ]);
+            }
+            f
+        } else {
+            let p = algebra::project(algebra::eval(side, 0.0)?);
+            let reach = 1e-9 * (1.0 + p.x.abs().max(p.y.abs()).max(p.z.abs()));
+            let point = side
+                .seg
+                .iter()
+                .flatten()
+                .all(|&q| q[3] > 0.0 && algebra::project(q).distance(p) <= reach);
+            if !point {
+                return Err(MixedStep::FreeSideNotPoint);
+            }
+            Crv {
+                brk: vec![0.0, 1.0],
+                seg: vec![vec![
+                    algebra::dir(t0),
+                    algebra::dir(t0),
+                    algebra::dir(t1),
+                    algebra::dir(t1),
+                ]],
+            }
         };
-        let mut f = Crv::default();
-        for i in 0..=FIELD_PIECES {
-            f.brk.push(i as f64 / FIELD_PIECES as f64);
-        }
-        for w in f.brk.clone().windows(2) {
-            let &[a, b] = w else { continue };
-            let ((pa, da), (pb, db)) = (jet(a, b)?, jet(b, a)?);
-            let (ma, mb) = (da * (b - a), db * (b - a));
-            f.seg.push(vec![
-                algebra::dir(pa),
-                algebra::dir(pa + ma * (1.0 / 3.0)),
-                algebra::dir(pb - mb * (1.0 / 3.0)),
-                algebra::dir(pb),
-            ]);
-        }
         // the homogeneous ribbon w F + lambda c, lambda running between the neighbours' end
         // weight derivatives, its ends the neighbours' homogeneous derivatives, so the patch
         // takes the sides and stays positive

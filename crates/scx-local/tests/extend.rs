@@ -11,12 +11,12 @@
     clippy::indexing_slicing
 )]
 
-mod common;
+use crate::common;
 
 use core::f64::consts::PI;
 use scx_brep::op::PlainCx;
 
-use common::{class, doc, mm, plain, rel, total_area, with_cx};
+use common::{class, doc, edge_through, mm, plain, rel, total_area, with_cx};
 use scx_brep::op::Done;
 use scx_brep::{Brep, EdgeId, EdgeShape};
 use scx_check::Class;
@@ -25,6 +25,8 @@ use scx_local::{
     extend_sheet,
 };
 use scx_make::{Bound, Span, extrude, face, sheet};
+use scx_num::budget::{Budget, Stop};
+use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::frame::Sense;
@@ -73,36 +75,6 @@ fn natural(b: &Brep, e: EdgeId, d: f64) -> Brep {
     run(b, &[e], d, Continuation::Natural)
         .unwrap_or_else(|err| panic!("{err}"))
         .body
-}
-
-/// The edge whose curve passes through `p` within its interval.
-fn edge_through(b: &Brep, p: [f64; 3]) -> EdgeId {
-    let p = Point3::new(p[0], p[1], p[2]);
-    b.edges()
-        .find(|e| {
-            let EdgeShape::Curve { curve, interval } = &e.geometry().shape else {
-                return false;
-            };
-            let Ok(inv) = curve.invert(p, None) else {
-                return false;
-            };
-            let f = inv.foot();
-            if f.distance > 1e-7 {
-                return false;
-            }
-            let mut t = f.at;
-            if let Some(per) = curve.domain().period() {
-                while t < interval.min() - 1e-9 {
-                    t += per;
-                }
-                while t > interval.max() + 1e-9 {
-                    t -= per;
-                }
-            }
-            t >= interval.min() - 1e-9 && t <= interval.max() + 1e-9
-        })
-        .unwrap_or_else(|| panic!("no edge through {p:?}"))
-        .id()
 }
 
 /// The box of the vertices, `[x0, y0, z0, x1, y1, z1]`.
@@ -687,5 +659,408 @@ fn a_tip_grown_into_its_own_cylinder_face_is_refused() {
     assert_eq!(
         refusal(e),
         ExtendRefusal::Crosses(b.faces().next().unwrap().id())
+    );
+}
+
+fn cubic(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> Segment {
+    let p = |q: [f64; 2]| Point2::new(q[0], q[1]);
+    Segment::cubic(p(a), p(b), p(c), p(d))
+}
+
+/// How far `p` lies from edge `e`'s curve of `b`.
+fn off(b: &Brep, e: EdgeId, p: Point3) -> f64 {
+    let EdgeShape::Curve { curve, .. } = &b.edge(e).unwrap().geometry().shape else {
+        panic!("no curve");
+    };
+    curve
+        .invert_within(p, None, &mut Budget::unlimited(), &Stop::new())
+        .unwrap()
+        .foot()
+        .distance
+}
+
+/// Points along each edge of `b` that is none of `old`'s, at its interval's quarters.
+fn new_points(b: &Brep, old: &Brep) -> Vec<Point3> {
+    let mut out = Vec::new();
+    for e in b.edges() {
+        let EdgeShape::Curve { curve, interval } = &e.geometry().shape else {
+            continue;
+        };
+        let mid = curve.point(interval.mid());
+        if old.edges().any(|o| {
+            let EdgeShape::Curve {
+                curve: c,
+                interval: i,
+            } = &o.geometry().shape
+            else {
+                return false;
+            };
+            c.invert_within(mid, None, &mut Budget::unlimited(), &Stop::new())
+                .is_ok_and(|f| {
+                    let f = f.foot();
+                    f.distance < 1e-9 && f.at >= i.min() - 1e-9 && f.at <= i.max() + 1e-9
+                })
+        }) {
+            continue;
+        }
+        for k in 1..4 {
+            let t = interval.min() + (interval.max() - interval.min()) * f64::from(k) / 4.0;
+            out.push(curve.point(t));
+        }
+    }
+    out
+}
+
+/// The 9-wide plate whose bottom is the cubic bowing down to `y = -1.5`, its bottom moved
+/// down 2 (the pin's spline route: the edge to its offset in the plane, the vertical sides
+/// lengthened to meet it): the new corners and the new bottom lie 2 from the old cubic, and
+/// the plate is one face of four edges.
+#[test]
+fn a_cubic_edge_moves_to_its_offset() {
+    let b = plate(
+        vec![
+            cubic([0.0, 0.0], [3.0, -2.0], [6.0, -2.0], [9.0, 0.0]),
+            line([9.0, 0.0], [9.0, 8.0]),
+            line([9.0, 8.0], [0.0, 8.0]),
+            line([0.0, 8.0], [0.0, 0.0]),
+        ],
+        vec![],
+    );
+    let bottom = edge_through(&b, [4.5, -1.5, 0.0]);
+    let out = natural(&b, bottom, 2.0);
+    assert_eq!(counts(&out), (1, 4, 4));
+    assert_eq!(class(&out), Class::Sheet);
+    let tol = doc().resolution().xsect().mm();
+    let moved = new_points(&out, &b);
+    assert!(moved.len() >= 3, "{moved:?}");
+    for p in moved {
+        let d = off(&b, bottom, p);
+        assert!((d - 2.0).abs() <= 0.1 * tol, "{p:?}: {d}");
+    }
+    for v in out.vertices() {
+        let p = v.point();
+        if p.y < -1e-9 {
+            assert!((off(&b, bottom, p) - 2.0).abs() <= 0.1 * tol, "{p:?}");
+            assert!(p.x.abs() < 1e-9 || (p.x - 9.0).abs() < 1e-9, "{p:?}");
+        }
+    }
+    assert!(total_area(&out) > total_area(&b) + 2.0 * 9.0);
+}
+
+/// A cubic whose control points lie on its chord is that line: it moves as the line does,
+/// and the plate grows by exactly `9·5`.
+#[test]
+fn a_straight_cubic_moves_as_its_line() {
+    let b = plate(
+        vec![
+            cubic([0.0, 0.0], [3.0, 0.0], [6.0, 0.0], [9.0, 0.0]),
+            line([9.0, 0.0], [9.0, 8.0]),
+            line([9.0, 8.0], [0.0, 8.0]),
+            line([0.0, 8.0], [0.0, 0.0]),
+        ],
+        vec![],
+    );
+    let bottom = edge_through(&b, [4.5, 0.0, 0.0]);
+    let out = natural(&b, bottom, 5.0);
+    assert!(
+        near_box(vbox(&out), [0.0, -5.0, 0.0, 9.0, 8.0, 0.0]),
+        "{:?}",
+        vbox(&out)
+    );
+    assert!(rel(total_area(&out), 72.0 + 45.0) < 1e-12);
+    assert_eq!(counts(&out), (1, 4, 4));
+    // A straight cubic side is lengthened as its line too.
+    let b2 = plate(
+        vec![
+            line([0.0, 0.0], [9.0, 0.0]),
+            cubic([9.0, 0.0], [9.0, 2.0], [9.0, 6.0], [9.0, 8.0]),
+            line([9.0, 8.0], [0.0, 8.0]),
+            line([0.0, 8.0], [0.0, 0.0]),
+        ],
+        vec![],
+    );
+    let bottom = edge_through(&b2, [4.5, 0.0, 0.0]);
+    let out = natural(&b2, bottom, 5.0);
+    assert!(rel(total_area(&out), 72.0 + 45.0) < 1e-12);
+    assert_eq!(counts(&out), (1, 4, 4));
+    edge_through(&out, [9.0, -2.5, 0.0]);
+}
+
+/// The cubic quarter round from `(10, 0)` to `(0, 10)`: its bottom moved down 5 keeps the
+/// cubic and adds a straight edge along its tangent at `(10, 0)` down to `(10, -5)`, and the
+/// face's loops, the cubic among them, are checked: the area grows by `10·5`.
+#[test]
+fn a_cubic_neighbour_gets_an_edge_along_its_tangent() {
+    let b = plate(
+        vec![
+            line([0.0, 0.0], [10.0, 0.0]),
+            cubic([10.0, 0.0], [10.0, 5.0], [5.0, 10.0], [0.0, 10.0]),
+            line([0.0, 10.0], [0.0, 0.0]),
+        ],
+        vec![],
+    );
+    let bottom = edge_through(&b, [5.0, 0.0, 0.0]);
+    let out = natural(&b, bottom, 5.0);
+    assert_eq!(counts(&out), (1, 4, 4));
+    edge_through(&out, [10.0, -2.5, 0.0]);
+    assert!(rel(total_area(&out), total_area(&b) + 50.0) < 1e-12);
+    assert_eq!(class(&out), Class::Sheet);
+}
+
+/// The upper half of the ellipse of semi-axes 5 and 3 over its diameter: the arc moved out 1
+/// meets the diameter, lengthened, at `(±6, 0)` (the arc stands square to it there), and the
+/// area grows by Steiner's `L·1 + π/2` (`L` the half perimeter, the arc turning half a turn).
+#[test]
+fn an_ellipse_arc_moves_to_its_offset() {
+    let b = plate(
+        vec![
+            Segment::ellipse(
+                Point2::new(0.0, 0.0),
+                scx_num::vector2d::Vec2::new(5.0, 0.0),
+                0.6,
+                [Point2::new(5.0, 0.0), Point2::new(-5.0, 0.0)],
+                Sense::Forward,
+            ),
+            line([-5.0, 0.0], [5.0, 0.0]),
+        ],
+        vec![],
+    );
+    let arc = edge_through(&b, [0.0, 3.0, 0.0]);
+    let out = natural(&b, arc, 1.0);
+    assert_eq!(counts(&out), (1, 2, 2));
+    assert!(
+        near_box(vbox(&out), [-6.0, 0.0, 0.0, 6.0, 0.0, 0.0]),
+        "{:?}",
+        vbox(&out)
+    );
+    // The half perimeter, by the midpoint rule on `|(−5 sin t, 3 cos t)|` over `[0, π]`.
+    let n = 200_000;
+    let h = PI / f64::from(n);
+    let half: f64 = (0..n)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * h;
+            let (s, c) = (fmath::sin(t), fmath::cos(t));
+            (25.0 * s * s + 9.0 * c * c).sqrt() * h
+        })
+        .sum();
+    let want = 7.5 * PI + half + PI / 2.0;
+    assert!(
+        rel(total_area(&out), want) < 1e-7,
+        "{} {want}",
+        total_area(&out)
+    );
+    assert_eq!(class(&out), Class::Sheet);
+}
+
+/// The sheet of the parabola `y = x^2`, `x` in `[0, 1]` along u, extruded along z over
+/// `[0, 1]` in v (the pin's `parabola` surface), as one NURBS face.
+fn parabola_sheet() -> Brep {
+    parabola_sheet_to(1.0)
+}
+
+/// [`parabola_sheet`] trimmed at `u = u1` (its surface still running to `u = 1`).
+fn parabola_sheet_to(u1: f64) -> Brep {
+    use scx_nurbs::KnotVector;
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    let points = [[0.0, 0.0], [0.5, 0.0], [1.0, 1.0]]
+        .iter()
+        .flat_map(|&[x, y]| [[x, y, 0.0], [x, y, 1.0]])
+        .collect();
+    let n = NurbsSurface::new(
+        KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        Net::new(3, 2, points).unwrap(),
+        None,
+    )
+    .unwrap();
+    let trim = Bound::Box(Extent2d::from_bounds(0.0, 0.0, u1, 1.0).unwrap());
+    let trim = (u1 < 1.0).then_some(&trim);
+    with_cx(|cx| scx_make::nurbs_sheet(n, trim, cx))
+        .unwrap()
+        .body
+}
+
+/// The parabola's arc length from `x = 0` to `x`.
+fn parabola_arc(x: f64) -> f64 {
+    let t = 2.0 * x;
+    0.5 * x * (1.0 + t * t).sqrt() + 0.25 * fmath::ln(t + (t * t + 1.0).sqrt())
+}
+
+/// After the pin's `extend_sheet` on one B-spline face (`one_face`, Natural): the parabola
+/// sheet grown 0.75 past its `x = 1` side stays one face of four edges on the parabola, and its
+/// new side lies where the arc from `x = 1` is 0.75 (closed form); past its `z = 1` side, along
+/// its straight rulings, it grows by exactly 0.75.
+#[test]
+fn a_nurbs_sheet_grows_on_its_own_surface_by_the_length_across() {
+    let b = parabola_sheet();
+    let side = edge_through(&b, [1.0, 1.0, 0.5]);
+    let out = natural(&b, side, 0.75);
+    assert_eq!(counts(&out), (1, 4, 4));
+    assert_eq!(class(&out), Class::Sheet);
+    let end = vbox(&out)[3];
+    assert!(
+        (parabola_arc(end) - parabola_arc(1.0) - 0.75).abs() < 1e-7,
+        "{end}"
+    );
+    for v in out.vertices() {
+        let p = v.point();
+        assert!((p.y - p.x * p.x).abs() < 1e-12, "{p:?}");
+    }
+    let top = edge_through(&b, [0.5, 0.25, 1.0]);
+    let out = natural(&b, top, 0.75);
+    assert_eq!(counts(&out), (1, 4, 4));
+    assert_eq!(class(&out), Class::Sheet);
+    assert!(
+        near_box(vbox(&out), [0.0, 0.0, 0.0, 1.0, 1.0, 1.75]),
+        "{:?}",
+        vbox(&out)
+    );
+}
+
+/// A Tangent or Curvature continuation of a B-spline face is the pin's mirror construction:
+/// the sheet grows past the side as it does naturally, one face of four edges.
+#[test]
+fn a_nurbs_sheet_grows_tangent_or_curvature_continuous() {
+    let b = parabola_sheet();
+    let side = edge_through(&b, [1.0, 1.0, 0.5]);
+    for how in [Continuation::Tangent, Continuation::Curvature] {
+        let out = run(&b, &[side], 0.75, how)
+            .unwrap_or_else(|err| panic!("{how:?}: {err}"))
+            .body;
+        assert_eq!(counts(&out), (1, 4, 4));
+        assert_eq!(class(&out), Class::Sheet);
+    }
+}
+
+/// The pin takes an edge within ten tolerances of its box side as on it (`grown_side`): an
+/// edge about five tolerances inside the parabola sheet's `x = 1` side grows the sheet as the
+/// side does, the arc from `x = 1` to the new side 0.75. The band is decided by an enclosed
+/// bound on the surface's speed across the strip, not by samples.
+#[test]
+fn a_nurbs_sheet_edge_near_its_box_side_grows_as_the_side() {
+    let tol = doc().resolution().xsect().mm();
+    // `|S_u|` is `√5` at `x = 1`: five tolerances in space.
+    let u1 = 1.0 - 5.0 * tol / 5f64.sqrt();
+    let b = parabola_sheet_to(u1);
+    let side = edge_through(&b, [u1, u1 * u1, 0.5]);
+    let out = natural(&b, side, 0.75);
+    assert_eq!(counts(&out), (1, 4, 4));
+    assert_eq!(class(&out), Class::Sheet);
+    let end = vbox(&out)[3];
+    assert!(
+        (parabola_arc(end) - parabola_arc(1.0) - 0.75).abs() < 1e-7,
+        "{end}"
+    );
+    // Twenty tolerances in is past the band: not a side.
+    let far = parabola_sheet_to(1.0 - 20.0 * tol / 5f64.sqrt());
+    let u = 1.0 - 20.0 * tol / 5f64.sqrt();
+    let side = edge_through(&far, [u, u * u, 0.5]);
+    let err = run(&far, &[side], 0.75, Continuation::Natural).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LocalError::Unsupported(LocalCause::Extend(ExtendUnsupported::NotSide(_)))
+        ),
+        "{err:?}"
+    );
+}
+
+/// The pin's legs arch (`brep_side_extend::legs_arch`), its top a polynomial cubic: at
+/// `z = 0` and `z = 10` the leg from (5, -5) up to (5, 0), the cubic over to (-5, 0), the leg
+/// down to (-5, -5), lofted: two plane legs and a NURBS top.
+fn nurbs_legs_arch() -> Brep {
+    use scx_make::PatchSide;
+    use scx_nurbs::{KnotVector, NurbsCurve};
+    let line = |a: [f64; 3], b: [f64; 3]| {
+        let (a, b) = (Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2]));
+        let c = scx_curve::Line::new(a, b - a).unwrap();
+        PatchSide::new(scx_curve::Curve::Line(c), Extent1d::new(0.0, 1.0).unwrap())
+    };
+    let section = |z: f64| {
+        let knots = KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let top = NurbsCurve::new(
+            knots,
+            vec![
+                [5.0, 0.0, z],
+                [5.0, 20.0 / 3.0, z],
+                [-5.0, 20.0 / 3.0, z],
+                [-5.0, 0.0, z],
+            ],
+            None,
+        )
+        .unwrap();
+        vec![
+            line([5.0, -5.0, z], [5.0, 0.0, z]),
+            PatchSide::new(
+                scx_curve::Curve::Nurbs(top.into()),
+                Extent1d::new(0.0, 1.0).unwrap(),
+            ),
+            line([-5.0, 0.0, z], [-5.0, -5.0, z]),
+        ]
+    };
+    with_cx(|cx| {
+        scx_make::loft::loft_sheet(
+            &[section(0.0), section(10.0)],
+            1,
+            [scx_make::loft::Leave::default(); 2],
+            cx,
+        )
+    })
+    .unwrap()
+    .body
+}
+
+fn planes(b: &Brep) -> usize {
+    b.faces()
+        .filter(|f| matches!(f.surface(), Surface::Plane(_)))
+        .count()
+}
+
+/// Ported from the pin (`the_whole_top_rises_from_the_arc_or_a_leg`): the arch extended 5 at
+/// its top, picked on the curved top's edge or on a leg's, rises whole to `z = 15`; the legs
+/// stay planes, each seam one edge, the bottom where it was.
+#[test]
+fn the_whole_top_of_a_legs_arch_rises_from_the_top_or_a_leg() {
+    let b = nurbs_legs_arch();
+    assert_eq!(counts(&b), (3, 10, 8));
+    assert_eq!(planes(&b), 2);
+    for through in [[0.0, 5.0, 10.0], [5.0, -2.5, 10.0]] {
+        let e = edge_through(&b, through);
+        let out = run(&b, &[e], 5.0, Continuation::Natural)
+            .unwrap_or_else(|err| panic!("{through:?}: {err}"))
+            .body;
+        assert_eq!(counts(&out), (3, 10, 8), "{through:?}");
+        assert_eq!(planes(&out), 2, "{through:?}");
+        assert_eq!(class(&out), Class::Sheet, "{through:?}");
+        for v in out.vertices() {
+            let z = v.point().z;
+            assert!(
+                z.abs() < 1e-9 || (z - 15.0).abs() < 1e-9,
+                "{through:?}: z {z}"
+            );
+        }
+        for p in [
+            [5.0, 0.0, 12.5],
+            [-5.0, 0.0, 12.5],
+            [5.0, -2.5, 15.0],
+            [0.0, 5.0, 15.0],
+            [-5.0, -2.5, 15.0],
+            [5.0, -2.5, 0.0],
+        ] {
+            edge_through(&out, p);
+        }
+    }
+}
+
+/// Ported from the pin (`a_legs_outer_edge_is_refused`): a leg's outer edge does not run on
+/// into the curved top.
+#[test]
+fn a_legs_outer_edge_is_unsupported() {
+    let b = nurbs_legs_arch();
+    let e = edge_through(&b, [5.0, -5.0, 5.0]);
+    let err = run(&b, &[e], 5.0, Continuation::Natural).unwrap_err();
+    assert!(
+        matches!(err, LocalError::Unsupported(LocalCause::Extend(_))),
+        "{err:?}"
     );
 }

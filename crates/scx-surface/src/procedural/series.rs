@@ -231,13 +231,18 @@ impl<S: Trig, const W: usize> Mul for Ser<S, W> {
     type Output = Self;
     fn mul(self, o: Self) -> Self {
         let n = self.order.min(o.order);
-        // A constant factor scales each coefficient: the same sums, without the loops.
-        for (x, k) in [(self, o), (o, self)] {
-            if k.is_constant() {
-                let mut out = x.scaled(k.value());
-                out.order = n;
-                return out;
-            }
+        // A constant factor scales each coefficient: the same sums, without the loops. Each
+        // side is tested in place: an array of the pairs copies four series per product.
+        let by_constant = |x: Self, k: &Self| {
+            let mut out = x.scaled(k.value());
+            out.order = n;
+            out
+        };
+        if o.is_constant() {
+            return by_constant(self, &o);
+        }
+        if self.is_constant() {
+            return by_constant(o, &self);
         }
         let mut c = [[S::lift(0.0); W]; W];
         for (i, row) in c.iter_mut().enumerate().take(n + 1) {

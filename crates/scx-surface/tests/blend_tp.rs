@@ -324,5 +324,10 @@ fn a_net_between_a_plane_and_a_cylinder_is_a_ball_radius_from_its_centres() {
                 assert!(miss <= bound + 1e-12, "{t}: {miss} > {bound}");
             }
         }
+        // over a part of the net, only the spans that meet it (row PF1008): over one span's
+        // own run its bound alone, its neighbours only touching it there
+        assert_eq!(n.bound_over(s.along(), false), Some(bound));
     }
+    // and the whole net's over its whole run
+    assert_eq!(n.bound_over(n.along(), false), n.bound());
 }

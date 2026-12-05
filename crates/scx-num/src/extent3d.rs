@@ -66,6 +66,7 @@
 //! | [`Extent3d::max_distance_to_point`]    | (not upstream) the farthest of the corners from a point |
 //! | [`Extent3d::span_along`]               | (not upstream) the box's reach along a direction |
 //! | [`Extent3d::meets_ray`]                | (not upstream) whether a forward ray meets the padded box |
+//! | [`Extent3d::ray_entry`]                | (not upstream) how far along a forward ray it enters the padded box |
 //!
 //! Deviations:
 //! - Out-params become return values ([`LineHit`], [`SphereBound`], tuples, arrays).
@@ -901,16 +902,32 @@ impl Extent3d {
     }
 
     /// (not upstream) Whether the forward ray `origin + t * dir` (`t >= 0`) meets this finite box
-    /// inflated by a conservative margin derived from its diagonal and `tolerance`.
+    /// inflated by a conservative margin derived from its diagonal and `tolerance`: whether
+    /// [`Extent3d::ray_entry`] finds an entry.
     ///
-    /// Conservative on non-finite inputs: returns `true` when the box, `origin`, `dir`, or the
-    /// padded bounds are non-finite or when any slab endpoint is `NaN`, so callers using this for
+    /// Conservative on non-finite inputs: returns `true` when `origin`, `dir`, or the padded
+    /// bounds are non-finite or when any slab endpoint is `NaN`, so callers using this for
     /// culling never skip a box prematurely.
     #[must_use]
     pub fn meets_ray(&self, origin: Point3, dir: Vec3, tolerance: f64) -> bool {
-        if !self.min.is_finite() || !self.max.is_finite() || !origin.is_finite() || !dir.is_finite()
-        {
-            return true;
+        self.ray_entry(origin, dir, tolerance).is_some()
+    }
+
+    /// (not upstream) Where the forward ray `origin + t * dir` (`t >= 0`) first enters this box
+    /// inflated as [`Extent3d::meets_ray`] inflates it: its distance from `origin` along the
+    /// ray (`t |dir|`, a length in the box's units whatever the length of `dir`), `0` when
+    /// `origin` is inside; `None` exactly when [`Extent3d::meets_ray`] is `false`. A point of
+    /// the unpadded box that the ray reaches lies at least the padding farther along it, so no
+    /// hit on what the box bounds is nearer than this: a caller fires at boxes nearest entry
+    /// first and stops at a box that starts beyond its nearest hit (the pin's, #21693).
+    ///
+    /// Conservative as [`Extent3d::meets_ray`] is: `Some(0.0)` where it answers `true` without
+    /// clipping (inputs or padded bounds not finite, a slab endpoint `NaN`), and where the
+    /// distance does not come out finite.
+    #[must_use]
+    pub fn ray_entry(&self, origin: Point3, dir: Vec3, tolerance: f64) -> Option<f64> {
+        if !origin.is_finite() || !dir.is_finite() {
+            return Some(0.0);
         }
         let tol_pad = if tolerance.is_finite() && tolerance > 0.0 {
             tolerance * 10.0
@@ -919,12 +936,12 @@ impl Extent3d {
         };
         let pad = (self.size().length() * 1e-6).max(tol_pad).max(1e-4);
         if !pad.is_finite() {
-            return true;
+            return Some(0.0);
         }
         let lo = Vec3::new(self.min.x - pad, self.min.y - pad, self.min.z - pad);
         let hi = Vec3::new(self.max.x + pad, self.max.y + pad, self.max.z + pad);
         if !lo.is_finite() || !hi.is_finite() {
-            return true;
+            return Some(0.0);
         }
         let (mut t_lo, mut t_hi) = (0.0_f64, f64::INFINITY);
         for (oo, dd, min, max) in [
@@ -934,21 +951,22 @@ impl Extent3d {
         ] {
             if dd == 0.0 {
                 if !(min..=max).contains(&oo) {
-                    return false;
+                    return None;
                 }
                 continue;
             }
             let (a, c) = ((min - oo) / dd, (max - oo) / dd);
             if a.is_nan() || c.is_nan() {
-                return true;
+                return Some(0.0);
             }
             t_lo = t_lo.max(a.min(c));
             t_hi = t_hi.min(a.max(c));
             if t_lo > t_hi {
-                return false;
+                return None;
             }
         }
-        t_lo <= t_hi
+        let along = t_lo * dir.length();
+        Some(if along.is_finite() { along } else { 0.0 })
     }
 }
 
@@ -1169,6 +1187,49 @@ mod tests {
         assert!(!b.meets_ray(p(25.0, 5.0, 50.0), v(0.0, 0.0, -1.0), 1e-6));
         // Non-finite inputs return true conservatively (a box cannot hold one).
         assert!(b.meets_ray(p(f64::NAN, 5.0, 50.0), v(0.0, 0.0, -1.0), 1e-6));
+    }
+
+    /// The entry is the distance along the ray to the padded box (the pad here is 1e-4, the
+    /// floor), whatever the length of the direction; 0 from inside; `None` exactly where
+    /// `meets_ray` is false; 0 for the inputs `meets_ray` keeps without clipping (the pin's
+    /// test; its NaN box cannot be built here).
+    #[test]
+    fn ray_entry_is_the_distance_to_the_padded_box_and_agrees_with_meets_ray() {
+        let b = bx(0.0, 0.0, 0.0, 10.0, 10.0, 10.0);
+        let near = |got: Option<f64>, want: f64| got.is_some_and(|t| (t - want).abs() < 1e-9);
+        assert!(near(
+            b.ray_entry(p(5.0, 5.0, 50.0), v(0.0, 0.0, -1.0), 1e-6),
+            40.0 - 1e-4
+        ));
+        assert!(near(
+            b.ray_entry(p(5.0, 5.0, 50.0), v(0.0, 0.0, -7.0), 1e-6),
+            40.0 - 1e-4
+        ));
+        assert!(near(
+            b.ray_entry(p(5.0, 5.0, 5.0), v(1.0, 0.0, 0.0), 1e-6),
+            0.0
+        ));
+        // along the diagonal of the xy plane: the corner (0, 0) is 10 sqrt 2 away, less the
+        // pad along that diagonal
+        let diagonal = b.ray_entry(p(-10.0, -10.0, 5.0), v(1.0, 1.0, 0.0), 1e-6);
+        assert!(near(diagonal, (10.0 - 1e-4) * 2.0_f64.sqrt()));
+        for (o, d) in [
+            (p(5.0, 5.0, 50.0), v(0.0, 0.0, 1.0)),
+            (p(25.0, 5.0, 50.0), v(0.0, 0.0, -1.0)),
+            (p(5.0, 5.0, 50.0), v(0.0, 0.0, -1.0)),
+            (p(-10.0, -10.0, 5.0), v(1.0, 1.0, 0.0)),
+            (p(f64::NAN, 5.0, 50.0), v(0.0, 0.0, -1.0)),
+        ] {
+            assert_eq!(
+                b.ray_entry(o, d, 1e-6).is_some(),
+                b.meets_ray(o, d, 1e-6),
+                "{o:?} {d:?}"
+            );
+        }
+        assert_eq!(
+            b.ray_entry(p(f64::NAN, 5.0, 50.0), v(0.0, 0.0, -1.0), 1e-6),
+            Some(0.0)
+        );
     }
 
     #[test]

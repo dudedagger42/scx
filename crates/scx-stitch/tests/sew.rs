@@ -20,7 +20,7 @@ use std::f64::consts::PI;
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{
     Brep, Document, EdgeGeom, EdgeId, EdgeShape, Entity, FaceId, FaceRecord, FaceSide, Operand,
-    Origin, ShellRecord, VertexRecord,
+    Origin, PcurveWriteError, ShellRecord, VertexRecord,
 };
 use scx_check::{Contacts, contract};
 use scx_curve::{Curve, Line};
@@ -743,6 +743,82 @@ fn two_stacked_bars_merge_into_one_bar() {
     let c = m.report.covered[0];
     assert!(c.max.mm() <= 1e-12, "{c:?}");
     assert_eq!(c.basis.owed(), Some(scx_num::cert::Owed::SurfaceCover));
+}
+
+/// A bar whose wall is the exact NURBS image of its cylinder over the wall's own box: a
+/// surface whose domain ends where the face does.
+fn nurbs_bar(z0: f64, h: f64) -> Brep {
+    let b = bar(z0, h);
+    let mut d = b.edit();
+    for f in b.faces() {
+        if let Surface::Cylinder(_) = f.surface() {
+            // u is arc length on the radius 2 (the box's ends are a rounding past a turn)
+            let v = f.uv_box().unwrap().y_interval();
+            let over =
+                scx_num::extent2d::Extent2d::from_bounds(0.0, v.min(), 4.0 * PI, v.max()).unwrap();
+            // the wall closes round: its u periodic, as the cylinder's
+            let n = f.surface().to_nurbs(&over).unwrap().with_periods();
+            d.edit_face(f.id(), |rec| {
+                rec.surface = Surface::Nurbs(std::sync::Arc::new(n));
+            });
+        }
+    }
+    d.finish(&Document::default()).unwrap().0
+}
+
+/// Row `PT64b`, the pin's domain growth: the stacked bars with NURBS walls, each wall's
+/// surface ending at its own face. The upper wall lies past the lower wall's surface, which
+/// grows along the axis to hold it (degree 1 there: 100 heights each way) and is proved not
+/// to fold: the pair is proved one surface (before the growth it was left `Outside`). The
+/// move itself waits on the pcurve writer: the upper wall's circles have no exact pcurve on
+/// a NURBS wall, and fitting one is the fitted writer's (`NeedsFit`), so the face is left
+/// with that reason and the body is unchanged (the lower wall keeps its own surface).
+#[test]
+fn two_stacked_nurbs_bars_are_proved_one_surface_by_growing_the_lower_wall() {
+    let (a, b) = (nurbs_bar(0.0, 1.0), nurbs_bar(1.0, 1.5));
+    let top = |x: &Brep, z: f64| {
+        x.faces()
+            .position(|f| {
+                matches!(f.surface(), Surface::Plane(_))
+                    && (f.bounding_box().unwrap().mid().z - z).abs() < 1e-9
+            })
+            .unwrap()
+    };
+    let (ia, ib) = (top(&a, 1.0), top(&b, 1.0));
+    let (sa, sb) = (explode(&a, |_| false), explode(&b, |_| false));
+    let sheets: Vec<&Brep> = sa
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != ia)
+        .map(|(_, s)| s)
+        .chain(
+            sb.iter()
+                .enumerate()
+                .filter(|&(i, _)| i != ib)
+                .map(|(_, s)| s),
+        )
+        .collect();
+    let two = run(&sheets).unwrap().done.body;
+    assert_eq!(two.faces().count(), 4);
+    let m = merged(&two, &all_faces(&two));
+    let [scx_stitch::MergeLeft::Surfaces { why, .. }] = m.report.left.as_slice() else {
+        panic!("{:?}", m.report);
+    };
+    assert!(
+        matches!(
+            why,
+            scx_stitch::NotOneSurface::Pcurves(PcurveWriteError::NeedsFit { .. })
+        ),
+        "{why:?}"
+    );
+    assert!(m.report.covered.is_empty());
+    let walls = |x: &Brep| -> Vec<Surface> {
+        x.faces()
+            .filter(|f| matches!(f.surface(), Surface::Nurbs(_)))
+            .map(|f| f.surface().clone())
+            .collect()
+    };
+    assert_eq!(walls(&m.done.body), walls(&two));
 }
 
 /// A block of n steps is a body of 6 n^2 faces on six planes, each face on its own frame:

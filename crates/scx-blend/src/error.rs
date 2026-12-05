@@ -6,6 +6,8 @@ use core::fmt;
 use scx_brep::{EdgeId, FaceId, VertexId};
 use scx_num::budget::{Exhausted, Stopped};
 use scx_num::error::ErrorKind;
+use scx_num::vector3d::Point3;
+use scx_surface::ProceduralError;
 use scx_surface::blend::{BlendError, RailError, StationError};
 
 use crate::size::SizeError;
@@ -92,6 +94,64 @@ pub enum TraceError {
         /// The centre's offset off the face, millimetres.
         offset: f64,
         /// The largest offset the face takes there (`1 / k`), millimetres.
+        fits: f64,
+    },
+    /// A ball as wide as face `face` (a cylinder or torus of the ball's radius, the ball inside
+    /// it) stands still along the edge, and at an end of the edge that no other asked edge
+    /// runs on from its zone is open: the plane square to the edge there misses the ball's
+    /// centre, or the edge ends on a side face that holds the ball's one touch on the other
+    /// face, so no round ends there (the pin's `ball_zone_open_at_an_end`, row `PF952`).
+    /// Refused before the march; `fits` is the face's radius less the fit margin, below which
+    /// the ball rolls.
+    OffsetCollapses {
+        /// The edge.
+        edge: EdgeId,
+        /// The face as wide as the ball.
+        face: FaceId,
+        /// The largest radius that fits, millimetres.
+        fits: f64,
+    },
+    /// Every ball of the constant round touching the edge's two faces lies past the plane
+    /// square to the edge at one of its Ends (one face a plane or a cylinder ending at both
+    /// of the edge's ends in a straight edge tangent to the face beyond): the round has no
+    /// section between the edge's ends, its rail leaving the face it rolls on before either
+    /// end (the pin's `ball_past_an_end`, `NoRoomReason::EndRollsIntoSmoothEnd`, #14846).
+    /// Refused before the march; `fits` is the largest radius whose round has a section
+    /// there less the fit margin, where that one is not refused too.
+    RollsPastEnd {
+        /// The edge.
+        edge: EdgeId,
+        /// The End's point.
+        at: Point3,
+        /// The largest radius that fits, millimetres; `None` where the refusal refuses that
+        /// size too.
+        fits: Option<f64>,
+    },
+    /// A rail of a round or chamfer about an arc's axis would be an arc whose ends are
+    /// `chord` apart, within the resolution (two of the trace's tolerances): its two end
+    /// vertices would be one (the pin's `RailBelowResolution`, #2546,
+    /// [`crate::meridian`]). Refused before the run; `fits` is the largest size whose rail
+    /// the part resolves (open), and at `point_size` the rail closes to a point on the axis.
+    RailBelowResolution {
+        /// The edge.
+        edge: EdgeId,
+        /// The distance between the rail's ends, millimetres.
+        chord: f64,
+        /// The resolution, millimetres.
+        resolution: f64,
+        /// The largest size that fits, millimetres.
+        fits: f64,
+        /// The size at which the rail closes to a point, millimetres.
+        point_size: f64,
+    },
+    /// A rail of a round or chamfer about an arc's axis would lie on the far side of the
+    /// axis from the edge, its section through the axis: no blend of the edge (the pin's
+    /// `RailPastAxis`, #2546). `fits` is the size at which the rail closes to a point, the
+    /// largest that keeps it on the edge's side.
+    RailPastAxis {
+        /// The edge.
+        edge: EdgeId,
+        /// The largest size that fits, millimetres.
         fits: f64,
     },
     /// A leg of the march reached its most spans (65,536) at `t`: the rails' system turns
@@ -256,6 +316,15 @@ pub enum TraceError {
         /// The unasked edge that runs on from `edge`.
         next: EdgeId,
     },
+    /// The pin's support for a closed chamfer on an offset (research 88 `PF960`) is not proved
+    /// within the offset's bound: no net of up to its most spans is, or the certificate ran
+    /// out ([`scx_surface::Offset::closed_chamfer_support`]).
+    Support {
+        /// The edge.
+        edge: EdgeId,
+        /// Why.
+        cause: ProceduralError,
+    },
     /// The budget ran out.
     Exhausted(Exhausted),
     /// The caller stopped the trace.
@@ -277,9 +346,14 @@ impl TraceError {
             | Self::Smooth { .. }
             | Self::StartsOutside { .. }
             | Self::TooTight { .. }
+            | Self::OffsetCollapses { .. }
+            | Self::RollsPastEnd { .. }
+            | Self::RailBelowResolution { .. }
+            | Self::RailPastAxis { .. }
             | Self::Size { .. }
             | Self::ContinuesTangentially { .. } => ErrorKind::Refused,
             Self::Blend { cause } => cause.kind(),
+            Self::Support { cause, .. } => cause.kind(),
             Self::Osculating { .. }
             | Self::KnifeEdge { .. }
             | Self::NoFoot { .. }
@@ -319,6 +393,10 @@ impl TraceError {
             Self::NoFoot { .. } => "trace_no_foot",
             Self::StartsOutside { .. } => "trace_starts_outside",
             Self::TooTight { .. } => "trace_too_tight",
+            Self::OffsetCollapses { .. } => "trace_offset_collapses",
+            Self::RollsPastEnd { .. } => "trace_rolls_past_end",
+            Self::RailBelowResolution { .. } => "trace_rail_below_resolution",
+            Self::RailPastAxis { .. } => "trace_rail_past_axis",
             Self::Stalled { .. } => "trace_stalled",
             Self::TangentEnd { .. } => "trace_tangent_end",
             Self::AtSeam { .. } => "trace_at_seam",
@@ -336,6 +414,7 @@ impl TraceError {
             Self::Undecided { .. } => "trace_undecided",
             Self::RollOn { .. } => "trace_roll_on",
             Self::ContinuesTangentially { .. } => "trace_continues_tangentially",
+            Self::Support { .. } => "trace_support",
             Self::Exhausted(_) => "trace_exhausted",
             Self::Stopped => "trace_stopped",
         }
@@ -372,6 +451,43 @@ impl fmt::Display for TraceError {
                 f,
                 "the face curves tighter than the offset {offset} off it at the edge: \
                  an offset below {fits} fits"
+            ),
+            Self::OffsetCollapses { fits, .. } => write!(
+                f,
+                "the ball is as wide as a face it rolls on: its centre does not move along \
+                 the edge, and at an end of the edge no round ends: a radius below {fits} fits"
+            ),
+            Self::RollsPastEnd { at, fits, .. } => {
+                write!(
+                    f,
+                    "every position of the rolling ball on the edge's faces lies past an end \
+                     of the edge (at ({}, {}, {}))",
+                    at.x, at.y, at.z
+                )?;
+                match fits {
+                    Some(fits) => {
+                        write!(f, ": a radius below {fits} has a section between the ends")
+                    }
+                    None => Ok(()),
+                }
+            }
+            Self::RailBelowResolution {
+                chord,
+                resolution,
+                fits,
+                point_size,
+                ..
+            } => write!(
+                f,
+                "a rail of the blend would be an arc whose ends are {chord} apart, within the \
+                 part's resolution {resolution}: they would be one vertex. The part resolves \
+                 the rail below {fits}, and at exactly {point_size} it closes to a point"
+            ),
+            Self::RailPastAxis { fits, .. } => write!(
+                f,
+                "a rail of the blend would lie on the far side of its arc's axis, its section \
+                 through the axis: a size of at most {fits} keeps the rail on the edge's side, \
+                 closing it to a point at that size"
             ),
             Self::Stalled { t, step, .. } => write!(
                 f,
@@ -434,6 +550,11 @@ impl fmt::Display for TraceError {
                 f,
                 "the rail along the edge rolls on across the boundary edge where \
                  the edge continues tangentially into the next edge, which is not asked"
+            ),
+            Self::Support { cause, .. } => write!(
+                f,
+                "no support for the chamfer along the closed edge is proved within the \
+                 offset's bound: {cause}"
             ),
             Self::Exhausted(e) => write!(f, "{e}"),
             Self::Stopped => write!(f, "the trace was stopped"),

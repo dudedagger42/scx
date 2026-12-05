@@ -126,8 +126,7 @@ impl Outcome for Untrimmed {
 ///   [`LocalRefusal::NotAHole`] for a kept loop that is the outer loop or not a loop of the
 ///   face; [`LocalRefusal::NothingToUntrim`] for [`Untrim::Holes`] that takes no hole away.
 /// - [`LocalCause::Boundary`] when the natural boundary is not made, [`LocalCause::NoUvBox`]
-///   when the face has no uv extent, [`LocalCause::SharedBoundary`] as above, and
-///   [`LocalCause::WireOrVertex`] when a solid's face is copied out of a body with wires.
+///   when the face has no uv extent, and [`LocalCause::SharedBoundary`] as above.
 /// - A [`LocalDefect`] when the result does not finish, or an id table is full.
 pub fn untrim(
     body: &Brep,
@@ -200,7 +199,7 @@ pub fn untrim(
     let mut draft = body.edit();
     if copied_out {
         let others: BTreeSet<FaceId> = body.faces().map(Face::id).filter(|&f| f != face).collect();
-        open_up(&mut draft, body, &others)?;
+        open_up(&mut draft, body, &others, &BTreeSet::new())?;
     }
     let mut loops: Vec<LoopRecord> = Vec::with_capacity(1 + stay.len());
     let mut dropped: BTreeSet<EdgeId> = BTreeSet::new();

@@ -17,23 +17,84 @@
 
 use std::collections::BTreeMap;
 
-use scx_brep::{Brep, EdgeId, EdgeShape, Entity, Face, FaceId, UvSide, Vertex, VertexId};
+use scx_brep::{Brep, EdgeId, EdgeShape, Entity, Face, FaceId, UvSide, VertexId};
 use scx_curve::Curve;
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Owed;
+use scx_num::domain::ParamDomain;
 use scx_num::extent1d::Extent1d;
+use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
 use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
+use scx_nurbs::deviation::distance_within;
 use scx_surface::{
-    Contact as HitContact, CurveSurfaceHit, OnSurface, Surface, curve_on_surface,
-    intersect_curve_ranged, read_as,
+    Contact as HitContact, CurveSurfaceHit, KNOT_RANGE_SLACK, OnSurface, Surface, curve_on_surface,
+    grown_by, intersect_curve_ranged, read_as,
 };
 
 use crate::error::{BooleanDefect, BooleanError, BooleanUnsupported};
 use crate::geom::{EdgeFoot, Operands, Side, edge_foot, face_foot, recorded};
 use crate::given::{Given, Lies, false_fact, of_edge_face};
+
+/// `b` within `s`'s domain where an end of it is bounded; a periodic or unbounded direction
+/// as it is (`grown_by` grows a repeating one to one period at most). `None` where nothing
+/// is left.
+fn within(s: &Surface, b: Extent2d) -> Option<Extent2d> {
+    let d = s.domain();
+    let side = |e: Extent1d, p: &ParamDomain| match *p {
+        ParamDomain::Bounded(k) => Extent1d::new(e.min().max(k.min()), e.max().min(k.max())),
+        ParamDomain::AtLeast { from, .. } => Extent1d::new(e.min().max(from), e.max()),
+        ParamDomain::AtMost { to, .. } => Extent1d::new(e.min(), e.max().min(to)),
+        ParamDomain::Periodic { .. } | ParamDomain::Unbounded => Some(e),
+    };
+    Some(Extent2d::from_intervals(
+        side(b.x_interval(), &d.u)?,
+        side(b.y_interval(), &d.v)?,
+    ))
+}
+
+/// `hits` with the overlaps that one overlap of `wide` covers taken as one, from the first
+/// one's start to the last one's end; other hits as they are.
+fn bridged(hits: Vec<CurveSurfaceHit>, wide: &[CurveSurfaceHit]) -> Vec<CurveSurfaceHit> {
+    let runs: Vec<Extent1d> = wide
+        .iter()
+        .filter_map(|h| match h {
+            CurveSurfaceHit::Overlap { t } => Some(*t),
+            CurveSurfaceHit::Point { .. } => None,
+        })
+        .collect();
+    let mut out: Vec<CurveSurfaceHit> = Vec::with_capacity(hits.len());
+    let mut joined: Vec<Option<(usize, Extent1d)>> = vec![None; runs.len()];
+    for h in hits {
+        let CurveSurfaceHit::Overlap { t } = h else {
+            out.push(h);
+            continue;
+        };
+        let Some(k) = runs
+            .iter()
+            .position(|r| r.min() <= t.min() && t.max() <= r.max())
+        else {
+            out.push(h);
+            continue;
+        };
+        match joined.get_mut(k) {
+            Some(Some((at, span))) => {
+                *span = span.union(t);
+                if let Some(CurveSurfaceHit::Overlap { t: o }) = out.get_mut(*at) {
+                    *o = *span;
+                }
+            }
+            Some(slot) => {
+                *slot = Some((out.len(), t));
+                out.push(h);
+            }
+            None => out.push(h),
+        }
+    }
+    out
+}
 
 /// Where on its operand a member of a contact lies.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -150,6 +211,10 @@ pub(crate) struct Span {
     /// Whether the span is a stretch the pin's coincident drop reads, sampled
     /// ([`Owed::CoincidentRange`], 80 `BO23m`).
     pub(crate) ranged: bool,
+    /// The distance from the face it was read at: the coincidence distance, and the gap of
+    /// the net a procedural face is read through ([`read_as`]). Only an open end of the span
+    /// is judged by it (`faceface::left_at_rim`, `PF745`).
+    pub(crate) read: f64,
 }
 
 /// What stage 2 found: contacts and spans, each in candidate order.
@@ -523,43 +588,6 @@ fn meet(ops: Operands<'_>, side: Side, mine: VertexId, theirs: VertexId) -> bool
     vv(ops, va, vb).is_some()
 }
 
-/// Whether an edge is a conic arc held as one rational quadratic span (three control points
-/// and weights), whose foot is the conic's own closest-point problem.
-fn is_conic_arc(shape: &EdgeShape) -> bool {
-    matches!(
-        shape,
-        EdgeShape::Curve { curve: Curve::Nurbs(n), .. }
-            if n.degree() == 2 && n.points().len() == 3 && n.weights().is_some()
-    )
-}
-
-/// Whether the curved NURBS edge `shape` lies in the plane of a planar face of `body` at the
-/// vertex `v`, within `reach`: every control point is that near the plane, the weights positive,
-/// so the curve in their hull is too. The vertex then meets the edge in that plane, as two
-/// coplanar profiles meet.
-fn in_plane_at(body: &Brep, v: Vertex<'_>, shape: &EdgeShape, reach: f64) -> bool {
-    let EdgeShape::Curve {
-        curve: Curve::Nurbs(n),
-        ..
-    } = shape
-    else {
-        return false;
-    };
-    n.weights().is_none_or(|w| w.iter().all(|&w| w > 0.0))
-        && v.edges()
-            .flat_map(scx_brep::Edge::fins)
-            .filter_map(|fin| body.face(fin.face))
-            .any(|f| {
-                let Surface::Plane(p) = f.surface() else {
-                    return false;
-                };
-                let (o, z) = (p.frame().origin(), *p.frame().z());
-                n.points()
-                    .iter()
-                    .all(|&q| (Point3::from(q) - o).dot(z).abs() <= reach)
-            })
-}
-
 /// A vertex of `side` against an edge of the other: the edge's foot, inside the edge.
 fn ve(
     ops: Operands<'_>,
@@ -580,29 +608,14 @@ fn ve(
     {
         return Ok(None);
     }
-    // A vertex on an edge that is a conic arc held as one rational quadratic span is placed
-    // through the edge's foot, as the pin's `drop_point` does, and owes `NurbsEdgeFoot` for
-    // it. So is one on a curved NURBS edge that lies in the plane of a face at the vertex
-    // (88 `N1a`). A vertex on any other is refused at the edge as before: lifting it let four
-    // rows run on to the floor box that refuses them, at up to 700 times the work (80 `BO23m`
-    // as built).
+    // On a curved NURBS edge the vertex is placed through the edge's foot, as the pin's
+    // `drop_point` does, and the contact owes `NurbsEdgeFoot` for it.
     let Some(EdgeFoot {
         t,
         point: foot,
         distance: d,
         owed,
     }) = edge_foot(ed, side.other(), p, reach, budget, stop)?
-        .map(|f| {
-            if f.owed.is_none()
-                || is_conic_arc(ed.shape())
-                || in_plane_at(ops.of(side), vx, ed.shape(), reach)
-            {
-                Ok(f)
-            } else {
-                f.certified(e, side.other())
-            }
-        })
-        .transpose()?
     else {
         return Ok(None);
     };
@@ -729,30 +742,57 @@ fn ef(
     let (surface, gap) = read_as(fc.surface(), &uv_box, ops.a.resolution().zone().mm());
     let res = Resolution::new(Length::from_mm(reach + gap)).unwrap_or_else(|| ops.a.resolution());
     let on_surface = |x| of_edge_face(x, side, e, curve, f);
-    let mut ranged = false;
-    let hits = match given.edge(side, e, f) {
-        None => {
-            let (hits, r) =
-                intersect_curve_ranged(curve, interval, &surface, &uv_box, res, budget, stop)
-                    .map_err(on_surface)?;
-            ranged = r;
-            hits
-        }
-        Some(lies) => {
-            match curve_on_surface(curve, interval, &surface, &uv_box, res, budget, stop)
-                .map_err(on_surface)?
-            {
-                OnSurface::Proved(t) | OnSurface::Isolated(t) => t
-                    .into_iter()
-                    .map(|t| CurveSurfaceHit::Overlap { t })
-                    .collect(),
-                OnSurface::Leaves(hits) => match lies {
-                    Lies::Stated(fact) => return Err(false_fact(fact)),
-                    Lies::Implied => hits,
-                },
+    let own = || own_edge(ops.of(fside), parts, curve, interval, reach);
+    let read = |uv_box: &Extent2d,
+                budget: &mut Budget|
+     -> Result<(Vec<CurveSurfaceHit>, bool), BooleanError> {
+        Ok(match given.edge(side, e, f) {
+            None if let Some(t) = own() => (vec![CurveSurfaceHit::Overlap { t }], false),
+            None => intersect_curve_ranged(curve, interval, &surface, uv_box, res, budget, stop)
+                .map_err(on_surface)?,
+            Some(lies) => {
+                let hits =
+                    match curve_on_surface(curve, interval, &surface, uv_box, res, budget, stop)
+                        .map_err(on_surface)?
+                    {
+                        OnSurface::Proved(t) | OnSurface::Isolated(t) => t
+                            .into_iter()
+                            .map(|t| CurveSurfaceHit::Overlap { t })
+                            .collect(),
+                        OnSurface::Leaves(hits) => match lies {
+                            Lies::Stated(fact) => return Err(false_fact(fact)),
+                            Lies::Implied => hits,
+                        },
+                    };
+                (hits, false)
             }
-        }
+        })
     };
+    let (mut hits, ranged) = read(&uv_box, budget)?;
+    // Two copies of one curve, the edge's and the face's, may be apart by their recorded
+    // accuracies. The face's box is where its own copy reaches, so the edge's copy may pass
+    // that box's side by as much where the curve turns along it (a hole's edge at its
+    // lowest point), and the overlap read in the exact box breaks there into pieces whose
+    // inner ends meet no point. Where one run read over the box grown by those accuracies
+    // covers several pieces, they are one overlap. Only the gaps are bridged: the ends stay
+    // the exact box's, as at a corner where the edge leaves the face a grown run would go
+    // on past the corner's point.
+    let apart = acc
+        .zip(parts.accuracy)
+        .map(|(p, q)| p.sum(q))
+        .or_else(|| acc.or(parts.accuracy).map(Accuracy::length))
+        .map_or(0.0, Length::mm);
+    let pieces = hits
+        .iter()
+        .filter(|h| matches!(h, CurveSurfaceHit::Overlap { .. }))
+        .count();
+    if apart > 0.0
+        && pieces > 1
+        && let Some(grown) = within(&surface, grown_by(&surface, uv_box, apart))
+    {
+        let (wide, _) = read(&grown, budget)?;
+        hits = bridged(hits, &wide);
+    }
     for h in hits {
         match h {
             CurveSurfaceHit::Point {
@@ -839,7 +879,26 @@ fn ef(
                         )
                         .owing(touch, side, e),
                     ),
-                    Near::Clear => return Err(near_without(fside, f)),
+                    // A hit past the face's uv box by up to the reach has its uv clamped
+                    // onto the box's side (`intersect_curve`), which reads `Near` the rim
+                    // there. Where `surface(uv)` then lies farther from the hit than the
+                    // reach, the hit is past the face, not on its boundary, and no boundary
+                    // entity is near for that reason (research 74 §78, PF941: a box edge
+                    // 1.00025e-5 past a near-coincident face's corner, just beyond reach).
+                    Near::Clear if point.distance(fc.surface().point(uv)) > reach + gap => {}
+                    // A hit on the rim (its foot within rounding of a rim vertex or edge) that
+                    // is farther than the coincidence from every rim entity is not on the
+                    // boundary, as the vertex and edge tests decide there: no contact. The hit
+                    // is within the reach of the face's point and a hair past that of the rim
+                    // entity at the same place, by the rounding between the two (#18301: a
+                    // hole's rim 1e-5 inside a cone's top rim, the two seams lined up).
+                    Near::Clear => {
+                        let foot = fc.surface().point(uv);
+                        let rim = boundary_near(ops, touched, fside, f, foot, acc, budget, stop)?;
+                        if matches!(rim, Near::Clear) {
+                            return Err(near_without(fside, f));
+                        }
+                    }
                 }
             }
             CurveSurfaceHit::Overlap { t } => spans.push(Span {
@@ -848,10 +907,61 @@ fn ef(
                 face: f,
                 t,
                 ranged,
+                read: reach + gap,
             }),
         }
     }
     Ok((contacts, spans))
+}
+
+/// The part of the NURBS edge `curve` over `interval` along which it is a boundary edge of a
+/// face with `parts` in `body`: the whole edge but for rounding at its ends. `None` where no
+/// boundary edge is the same curve, and the caller searches.
+///
+/// Two halves of one cut each carry the cut's traced curve, so joining them meets a traced
+/// edge of one half with a face of the other that the same trace bounds. The
+/// pin drops the edge to the surface by tracing it (`surface_drop_curve`).
+///
+/// Certificate: the two curves are within `reach` of each other at every shared parameter
+/// ([`distance_within`]), and a face's boundary edge lies on its closed face, so the edge lies
+/// on the face there as far as any point of it near the boundary does ([`boundary_near`]).
+/// Nothing is sampled. The nets are compared first, so another curve costs a few flops.
+pub(crate) fn own_edge(
+    body: &Brep,
+    parts: &Parts,
+    curve: &Curve,
+    interval: &Extent1d,
+    reach: f64,
+) -> Option<Extent1d> {
+    let Curve::Nurbs(k) = curve else {
+        return None;
+    };
+    parts.edges.iter().find_map(|&o| {
+        let EdgeShape::Curve {
+            curve: Curve::Nurbs(m),
+            interval: oi,
+        } = body.edge(o)?.shape()
+        else {
+            return None;
+        };
+        let alike = k.degree() == m.degree()
+            && k.points().len() == m.points().len()
+            && k.points()
+                .iter()
+                .zip(m.points())
+                .all(|(p, q)| Point3::from(*p).distance(Point3::from(*q)) <= reach);
+        if !alike {
+            return None;
+        }
+        let t = interval.intersect(*oi)?;
+        // Each end may fall short of the interval's by the rounding of a parameter there: the
+        // knot rounding, KNOT_RANGE_SLACK (64 ulps) times max(|end|, 1). Two cuts' parameters
+        // for one point differ by no more.
+        let ends = |x: f64| KNOT_RANGE_SLACK * x.abs().max(1.0);
+        let whole = t.min() - interval.min() <= ends(interval.min())
+            && interval.max() - t.max() <= ends(interval.max());
+        (whole && distance_within(k, m, [t.min(), t.max()]).is_ok_and(|d| d <= reach)).then_some(t)
+    })
 }
 
 /// What of a face's boundary lies within coincidence of a point.

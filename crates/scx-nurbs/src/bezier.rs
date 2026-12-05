@@ -1,9 +1,10 @@
 // Written for solidcorex. Apache-2.0.
-//! Bezier helpers: binomial coefficients, Bernstein polynomials, degree elevation and
-//! subdivision.
+//! Bezier helpers: binomial coefficients, Bernstein polynomials, degree elevation, degree
+//! reduction and subdivision.
 //!
 //! These follow solidcore's `nurbs::bezier` at the pin (`binomial`, `eval_one_basis`,
-//! `band_matrix_into`, `elevate_degree`, `split`) in the same arithmetic order. The pin's
+//! `band_matrix_into`, `elevate_degree`, `degree_reduce_coefs`, `reduce_degree`, `split`)
+//! in the same arithmetic order. The pin's
 //! binomials come from an 18-row Pascal table; here they are computed exactly up to the
 //! largest that a double holds, so elevation reaches [`MAX_DEGREE`](crate::MAX_DEGREE).
 
@@ -105,6 +106,16 @@ pub(crate) fn elevation_matrix(p: usize, t: usize) -> Result<Vec<Vec<f64>>> {
     Ok(m)
 }
 
+/// The Bernstein product matrix of degrees `p` and `q` (the pin's `bezier::product_matrix`),
+/// rows `0..=p+q` of `p + 1` entries: `[k][i] = C(p, i) C(q, k - i) / C(p + q, k)`, so the
+/// product of the Bezier curves `a` (degree `p`) and `b` (degree `q`) has the points `c[k] =
+/// sum_i [k][i] a[i] b[k - i]`. The same band as [`elevate`]'s matrix, built the same way.
+///
+/// Errors when `p + q` exceeds [`MAX_DEGREE`].
+pub fn product_matrix(p: usize, q: usize) -> Result<Vec<Vec<f64>>> {
+    elevation_matrix(p, q)
+}
+
 /// `out[i] = sum_j dm[i][j] pw[j]` for `i` in `first..out.len()`: the control points of the
 /// Bezier piece `pw` elevated by the matrix `dm` (`N_BezElevateDegree`).
 pub(crate) fn elevate_into<P: Control>(
@@ -140,6 +151,57 @@ pub fn elevate<const D: usize>(points: &[[f64; D]], times: usize) -> Result<Vec<
     let mut out = vec![[0.0; D]; p + times + 1];
     elevate_into(points, times, &dm, 0, &mut out);
     Ok(out)
+}
+
+/// The control points of the Bezier curve `points` (degree `p = points.len() - 1`, at least
+/// 2) with its degree lowered by one, by the pin's `reduce_degree` (`N_BezReduceDegree`,
+/// Piegl and Tiller's (5.41)-(5.45)): the end points are kept, the points from the left are
+/// solved forward with `alpha_i = i / p` up to the middle, those from the right backward, and
+/// for an odd degree the middle point is the mean of the two formulas. The reduction is exact
+/// when the curve is of degree `p - 1` written at degree `p`, and otherwise a curve near it;
+/// how near is [`NurbsCurve::reduce_degree_once`](crate::NurbsCurve::reduce_degree_once)'s
+/// certified bound (the pin's estimate of it is not kept, see there).
+///
+/// Errors when there are fewer than three points.
+pub fn reduce<const D: usize>(points: &[[f64; D]]) -> Result<Vec<[f64; D]>> {
+    reduce_points(points).ok_or(NurbsError::PointCount {
+        count: points.len(),
+        expected: 3,
+    })
+}
+
+/// [`reduce`] for any control point; `None` for fewer than three points.
+pub(crate) fn reduce_points<P: Control>(pw: &[P]) -> Option<Vec<P>> {
+    let p = pw.len().checked_sub(1).filter(|&p| p >= 2)?;
+    let pf = p as f64;
+    // The pin's `reduce_mid` and `degree_reduce_coefs`: alpha_i = p / (p - i) on the left,
+    // beta_i = p / (i + 1) on the right.
+    let r = (p - 1) / 2;
+    let odd = p % 2 == 1;
+    let alf = |i: usize| pf / (pf - i as f64);
+    let bet = |i: usize| pf / (i as f64 + 1.0);
+    let mut qw = vec![P::ZERO; p];
+    *qw.first_mut()? = *pw.first()?;
+    *qw.last_mut()? = *pw.last()?;
+    let left_end = if odd { r } else { r + 1 };
+    for i in 1..left_end {
+        let a = alf(i);
+        let v = P::combine(a, *pw.get(i)?, 1.0 - a, *qw.get(i - 1)?);
+        *qw.get_mut(i)? = v;
+    }
+    for i in (r + 1..=p - 2).rev() {
+        let b = bet(i);
+        let v = P::combine(b, *pw.get(i + 1)?, 1.0 - b, *qw.get(i + 1)?);
+        *qw.get_mut(i)? = v;
+    }
+    if odd {
+        // The middle point averages the left and right formulas.
+        let (a, b) = (alf(r), bet(r));
+        let pl = P::combine(a, *pw.get(r)?, 1.0 - a, *qw.get(r - 1)?);
+        let pr = P::combine(b, *pw.get(r + 1)?, 1.0 - b, *qw.get(r + 1)?);
+        *qw.get_mut(r)? = P::combine(0.5, pl, 0.5, pr);
+    }
+    Some(qw)
 }
 
 /// The control points of two Bezier pieces.

@@ -447,3 +447,49 @@ fn budget_and_stop_end_the_work() {
     let e = tessellate(&body, &s, &mut Budget::unlimited(), &stop).unwrap_err();
     assert_eq!(e, TessError::Cancelled);
 }
+
+/// The pin's `a_cone_apex_has_the_limit_normal_of_each_of_its_triangles` (#24803): the normal
+/// at a cone's apex turns with the way into it, so every triangle there has its own, the
+/// cone's closed-form normal midway round the axis between the triangle's other corners (each
+/// on one ruling), within half a degree (the surface's turn is not even in its parameter).
+#[test]
+fn a_cone_apex_has_the_limit_normal_of_each_of_its_triangles() {
+    let d = Document::default();
+    let (r, h) = (10.0, 20.0);
+    let body = cone(&at(), [mm(r), mm(0.0)], mm(h), &d).unwrap().body;
+    let mesh = mesh_of(&body, &spec(0.002 * 40.0));
+    let apex = |i: u32| {
+        let q = mesh.positions[i as usize];
+        sqrt(q.x * q.x + q.y * q.y) < 1e-9 && (q.z - h).abs() < 1e-9
+    };
+    let (mut count, mut worst) = (0, 0.0_f64);
+    for (t, normals) in mesh.triangles.iter().zip(&mesh.normals) {
+        if !t.iter().any(|&i| apex(i)) {
+            continue;
+        }
+        let (mut c, mut s) = (0.0, 0.0);
+        for &i in t.iter().filter(|&&i| !apex(i)) {
+            let q = mesh.positions[i as usize];
+            let l = sqrt(q.x * q.x + q.y * q.y);
+            c += q.x / l;
+            s += q.y / l;
+        }
+        let l = sqrt(c * c + s * s);
+        let exact = Vec3::new(c / l * h, s / l * h, r) * (1.0 / sqrt(h * h + r * r));
+        for (k, &i) in t.iter().enumerate() {
+            if apex(i) {
+                let n = normals[k];
+                let off = scx_num::fmath::atan2(n.cross(exact).length(), n.dot(exact));
+                // `max` would pass over a NaN.
+                assert!(off.is_finite(), "apex normal {n:?}");
+                worst = worst.max(off);
+                count += 1;
+            }
+        }
+    }
+    assert!(count > 8, "{count} corners at the apex");
+    assert!(
+        worst < 0.5_f64.to_radians(),
+        "{worst:e} rad off the cone's normal"
+    );
+}

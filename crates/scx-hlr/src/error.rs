@@ -5,7 +5,7 @@
 use core::fmt;
 
 use scx_bodyq::BodyqError;
-use scx_brep::FaceId;
+use scx_brep::{EdgeId, FaceId};
 use scx_curve::CurveError;
 use scx_num::budget::{Exhausted, Stopped};
 use scx_num::error::ErrorKind;
@@ -74,6 +74,14 @@ pub enum HlrError {
     /// Where a curve passes through the image of a line seen end on was refused: its
     /// crossing with a plane through the line (`scx_surface::intersect_curve`).
     EndOn(SurfaceError),
+    /// Ranges were given for an edge that is no straight line
+    /// ([`crate::Omissions::restrict_line_edge`]).
+    NotALineEdge {
+        /// The body's position in the scene.
+        body: usize,
+        /// The edge.
+        edge: EdgeId,
+    },
     /// The kernel's own fault: a state its types should rule out.
     Defect {
         /// What went wrong.
@@ -86,7 +94,9 @@ impl HlrError {
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
-            Self::BadView(_) | Self::BadPlacement { .. } => ErrorKind::Refused,
+            Self::BadView(_) | Self::BadPlacement { .. } | Self::NotALineEdge { .. } => {
+                ErrorKind::Refused
+            }
             Self::Exhausted(_) => ErrorKind::Exhausted,
             Self::Stopped => ErrorKind::Cancelled,
             Self::Surface { error, .. } => error.kind(),
@@ -118,6 +128,7 @@ impl HlrError {
             Self::ImagePending { .. } => "hlr_image_pending",
             Self::Crossing(e) => e.name(),
             Self::EndOn(e) => e.name(),
+            Self::NotALineEdge { .. } => "hlr_not_a_line_edge",
             Self::Defect { .. } => "hlr_defect",
         }
     }
@@ -195,6 +206,12 @@ impl fmt::Display for HlrError {
             }
             Self::Crossing(e) => write!(f, "{e}"),
             Self::EndOn(e) => write!(f, "a curve against a line seen end on: {e}"),
+            Self::NotALineEdge { body, .. } => {
+                write!(
+                    f,
+                    "ranges were given for an edge of body {body} that is no line"
+                )
+            }
             Self::Defect { reason } => write!(f, "hidden-line defect: {reason}"),
         }
     }

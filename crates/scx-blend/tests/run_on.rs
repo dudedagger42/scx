@@ -17,7 +17,7 @@
 //! variable that takes off the square root at the far end).
 //!
 //! A wall running on into a quarter cylinder (the same run-on, turned to stand on the
-//! wall) is either refused by name as running out or meets its own run-on's closed form.
+//! wall) meets its own run-on's closed form.
 //!
 //! Both sides build (the `x = 60` side's rails sit on the round's seam, where its closed
 //! form reads either turn) and meet the truth.
@@ -31,7 +31,7 @@
 
 use core::f64::consts::FRAC_PI_4;
 
-use scx_blend::{BlendAsk, CornerKind, EndKind, InsertError, Size, blend};
+use scx_blend::{BlendAsk, InsertError, Size, blend};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape};
 use scx_mass::{RelAccuracy, volume};
@@ -41,6 +41,7 @@ use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
+use scx_surface::Surface;
 use scx_surface::blend::Section;
 use scx_testkit::bodies::made::{self, Region, Segment, Span};
 
@@ -223,32 +224,27 @@ fn line_run_on(r: f64) -> f64 {
     })
 }
 
+/// Refused before row `PF936`. The wall as its cylinder and as its NURBS image.
 #[test]
-fn a_wall_round_running_on_into_a_tangent_arc_runs_on_or_is_refused_as_running_out() {
+fn a_wall_round_running_on_into_a_tangent_arc_runs_on() {
     let body = line_and_arc();
-    let before = vol(&body);
-    for r in [0.5, 1.0, 2.0] {
-        match try_round(&body, [5.0, 0.0, 4.0], r) {
+    let wall = body
+        .faces()
+        .find(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .unwrap()
+        .id();
+    for body in [crate::plan::as_nurbs(&body, wall), body] {
+        let before = vol(&body);
+        for r in [0.5, 1.0, 2.0] {
+            let out = try_round(&body, [5.0, 0.0, 4.0], r).unwrap();
             // no cap: the six faces and the round
-            Ok(out) => {
-                assert_eq!(out.faces().count(), 7, "r = {r}");
-                let want = before - (1.0 - FRAC_PI_4) * r * r * 10.0 - line_run_on(r);
-                let got = vol(&out);
-                assert!(
-                    ((got - want) / want).abs() <= 1e-9,
-                    "r = {r}: volume {got}, want {want}"
-                );
-            }
-            Err(err) => assert!(
-                matches!(
-                    err,
-                    InsertError::Corner {
-                        kind: CornerKind::End(EndKind::RunsOut),
-                        ..
-                    }
-                ),
-                "r = {r}: {err:?}"
-            ),
+            assert_eq!(out.faces().count(), 7, "r = {r}");
+            let want = before - (1.0 - FRAC_PI_4) * r * r * 10.0 - line_run_on(r);
+            let got = vol(&out);
+            assert!(
+                ((got - want) / want).abs() <= 1e-9,
+                "r = {r}: volume {got}, want {want}"
+            );
         }
     }
 }

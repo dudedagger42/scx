@@ -387,6 +387,10 @@ pub struct Exchange {
     pub signatures: Vec<String>,
 }
 
+/// The most `ORIENTED_FACE` wrappers a face label is read through: the pin's bound, the one its
+/// topology reader keeps.
+pub const ORIENTED_FACE_DEPTH: usize = 4;
+
 impl Exchange {
     /// An exchange of one DATA section.
     pub fn new(header: Header, data: DataSection) -> Self {
@@ -400,6 +404,35 @@ impl Exchange {
     /// The instance `#id` (from the first section that defines it).
     pub fn get(&self, id: u64) -> Option<&Instance> {
         self.sections.iter().find_map(|s| s.get(id))
+    }
+
+    /// The label every listed face carries, repeats included: a face's label is its
+    /// `ADVANCED_FACE`, `FACE_SURFACE` or `FACE` name, trimmed, read through at most
+    /// [`ORIENTED_FACE_DEPTH`] `ORIENTED_FACE` wrappers (whose own names are not the face's).
+    /// No faces, a missing, empty or `NONE` label, or two different labels give none.
+    pub fn common_face_name(&self, faces: &[u64]) -> Option<&str> {
+        let (first, rest) = faces.split_first()?;
+        let name = self.face_name(*first)?;
+        rest.iter()
+            .all(|f| self.face_name(*f) == Some(name))
+            .then_some(name)
+    }
+
+    /// The label of face `#id`, as [`Self::common_face_name`] reads it.
+    fn face_name(&self, mut id: u64) -> Option<&str> {
+        for _ in 0..=ORIENTED_FACE_DEPTH {
+            let e = self.get(id)?;
+            match e.name() {
+                "ORIENTED_FACE" => id = e.params().get(2)?.as_ref_id()?,
+                "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" => {
+                    let name = e.params().first()?.as_str()?.trim();
+                    return (!name.is_empty() && !name.eq_ignore_ascii_case("none"))
+                        .then_some(name);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Every instance, section by section, each in id order.

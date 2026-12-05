@@ -170,3 +170,28 @@ fn a_touch_at_the_resolution_itself_is_refused_by_name() {
         ProfilesError::Arrangement(RegionBooleanError::TouchAtResolution)
     );
 }
+
+/// [`scx_planar::touching_pairs`] lists a hole tangent to the outer loop's side even where
+/// another hole crosses it, which [`scx_planar::Region::new`] reports first: a 10 x 10 square,
+/// a circle of radius 1 about (5, 1) touching its bottom side, and one of radius 1 about
+/// (9.5, 5) crossing its right side.
+#[test]
+fn touching_pairs_lists_a_touch_beside_a_crossing() {
+    let square = vec![
+        Segment::line(p(0.0, 0.0), p(10.0, 0.0)),
+        Segment::line(p(10.0, 0.0), p(10.0, 10.0)),
+        Segment::line(p(10.0, 10.0), p(0.0, 10.0)),
+        Segment::line(p(0.0, 10.0), p(0.0, 0.0)),
+    ];
+    let holes = vec![vec![circle(5.0, 1.0, 1.0)], vec![circle(9.5, 5.0, 1.0)]];
+    assert!(matches!(
+        scx_planar::Region::new(square.clone(), holes.clone(), res(1e-6)),
+        Err(scx_planar::PlanarError::Crossing { .. })
+    ));
+    let pairs = scx_planar::touching_pairs(square, holes, res(1e-6)).unwrap();
+    let hole = |i| scx_planar::LoopId::Hole(i);
+    assert_eq!(pairs.len(), 1, "{pairs:?}");
+    assert_eq!(pairs[0].0.in_loop, scx_planar::LoopId::Outer);
+    assert_eq!(pairs[0].0.segment, 0);
+    assert_eq!(pairs[0].1.in_loop, hole(0));
+}

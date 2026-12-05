@@ -15,7 +15,7 @@
 use scx_bodyq::{Interiors, contact};
 use scx_brep::{Brep, Document};
 use scx_num::budget::{Budget, Stop};
-use scx_num::frame::Frame;
+use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
@@ -227,7 +227,6 @@ fn a_cylinder_through_a_walls_overlap_is_proved() {
 
 /// Two square rings of one axis share the band from 2 to 3.
 #[test]
-#[ignore = "interiors answers Undecided where a shared point exists but no vertex of either body is in the other"]
 fn rings_sharing_a_wall_are_proved_to_overlap() {
     assert_eq!(
         interiors(&ring(4.0, 2.0, 0.0, 5.0), &ring(3.0, 1.0, 0.0, 5.0)),
@@ -238,7 +237,6 @@ fn rings_sharing_a_wall_are_proved_to_overlap() {
 /// Bars that cross, the second with its ends inside the first's height, either way round, and
 /// the first pair of bars the other way round.
 #[test]
-#[ignore = "interiors answers Undecided where a shared point exists but no vertex of either body is in the other"]
 fn crossing_bars_are_proved_to_overlap_either_way_round() {
     let bar = boxed([-10.0, -2.0, 0.0], [20.0, 4.0, 5.0]);
     let low = boxed([-2.0, -10.0, 1.0], [4.0, 20.0, 2.0]);
@@ -250,7 +248,6 @@ fn crossing_bars_are_proved_to_overlap_either_way_round() {
 
 /// A tenon sunk into a slot's wall by `depth` shares `depth x 10 x 10` with the plate.
 #[test]
-#[ignore = "interiors answers Undecided where a shared point exists but no vertex of either body is in the other"]
 fn a_tenon_sunk_into_the_wall_is_proved_to_overlap() {
     let plate = slotted_plate();
     for depth in [0.5, 1e-2, 1e-3, 1e-4] {
@@ -267,7 +264,6 @@ fn a_tenon_sunk_into_the_wall_is_proved_to_overlap() {
 /// volume, but the plate is not convex, so no plane separates the two and the answer is
 /// `Undecided`.
 #[test]
-#[ignore = "interiors answers Undecided for a tenon in a slot: only a separating plane proves a disjointness"]
 fn a_tenon_the_size_of_its_slot_only_touches_the_plate() {
     let plate = slotted_plate();
     for lift in [0.0, 3e-5, 2.0] {
@@ -278,4 +274,159 @@ fn a_tenon_the_size_of_its_slot_only_touches_the_plate() {
             "lift {lift}"
         );
     }
+}
+
+/// A 40 x 40 x 10 plate about the z axis with a bore of radius `r` through it.
+fn bored_plate(r: f64) -> Brep {
+    let p = Point2::new;
+    let rect = vec![
+        Segment::line(p(-20.0, -20.0), p(20.0, -20.0)),
+        Segment::line(p(20.0, -20.0), p(20.0, 20.0)),
+        Segment::line(p(20.0, 20.0), p(-20.0, 20.0)),
+        Segment::line(p(-20.0, 20.0), p(-20.0, -20.0)),
+    ];
+    let hole = vec![Segment::circle(p(0.0, 0.0), r, Sense::Forward)];
+    let region = Region::new(rect, vec![hole], doc().resolution()).unwrap();
+    extrude(&region, &Frame::WORLD, Span::new(mm(0.0), mm(10.0)), &doc())
+        .unwrap()
+        .body
+}
+
+/// A peg of radius `r` on the z axis from `z0` up `h`.
+fn peg(r: f64, z0: f64, h: f64) -> Brep {
+    cylinder(&at(0.0, 0.0, z0), mm(r), mm(h), &doc())
+        .unwrap()
+        .body
+}
+
+/// The pin's #23563: a peg seated flush in its bore shares no volume with the plate, and only
+/// the bore's cylinder (the peg in `r <= 5`, the plate in `r >= 5`) proves it: no plane
+/// separates them. Flush with the plate's faces, standing out of both, and sunk into it.
+#[test]
+fn a_peg_flush_in_its_bore_is_proved_apart_by_the_bores_cylinder() {
+    let plate = bored_plate(5.0);
+    for (z0, h) in [(0.0, 10.0), (-5.0, 20.0), (2.0, 3.0)] {
+        let pin = peg(5.0, z0, h);
+        assert_eq!(
+            interiors(&plate, &pin),
+            Interiors::Disjoint,
+            "z0 {z0} h {h}"
+        );
+        assert_eq!(
+            interiors(&pin, &plate),
+            Interiors::Disjoint,
+            "z0 {z0} h {h}, reversed"
+        );
+    }
+}
+
+/// A round plate (a ring) about the bore's axis: its outer wall is a cylinder too, proved
+/// outside the bore's by its radius.
+#[test]
+fn a_peg_flush_in_a_rings_bore_is_proved_apart() {
+    let p = Point2::new;
+    let region = Region::new(
+        vec![Segment::circle(p(0.0, 0.0), 12.0, Sense::Forward)],
+        vec![vec![Segment::circle(p(0.0, 0.0), 5.0, Sense::Forward)]],
+        doc().resolution(),
+    )
+    .unwrap();
+    let ring = extrude(&region, &Frame::WORLD, Span::new(mm(0.0), mm(10.0)), &doc())
+        .unwrap()
+        .body;
+    assert_eq!(interiors(&ring, &peg(5.0, -1.0, 12.0)), Interiors::Disjoint);
+}
+
+/// A peg wider than its bore by a few resolutions shares a thin tube with the plate: never
+/// called disjoint, either way round.
+#[test]
+fn a_peg_wider_than_its_bore_is_never_called_apart() {
+    let plate = bored_plate(5.0);
+    for over in [1e-2, 1e-3, 1e-4] {
+        not_disjoint(&plate, &peg(5.0 + over, 0.0, 10.0), "a peg over its bore");
+    }
+}
+
+/// The pin's `coaxial_dowel_pin_in_matching_bore_certifies_disjoint_and_rejects_interference`
+/// (#23563): a 40 x 40 x 10 plate with a bore of radius 3 at the origin and a hole of radius 2
+/// at x 12. A dowel of radius 3 through the bore is apart; one of radius 3.01, or 5e-4 off the
+/// axis, shares a sliver with the plate and is never called apart. A dowel tangent to a side
+/// plate's face is apart; one biting it by 1e-4 is never called apart.
+#[test]
+fn a_dowel_in_its_bore_is_apart_and_one_oversized_or_off_axis_is_not() {
+    let p = Point2::new;
+    let rect = vec![
+        Segment::line(p(-20.0, -20.0), p(20.0, -20.0)),
+        Segment::line(p(20.0, -20.0), p(20.0, 20.0)),
+        Segment::line(p(20.0, 20.0), p(-20.0, 20.0)),
+        Segment::line(p(-20.0, 20.0), p(-20.0, -20.0)),
+    ];
+    let holes = vec![
+        vec![Segment::circle(p(0.0, 0.0), 3.0, Sense::Forward)],
+        vec![Segment::circle(p(12.0, 0.0), 2.0, Sense::Forward)],
+    ];
+    let region = Region::new(rect, holes, doc().resolution()).unwrap();
+    let plate = extrude(&region, &Frame::WORLD, Span::new(mm(0.0), mm(10.0)), &doc())
+        .unwrap()
+        .body;
+    let dowel = |x: f64, r: f64, z0: f64, h: f64| {
+        cylinder(&at(x, 0.0, z0), mm(r), mm(h), &doc())
+            .unwrap()
+            .body
+    };
+    assert_eq!(
+        interiors(&plate, &dowel(0.0, 3.0, -5.0, 20.0)),
+        Interiors::Disjoint
+    );
+    not_disjoint(&plate, &dowel(0.0, 3.01, -5.0, 20.0), "an oversized dowel");
+    not_disjoint(
+        &plate,
+        &dowel(5e-4, 3.0, -5.0, 20.0),
+        "a dowel off its axis",
+    );
+    let side = boxed([0.0, -20.0, 0.0], [10.0, 40.0, 10.0]);
+    assert_eq!(
+        interiors(&side, &dowel(13.0, 3.0, -2.0, 14.0)),
+        Interiors::Disjoint
+    );
+    not_disjoint(
+        &side,
+        &dowel(13.0 - 1e-4, 3.0, -2.0, 14.0),
+        "a dowel biting a side plate",
+    );
+}
+
+/// A 100 x 100 x 12 plate from `(-40, -40, 0)` with an 18 x 18 window at the origin and two
+/// bolt holes of radius 3 at `(-20, 9)` and `(38, 9)`, well clear of the window.
+fn windowed_plate() -> Brep {
+    let p = Point2::new;
+    let square = |x0: f64, y0: f64, s: f64| {
+        vec![
+            Segment::line(p(x0, y0), p(x0 + s, y0)),
+            Segment::line(p(x0 + s, y0), p(x0 + s, y0 + s)),
+            Segment::line(p(x0 + s, y0 + s), p(x0, y0 + s)),
+            Segment::line(p(x0, y0 + s), p(x0, y0)),
+        ]
+    };
+    let holes = vec![
+        square(0.0, 0.0, 18.0),
+        vec![Segment::circle(p(-20.0, 9.0), 3.0, Sense::Forward)],
+        vec![Segment::circle(p(38.0, 9.0), 3.0, Sense::Forward)],
+    ];
+    let region = Region::new(square(-40.0, -40.0, 100.0), holes, doc().resolution()).unwrap();
+    extrude(&region, &Frame::WORLD, Span::new(mm(0.0), mm(12.0)), &doc())
+        .unwrap()
+        .body
+}
+
+/// The pin's `flush_tenon_in_window_of_plate_with_bolt_holes_is_certified_disjoint`: the
+/// plate's round holes are outside the overlap, so its planar proof leaves their loops out;
+/// an 18 mm tenon flush in the window shares no volume, one pushed 0.05 into a wall does.
+#[test]
+fn a_tenon_flush_in_a_window_of_a_plate_with_bolt_holes_only_touches_it() {
+    let plate = windowed_plate();
+    let tenon = boxed([0.0, 0.0, 3e-5], [18.0, 18.0, 12.0]);
+    assert_eq!(interiors(&plate, &tenon), Interiors::Disjoint);
+    let pushed = boxed([-0.05, 0.0, 0.0], [18.0, 18.0, 12.0]);
+    assert_eq!(interiors(&plate, &pushed), Interiors::Overlap);
 }

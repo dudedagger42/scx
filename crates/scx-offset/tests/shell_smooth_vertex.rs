@@ -122,7 +122,7 @@ fn part() -> Brep {
 }
 
 #[test]
-#[ignore = "Open: the top loop round misses its end vertex (Finish UseEndOffVertex) before the shell, as #23017, research 80 PM1-3c-c"]
+#[ignore = "Open: the part builds now; the shell refuses Unsupported(Blend { why: Chain }): every face is asked, so the top loop round meets the slanted rounds as a chain whose rounds are asked themselves (scx-offset blends.rs). No round collapses at this wall, so the collapsed-face drop does not apply. research 80 PM1-3c-c"]
 fn a_drafted_box_with_r36_corners_and_an_r10_loop_shells_1mm() {
     let b = part();
     assert_eq!(b.faces().len(), 18);

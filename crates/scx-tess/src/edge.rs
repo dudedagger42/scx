@@ -56,7 +56,7 @@ use scx_num::vector3d::{Point3, sqrt};
 use scx_nurbs::{Approach, NurbsCurve};
 use scx_surface::{CurveKind, Surface, SurfaceKind};
 
-use crate::error::{TessDefect, TessError, TessRefusal, TessUnsupported};
+use crate::error::{GuideFault, TessDefect, TessError, TessRefusal, TessUnsupported};
 use crate::grid::{self, Grid, Grids};
 use crate::spec::{Ask, TessSpec};
 
@@ -233,6 +233,66 @@ pub(crate) fn sample_edge_for(
         grade(curve, lo, hi, &mut out, &spec.ask(), budget, stop)?;
     }
     Ok(out)
+}
+
+/// Adds `parameters` to `out` as samples of `edge` (the pin's `insert_parameters`): each one
+/// not already a sample or an end of the edge's interval, at the curve's point there, in
+/// order. A display guide's station on the edge so becomes a node every face of it shares.
+/// Only adds samples, so the chord, angle and edge-length bounds the counts proved still hold
+/// ([`grade`]'s argument).
+///
+/// # Errors
+///
+/// [`TessRefusal::Guide`] with [`GuideFault::Edge`] for a parameter not finite or outside the
+/// edge's interval, or a collapsed edge; [`TessRefusal::TooFine`] for more segments than a
+/// mesh indexes.
+pub(crate) fn insert_parameters(
+    edge: Edge<'_>,
+    out: &mut EdgeSamples,
+    parameters: &[f64],
+) -> Result<(), TessError> {
+    let off = TessError::Refused(TessRefusal::Guide {
+        guide: None,
+        fault: GuideFault::Edge,
+    });
+    let EdgeShape::Curve { curve, interval } = edge.shape() else {
+        return Err(off);
+    };
+    let (lo, hi) = (interval.min(), interval.max());
+    if parameters
+        .iter()
+        .any(|t| !t.is_finite() || *t < lo || *t > hi)
+    {
+        return Err(off);
+    }
+    let mut extra: Vec<f64> = parameters
+        .iter()
+        .copied()
+        .filter(|t| *t != lo && *t != hi)
+        .collect();
+    extra.sort_by(f64::total_cmp);
+    extra.dedup();
+    extra.retain(|t| out.params.binary_search_by(|p| p.total_cmp(t)).is_err());
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let count = out.params.len() + extra.len();
+    if count as f64 >= MAX_SEGMENTS {
+        return Err(TessError::Refused(TessRefusal::TooFine {
+            edge: edge.id(),
+            needed: count as f64,
+        }));
+    }
+    let mut all: Vec<(f64, Point3)> = out
+        .params
+        .iter()
+        .copied()
+        .zip(out.points.iter().copied())
+        .chain(extra.into_iter().map(|t| (t, curve.point(t))))
+        .collect();
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    (out.params, out.points) = all.into_iter().unzip();
+    Ok(())
 }
 
 /// Drops the first `head` and the last `tail` samples, each within the resolution's `zone` of

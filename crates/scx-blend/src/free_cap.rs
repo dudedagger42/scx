@@ -33,8 +33,16 @@
 //! approximation tolerance. Anything else (a cone, a torus, a procedural face, a cylinder
 //! tilted to `P`, a sphere or net through `P`) is not proved and refused.
 //!
+//! **On an end face's plane** (row `PF922`). Where two plane end faces meet at the end and
+//! neither side edge lies along the other's end face, the cap is on the squarer end face's
+//! plane instead of the plane square to the edge ([`end_plane`]): each rail runs to that
+//! plane, and the same proof holds of the triangle there, for any section.
+//!
 //! **Cost.** Only an end that was refused before reaches it: the vertex's edge count first,
 //! then row `BL14h`'s test, the cap, one box query and one closed-form test per face found.
+
+// `!(x <= bound)` is the test that refutes a NaN too.
+#![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 use scx_brep::{Brep, EdgeId, FaceId, VertexId};
 use scx_num::extent2d::Extent2d;
@@ -44,8 +52,9 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::Surface;
 
-use crate::corner::{self, Cap, Spoke, SpokeKind};
-use crate::{CornerKind, EndKind, Plan};
+use crate::corner::{self, Cap, EndPlane, Spoke, SpokeKind};
+use crate::runout::{leaving, outward};
+use crate::{Bend, CornerKind, EndKind, Plan};
 
 /// The cosine under which two directions are square (a cylinder's axis along the plane).
 const ALONG: f64 = 1e-9;
@@ -53,44 +62,250 @@ const ALONG: f64 = 1e-9;
 /// The free cap where the round of `e` ends at `v`, `None` where the end is no crowded
 /// [`EndKind::OnEndFace`] end of a plane round, its supports' edges at `v` are no lines
 /// through the feet, or a face of the body is not proved clear of the cap's triangle.
-pub(crate) fn free_cap(body: &Brep, plan: &Plan, v: VertexId, e: EdgeId) -> Option<Cap> {
-    let c = plan.corner(v)?;
-    if c.kind() != CornerKind::End(EndKind::OnEndFace) || c.others().len() <= 2 {
-        return None;
+///
+/// Two plane end faces are row `BL14h`'s cut, but for the ends of [`end_plane`], whose cap is
+/// on one end face's plane.
+///
+/// # Errors
+///
+/// That end face, where its plane closes the end and no cap on it is proved: the round's
+/// rails do not both reach it on their faces, or a face of the body is in its way.
+pub(crate) fn free_cap(
+    body: &Brep,
+    plan: &Plan,
+    v: VertexId,
+    e: EdgeId,
+) -> Result<Option<Cap>, FaceId> {
+    let Some(c) = plan.corner(v) else {
+        return Ok(None);
+    };
+    if c.kind() != CornerKind::End(EndKind::OnEndFace)
+        || c.others().len() <= 2
+        || c.blended() != [e]
+    {
+        return Ok(None);
     }
-    let [b] = c.blended() else { return None };
-    if *b != e || !corner::plane_round(body, e) {
-        return None;
-    }
+    let supports: Vec<FaceId> = body
+        .edge(e)
+        .map_or_else(Vec::new, |x| x.fins().map(|f| f.face).collect());
+    let Ok(supports) = <[FaceId; 2]>::try_from(supports) else {
+        return Ok(None);
+    };
     // two plane end faces are row BL14h's cut; the free cap takes a two-end-face end only
-    // where an end face is curved (row BL38a)
-    let faces: Vec<FaceId> = body.edge(e)?.fins().map(|f| f.face).collect();
-    let supports: [FaceId; 2] = faces.try_into().ok()?;
-    if let Some((_, ends)) = corner::two_end_faces(body, c.others(), supports) {
-        let planar = |f: FaceId| {
-            body.face(f)
-                .is_some_and(|f| matches!(f.surface(), Surface::Plane(_)))
+    // where an end face is curved (row BL38a), or on one end face's plane (rows PF922, PF963,
+    // PF976); and not where both side edges bend as the round's or meet their end faces
+    // smoothly (the plan's [`crate::Corner::both_sides_same`]): the pin cuts that round by
+    // both end faces, running it on past the vertex (row PF982)
+    if c.both_sides_same() {
+        return Ok(None);
+    }
+    match walls(body, plan, (v, e), c.others(), supports) {
+        Some(Walls::Plane(on)) => {
+            return corner::cap_by(body, plan, v, e, corner::Next::One, corner::CapOn::End(on))
+                .filter(|cap| proved(body, e, cap))
+                .map(Some)
+                .ok_or(on.face);
+        }
+        Some(Walls::Cut) => return Ok(None),
+        None => {}
+    }
+    if !corner::plane_round(body, e) {
+        return Ok(None);
+    }
+    Ok(corner::cap(body, plan, v, e).filter(|cap| proved(body, e, cap)))
+}
+
+/// Whether the round of `e` ends at `v` on one end face's plane ([`end_plane`]): the free cap's
+/// end there, built or refused by that face, whatever the round's section.
+pub(crate) fn on_end_plane(body: &Brep, plan: &Plan, v: VertexId, e: EdgeId) -> bool {
+    let Some(c) = plan.corner(v) else {
+        return false;
+    };
+    let supports: Vec<FaceId> = body
+        .edge(e)
+        .map_or_else(Vec::new, |x| x.fins().map(|f| f.face).collect());
+    c.kind() == CornerKind::End(EndKind::OnEndFace)
+        && c.blended() == [e]
+        && <[FaceId; 2]>::try_from(supports).is_ok_and(|s| {
+            matches!(
+                walls(body, plan, (v, e), c.others(), s),
+                Some(Walls::Plane(_))
+            )
+        })
+}
+
+/// How a round ends at two plane end faces.
+enum Walls {
+    /// On one end face's plane ([`end_plane`]).
+    Plane(EndPlane),
+    /// One edge joins the end faces, and the end is row `BL14h`'s cut by both.
+    Cut,
+}
+
+/// How the round of `e` ends at `v` between two plane end faces; `None` for any other end.
+fn walls(
+    body: &Brep,
+    plan: &Plan,
+    (v, e): (VertexId, EdgeId),
+    others: &[EdgeId],
+    supports: [FaceId; 2],
+) -> Option<Walls> {
+    // three other edges are the common end, and the cheaper ask (row PF976)
+    let two = corner::two_end_faces(body, others, supports);
+    let more = match two {
+        None if others.len() > 3 => corner::end_faces(body, others, supports),
+        _ => None,
+    };
+    let (middle, ends) = two
+        .as_ref()
+        .map(|(x, ends)| (std::slice::from_ref(x), *ends))
+        .or_else(|| more.as_ref().map(|(m, ends)| (m.as_slice(), *ends)))?;
+    let planar = |f: FaceId| {
+        body.face(f)
+            .is_some_and(|f| matches!(f.surface(), Surface::Plane(_)))
+    };
+    if !ends.iter().all(|&f| planar(f)) {
+        return None;
+    }
+    let tol = body.resolution().approx().mm();
+    let straight =
+        supports.iter().all(|&f| planar(f)) && body.edge(e).is_some_and(|g| is_line(g, tol));
+    match straight
+        .then(|| end_plane(body, plan, (v, e), middle, supports, ends))
+        .flatten()
+    {
+        Some(on) => Some(Walls::Plane(on)),
+        None => (middle.len() == 1).then_some(Walls::Cut),
+    }
+}
+
+/// The end face whose plane closes the round of `e` at its end `v`, where two plane end faces
+/// `ends` meet there along the edge `middle`, or with faces between them along the edges
+/// `middle` (row `PF976`), and neither side edge lies along the other's end face (row
+/// `PF922`); `None` where the end is row `BL14h`'s cut by both.
+///
+/// **Where.** `e` meets at `v` a side edge where each support ends on its end face, and the
+/// edges `middle` running from one end face to the other. Both side edges are cliffs (they bend against `e`, by more than the pin's
+/// tangency) or one is and the other bends against `e` by less (row `PF963`), and neither
+/// leaves `v` within the pin's tangency of the plane of the other's end face. There the pin (`finish_nx1_end`) closes the round on one end face and runs the
+/// other support's rail on to that face's plane (`rail_ends_on_end_face`); at every other
+/// such end it ends that rail on its own side edge.
+///
+/// **One cliff.** The cliff's end face. A side that runs on into its end face within the
+/// pin's tangency is smooth to it, and bends as the round does (WR-600): the round is closed
+/// on the end face at the cliff's edge (`make_nx1_corner_topology`), in whatever order the
+/// vertex's edges come. Both sides smooth keep the cut by both.
+///
+/// **Two cliffs.** The face squarer to the round: the larger cosine between `e`'s direction and a
+/// face's normal. That is the measure of the pin's own `squarest_end_face` (the blended
+/// tangent against the normal of the side and middle edges' tangents, which lie in the end
+/// face), though not the pin's choice here: the pin never asks it at such an end and takes
+/// the first of the two in the order of the vertex's edges, so its body depends on that
+/// order (`docs/12-solidcore-bugs.md`). The measure does not: a body and its mirror image
+/// get the same solid.
+///
+/// **A tie** has no squarer face, and is row `BL14h`'s cut by both, which treats the two
+/// alike. Two measures tie where they differ by no more than their rounding. The directions
+/// are differences of points of coordinates up to `c` over edges of length `l` or more, each
+/// point off by half a unit of rounding in each coordinate, so a direction is off by up to
+/// `2 eps c / l`, and by `4 eps` more from its scaling to a unit vector; a normal is off as
+/// the edges it spans are. One measure is a product of two such, off by twice that and
+/// `2 eps` of its sum; the two measures together by less than `32 eps (1 + c / l)`.
+pub(crate) fn end_plane(
+    body: &Brep,
+    plan: &Plan,
+    (v, e): (VertexId, EdgeId),
+    middle: &[EdgeId],
+    supports: [FaceId; 2],
+    ends: [FaceId; 2],
+) -> Option<EndPlane> {
+    let bend = corner::bend_of(plan, e)?;
+    let [s0, s1] = supports;
+    let [f0, f1] = ends;
+    let others = plan.corner(v)?.others();
+    let side = |s: FaceId| {
+        others.iter().copied().find(|&y| {
+            !middle.contains(&y)
+                && body
+                    .edge(y)
+                    .is_some_and(|y| y.fins().any(|fin| fin.face == s))
+        })
+    };
+    let sides = [side(s0)?, side(s1)?];
+    let normals = [outward(body, f0)?, outward(body, f1)?];
+    let mut sharp = [false; 2];
+    for (((s, side), n), sharp) in supports.into_iter().zip(sides).zip(normals).zip(&mut sharp) {
+        let across = corner::into_face(body, s, side, v).ok()?.dot(n);
+        let cliff = match bend {
+            Bend::Convex => across > 0.0,
+            Bend::Concave => across < 0.0,
         };
-        if ends.iter().all(|&f| planar(f)) {
+        let on = outward(body, s)?;
+        *sharp = on.cross(n).length() > corner::PIN_TANGENCY_SIN;
+        if !(cliff && (*sharp || on.dot(n) > 0.0)) {
             return None;
         }
     }
-    let cap = corner::cap(body, plan, v, e)?;
-    proved(body, e, &cap).then_some(cap)
+    let taus = [leaving(body, sides[0], v)?, leaving(body, sides[1], v)?];
+    let leaves = |n: Vec3, tau: Vec3| !(n.dot(tau).abs() > corner::PIN_TANGENCY_SIN);
+    if leaves(normals[0], taus[1]) || leaves(normals[1], taus[0]) {
+        return None;
+    }
+    let out = -leaving(body, e, v)?;
+    let [a, b] = normals.map(|n| n.dot(out));
+    let on_first = match sharp {
+        [true, false] => true,
+        [false, true] => false,
+        [true, true] => squarer(
+            body,
+            &[&[e, sides[0], sides[1]], middle].concat(),
+            [a.abs(), b.abs()],
+        )?,
+        [false, false] => return None,
+    };
+    let (face, n, along) = if on_first {
+        (f0, normals[0], a)
+    } else {
+        (f1, normals[1], b)
+    };
+    Some(EndPlane {
+        face,
+        out: if along < 0.0 { -n } else { n },
+    })
+}
+
+/// Whether the first of two end faces is the squarer by its measure, of `[a, b]`; `None` at a
+/// tie ([`end_plane`]). `edges` are the vertex's.
+fn squarer(body: &Brep, edges: &[EdgeId], [a, b]: [f64; 2]) -> Option<bool> {
+    let mut reach = 0.0_f64;
+    let mut short = f64::INFINITY;
+    for &id in edges {
+        let g = body.edge(id)?;
+        let [p, q] = [g.start().point(), g.end().point()];
+        short = short.min((q - p).length());
+        for c in [p, q] {
+            reach = reach.max(c.x.abs()).max(c.y.abs()).max(c.z.abs());
+        }
+    }
+    let tie = 32.0 * f64::EPSILON * (1.0 + reach / short);
+    ((a - b).abs() > tie).then_some(a > b)
 }
 
 /// Whether `cap`, the end of the round of `e`, is the body's boundary: every spoke that is no
 /// edge clear of its support's other edges, and every face near the cap's triangle proved
 /// clear of it (the module docs).
 fn proved(body: &Brep, e: EdgeId, cap: &Cap) -> bool {
-    triangle(body, e, cap).is_some_and(|tri| clear(body, &tri))
+    triangle(body, e, cap).is_some_and(|tri| clear(body, &tri, cap.on.is_some()))
 }
 
-/// Whether every face whose box meets `tri`'s box is proved clear of it.
-fn clear(body: &Brep, tri: &Triangle) -> bool {
+/// Whether every face whose box meets `tri`'s box is proved clear of it: its surface, or
+/// where `bounded` (a cap on an end face's plane, row `PF922`) the face within its edges too.
+/// The end face not taken stands across the cap there, beyond the vertex, so its plane
+/// crosses the triangle while the face does not.
+fn clear(body: &Brep, tri: &Triangle, bounded: bool) -> bool {
     Extent3d::hull([tri.o, tri.feet[0], tri.feet[1]]).is_some_and(|bx| {
         body.faces_meeting(bx)
-            .all(|f| tri.clear_of(f.surface(), f.uv_box()))
+            .all(|f| tri.clear_of(f.surface(), f.uv_box()) || (bounded && tri.clear_of_face(f, bx)))
     })
 }
 
@@ -108,7 +323,9 @@ fn triangle(body: &Brep, e: EdgeId, cap: &Cap) -> Option<Triangle> {
             if g.id() == e || g.id() == s.next {
                 continue;
             }
-            if g.bounding_box().is_none_or(|b| b.intersect(seg).is_some()) {
+            if g.bounding_box().is_none_or(|b| b.intersect(seg).is_some())
+                && !(cap.on.is_some() && beside(face.surface(), [cap.point, s.foot], g, tol))
+            {
                 return None;
             }
         }
@@ -125,6 +342,33 @@ fn triangle(body: &Brep, e: EdgeId, cap: &Cap) -> Option<Triangle> {
         feet: cap.spokes.map(|s| s.foot),
         tol,
     })
+}
+
+/// Whether line edge `g` of the plane `s` stays farther than `tol` from the segment `seg` in
+/// it: one of the two lies wholly on one side of the other's line.
+fn beside(s: &Surface, seg: [Point3; 2], g: scx_brep::Edge<'_>, tol: f64) -> bool {
+    let (Surface::Plane(p), true) = (s, is_line(g, tol)) else {
+        return false;
+    };
+    let n = Vec3::from(p.frame().z());
+    let other = [g.start().point(), g.end().point()];
+    let off = |[a, b]: [Point3; 2], q: [Point3; 2]| {
+        n.cross(b - a).normalized().is_some_and(|m| {
+            let d = q.map(|x| (x - a).dot(m.as_vec()));
+            d.iter().all(|&x| x > tol) || d.iter().all(|&x| x < -tol)
+        })
+    };
+    off(seg, other) || off(other, seg)
+}
+
+/// Whether `g` is a line edge, or a NURBS one proved within `tol` of a line
+/// ([`crate::flat::line_of`]).
+fn is_line(g: scx_brep::Edge<'_>, tol: f64) -> bool {
+    matches!(
+        g.shape(),
+        scx_brep::EdgeShape::Curve { curve, interval }
+            if crate::flat::line_of(curve, *interval, tol).is_some()
+    )
 }
 
 /// The two free caps where the two rounds of a crowded turn at `v` end apart (row `BL38b`,
@@ -152,14 +396,67 @@ fn triangle(body: &Brep, e: EdgeId, cap: &Cap) -> Option<Triangle> {
 /// pin's corridor): the caps alone do not see a face the round passes wholly over. A sweep
 /// a face reaches, or one not proved either way, refuses it, as the pin's unproven
 /// corridor is not a separated end.
+///
+/// Each cap records the wall it is built into, where it has one ([`wall_across`], rows
+/// `PF993` and `PF1018`).
 pub(crate) fn two_caps(body: &Brep, plan: &Plan, v: VertexId) -> Option<[Cap; 2]> {
-    let (edges, caps) = turn_caps(body, plan, v)?;
-    (apart(body, plan, edges, &caps)
+    let (edges, mut caps) = turn_caps(body, plan, v)?;
+    if !(apart(body, plan, edges, &caps)
         && edges
             .iter()
             .zip(&caps)
             .all(|(&e, c)| sweep(body, e, c) == Sweep::Clear))
-    .then_some(caps)
+    {
+        return None;
+    }
+    let later = usize::from(edges[1] > edges[0]);
+    let walls = [0, 1].map(|i| wall_across(body, &caps, i, i == later));
+    for (cap, wall) in caps.iter_mut().zip(walls) {
+        cap.wall = wall;
+    }
+    Some(caps)
+}
+
+/// The face the cap `caps[i]` of two rounds ending apart is built into (rows `PF993`,
+/// `PF1018`): the face across its spoke the other cap does not share, where that spoke runs
+/// along its edge and the face is a plane flush with the cap; for the earlier round's cap
+/// (`later` false) only where that spoke is a split one. `None` otherwise: the cap stays a
+/// face of its own.
+///
+/// The pin (`blend_corner::separate_ends`, `SeparateEndGroups::build`) blends the two edges
+/// in two passes, the one earlier in the body's edge list first, each by the ordinary
+/// single-edge end. The second round's end has one cliff, so its cap is closed on the
+/// extended surface of the face across it (`finish_nx1_end`): its wall. Where the first
+/// round's free spoke splits its edge, the pin builds that cap into its wall as well: the
+/// triangular opening (`post_foot_blends_at_a_triangular_opening`) and the square one, each
+/// read from its record, at every size short of the rim (2, 3, 4.2, 4.99): both caps in
+/// their walls, the vertex between the walls gone. Where the spoke is the whole rim (5), the
+/// first cap stays a face of its own (16/39/24). (The square opening as the pin's Booleans
+/// leave it, not read back, keeps the first cap apart at 2 and 4.2 too: the same shape, the
+/// other answer, research 88 "PF1018 as built".) scx builds both ends in one pass
+/// ([`two_caps`]); the later round is the larger edge id, as the pin's edge list orders its
+/// passes, whatever order the edges were asked in.
+fn wall_across(body: &Brep, caps: &[Cap; 2], i: usize, later: bool) -> Option<FaceId> {
+    let cap = caps.get(i)?;
+    let other = caps.get(1 - i)?;
+    let Surface::Plane(p) = &cap.plane else {
+        return None;
+    };
+    let n = Vec3::from(p.normal(Point2::new(0.0, 0.0)));
+    let mut free = cap
+        .spokes
+        .iter()
+        .filter(|s| !other.spokes.iter().any(|t| t.next == s.next));
+    let s = free.next()?;
+    if free.next().is_some() || !s.along() || !(later || s.kind == SpokeKind::Split) {
+        return None;
+    }
+    let across = body
+        .edge(s.next)?
+        .fins()
+        .map(|f| f.face)
+        .find(|&f| f != s.face)?;
+    corner::flush_with(body, across, n).then_some(across)
 }
 
 /// Where the two rounds of a crowded turn at `v` would end apart ([`two_caps`]) but for
@@ -499,7 +796,16 @@ fn turn_caps(body: &Brep, plan: &Plan, v: VertexId) -> Option<([EdgeId; 2], [Cap
     if !(corner::plane_round(body, a) && corner::plane_round(body, b)) {
         return None;
     }
-    let caps = [a, b].map(|e| corner::cap_by(body, plan, v, e, corner::Next::InLoop));
+    let caps = [a, b].map(|e| {
+        corner::cap_by(
+            body,
+            plan,
+            v,
+            e,
+            corner::Next::InLoop,
+            corner::CapOn::Square,
+        )
+    });
     let [Some(ca), Some(cb)] = caps else {
         return None;
     };
@@ -533,8 +839,8 @@ fn apart(body: &Brep, plan: &Plan, [a, b]: [EdgeId; 2], [ca, cb]: &[Cap; 2]) -> 
     // each triangle beyond the other cap's plane: the cap's normal points out of its round's
     // side for a concave round, into it for a convex one
     let away = |e: EdgeId| match plan_bend(plan, e) {
-        Some(crate::Bend::Concave) => Some(1.0),
-        Some(crate::Bend::Convex) => Some(-1.0),
+        Some(Bend::Concave) => Some(1.0),
+        Some(Bend::Convex) => Some(-1.0),
         None => None,
     };
     let (Some(out_a), Some(out_b)) = (away(a), away(b)) else {
@@ -543,11 +849,11 @@ fn apart(body: &Brep, plan: &Plan, [a, b]: [EdgeId; 2], [ca, cb]: &[Cap; 2]) -> 
     if !(ta.beyond(&tb, out_b) && tb.beyond(&ta, out_a)) {
         return false;
     }
-    clear(body, &ta) && clear(body, &tb)
+    clear(body, &ta, false) && clear(body, &tb, false)
 }
 
 /// The bend of `e`'s chain in `plan`.
-fn plan_bend(plan: &Plan, e: EdgeId) -> Option<crate::Bend> {
+fn plan_bend(plan: &Plan, e: EdgeId) -> Option<Bend> {
     plan.chains()
         .iter()
         .find(|c| c.chain().links().iter().any(|l| l.edge() == e))
@@ -678,6 +984,78 @@ impl Triangle {
             }
             _ => false,
         }
+    }
+
+    /// Whether the plane face `f` misses the open triangle, in the box `bx`, by its edges
+    /// (row `PF922`): none of them meets the open triangle, so the part of the face's plane
+    /// in it lies wholly in the face or wholly off it, and a point of that part is off it.
+    fn clear_of_face(&self, f: scx_brep::Face<'_>, bx: Extent3d) -> bool {
+        let Surface::Plane(p) = f.surface() else {
+            return false;
+        };
+        let tol = self.tol;
+        let off = f.loops().flat_map(scx_brep::Loop::uses).all(|u| {
+            let g = u.edge();
+            if !is_line(g, tol) {
+                return g.bounding_box().is_some_and(|b| b.intersect(bx).is_none());
+            }
+            // the edge's part within the tolerance of the cap's plane
+            let [a, b] = [g.start().point(), g.end().point()];
+            let [da, db] = [a, b].map(|q| (q - self.o).dot(self.n));
+            if (da > tol && db > tol) || (da < -tol && db < -tol) {
+                return true;
+            }
+            let at = |to: f64| (to - da) / (db - da);
+            let [lo, hi] = if (db - da).abs() > 0.0 {
+                let [i, j] = [at(-tol), at(tol)];
+                [i.min(j).max(0.0), i.max(j).min(1.0)]
+            } else {
+                [0.0, 1.0]
+            };
+            self.apart(&[lo, hi].map(|k| self.flat(a + (b - a) * k)))
+        });
+        if !off {
+            return false;
+        }
+        let m = Vec3::from(p.frame().z());
+        let dir = self.n.cross(m);
+        let len2 = dir.dot(dir);
+        let [_, f0, f1] = self.corners();
+        let inside = if len2 <= ALONG * ALONG {
+            Some([(f0[0] + f1[0]) / 3.0, (f0[1] + f1[1]) / 3.0])
+        } else {
+            let b = (p.frame().origin() - self.o).dot(m);
+            let x0 = dir.cross(self.n) * (b / len2);
+            self.middle_of(self.flat(self.o + x0), [dir.dot(self.u), dir.dot(self.w)])
+        };
+        inside.is_some_and(|[x, y]| {
+            let q = self.o + self.u * x + self.w * y - p.frame().origin();
+            let uv = Point2::new(
+                q.dot(Vec3::from(p.frame().x())),
+                q.dot(Vec3::from(p.frame().y())),
+            );
+            f.contains_uv(uv) == Some(scx_brep::UvSide::Outside)
+        })
+    }
+
+    /// The middle of the part in the triangle of the line through `p` along `d`.
+    fn middle_of(&self, p: [f64; 2], d: [f64; 2]) -> Option<[f64; 2]> {
+        let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+        for (a, b, c) in sides(self.corners()) {
+            let inward = side_of(a, b, c).signum();
+            // the signed distance inward of the side's line: `g0 + k g1` at `p + k d`
+            let g0 = inward * side_of(a, b, p);
+            let g1 = inward * side_of(a, b, [p[0] + d[0], p[1] + d[1]]) - g0;
+            if g1 > 0.0 {
+                lo = lo.max(-g0 / g1);
+            } else if g1 < 0.0 {
+                hi = hi.min(-g0 / g1);
+            } else if !(g0 > 0.0) {
+                return None;
+            }
+        }
+        let k = 0.5 * (lo + hi);
+        (lo < hi && k.is_finite()).then(|| [p[0] + d[0] * k, p[1] + d[1] * k])
     }
 
     /// Whether a cylinder face whose axis is square to the plane misses the open triangle

@@ -38,7 +38,7 @@
 //! a test file's loft), #16457 (an upstream test file's defeature), #23618 (two stacked
 //! twisted lofts whose sections are only in the attachment).
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on the
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on the
 //! fork's `blend-suite` branch).
 
 #![allow(
@@ -1181,15 +1181,8 @@ fn drafted_chamfer_truth(k: f64, h: f64, d: f64, t: f64) -> (f64, f64) {
 const KNOWN: &[Known] = &[
     Known {
         case: "14775-rim-chamfer-over-upright-rounds-shell4.5",
-        cause: "unsupported: offset_local: the shell cannot delete the junction where the rim \
-                chamfer's cones meet the upright rounds (Delete(Junction))",
+        cause: "refused, buildable: offset_local: shell: Local(Refused(Replace(ConePastApex { face: FaceId(17) })))",
         row: "I/14775-rim-chamfer-over-upright-rounds-shell4.5",
-    },
-    Known {
-        case: "core3366-rounded-square-rim-chamfer3-shell2",
-        cause: "unsupported: offset_local: a chamfer wider than the wall over rounded corners; \
-                the shell cannot delete the junction at a cone's end (Delete(Junction))",
-        row: "I/core3366-rounded-square-rim-chamfer3-shell2",
     },
     Known {
         case: "core3366-rounded-square-rim-round3-shell2",
@@ -1205,20 +1198,17 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "20446-tee-chord8-shell1",
-        cause: "unsupported: offset_unsupported_blend: the chord blend on the saddle edge is not \
-                an exact surface the shell offsets (Blend, why NotExact)",
+        cause: "defect: the result: volume: Defect(StepControl { at: Face(FaceId(0)) })",
         row: "I/20446-tee-chord8-shell1",
     },
     Known {
         case: "20446-tee-round4-shell1",
-        cause: "unsupported: offset_local: the offset round's section on the saddle cannot be \
-                certified at the branch's side (Replace(Section, Uncertified))",
+        cause: "defect: the result: volume: Defect(StepControl { at: Face(FaceId(0)) })",
         row: "I/20446-tee-round4-shell1",
     },
     Known {
         case: "24642-tangent-boss-rim-and-foot-round2-shell1.5",
-        cause: "defect: offset_local: where the rim and the foot rounds meet tangent, the shell \
-                reaches a NURBS face its tangency step does not take (Tangency(Unsupported(Nurbs)))",
+        cause: "unsupported: offset_unsupported_blend: shell: Unsupported(Blend { face: FaceId(12), why: Chain })",
         row: "I/24642-tangent-boss-rim-and-foot-round2-shell1.5",
     },
     Known {

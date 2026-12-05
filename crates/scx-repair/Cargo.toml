@@ -14,6 +14,9 @@ publish.workspace = true
 # control points a heal moves and cuts, and whose Approach is the side the rebuild
 # reads a NURBS normal from.
 scx-brep = { path = "../scx-brep" }
+# The gaps an edge is held over and the clearance of its raised tube are the check's
+# (`hold_gaps`, the pin's `heal::bad_gaps`).
+scx-check = { path = "../scx-check" }
 scx-curve = { path = "../scx-curve" }
 # A hole off one plane is filled by scx-make's Coons or n-sided patch (MK11, RP6).
 scx-make = { path = "../scx-make" }
@@ -29,7 +32,6 @@ scx-surface = { path = "../scx-surface" }
 [dev-dependencies]
 # The items are defects scx-check reports; the tests hold each heal to the check.
 scx-boolean = { path = "../scx-boolean" }
-scx-check = { path = "../scx-check" }
 scx-mass = { path = "../scx-mass" }
 scx-testkit = { path = "../scx-testkit", features = ["bodies"] }
 

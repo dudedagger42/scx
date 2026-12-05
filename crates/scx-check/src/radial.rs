@@ -74,6 +74,7 @@ use scx_num::budget::{Budget, Stop};
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::interval::Ivl;
+use scx_num::units::Length;
 use scx_num::vector3d::Vec3;
 use scx_nurbs::Approach;
 use scx_surface::Surface;
@@ -82,6 +83,8 @@ use crate::TIED;
 use crate::error::CheckError;
 use crate::findings::{Finding, Undecided, Why};
 use crate::gaps::Found;
+
+mod sections;
 
 /// The most pieces one edge's certificate is cut into; past it the edge is
 /// [`Why::Exhausted`].
@@ -238,26 +241,6 @@ impl<'a> Edgewise<'a> {
     /// The whole interval.
     pub(crate) fn interval(&self) -> Ivl {
         Ivl::new(self.lo, self.hi)
-    }
-
-    /// Whether the gaps at the middle, none tied, turn once about the edge (always so with
-    /// two fins, whose two gaps are one pair's).
-    pub(crate) fn turns_once(&self) -> bool {
-        if self.pairs.len() < 2 {
-            return true;
-        }
-        let turn: f64 = self
-            .pairs
-            .iter()
-            .map(|p| {
-                if p.theta > 0.0 {
-                    p.theta
-                } else {
-                    p.theta + TAU
-                }
-            })
-            .sum();
-        (0.5 * TAU..1.5 * TAU).contains(&turn)
     }
 
     /// The certificate over the whole interval for the pairs `ask` (indices into
@@ -735,6 +718,7 @@ impl Leaves {
 /// what is left of `budget` as the gaps do (74 R6).
 pub(crate) fn run(body: &Brep, budget: &mut Budget, stop: &Stop) -> Result<Found, CheckError> {
     let zone = body.resolution().zone().mm();
+    let contact = body.resolution().contact();
     let mut out = Found {
         list: Vec::new(),
         undecided: Vec::new(),
@@ -748,15 +732,29 @@ pub(crate) fn run(body: &Brep, budget: &mut Budget, stop: &Stop) -> Result<Found
         stop.check().map_err(|_| CheckError::Cancelled)?;
         let share = budget.remaining() / (n - i) as u64;
         let mut sub = Budget::new(share);
-        one(edge, zone, &mut sub, &mut out);
+        one(edge, zone, contact, &mut sub, &mut out);
         // A share is at most what is left, so this charge fits.
         let _ = budget.charge(sub.used().min(share));
     }
     Ok(out)
 }
 
-/// One edge's order into `out`.
-fn one(edge: Edge<'_>, zone: f64, budget: &mut Budget, out: &mut Found) {
+/// Whether the angles of an edge's consecutive pairs, none tied, turn once about it
+/// (always so with one pair, the two gaps of a two-fin edge).
+fn turns_once(thetas: &[f64]) -> bool {
+    if thetas.len() < 2 {
+        return true;
+    }
+    let turn: f64 = thetas
+        .iter()
+        .map(|&t| if t > 0.0 { t } else { t + TAU })
+        .sum();
+    (0.5 * TAU..1.5 * TAU).contains(&turn)
+}
+
+/// One edge's order into `out`; `contact` is the body's contact tolerance, which a tie is
+/// read past ([`sections`]).
+fn one(edge: Edge<'_>, zone: f64, contact: Length, budget: &mut Budget, out: &mut Found) {
     let id = edge.id();
     let Some(w) = Edgewise::new(edge, zone) else {
         let at = match edge.shape() {
@@ -771,18 +769,25 @@ fn one(edge: Edge<'_>, zone: f64, budget: &mut Budget, out: &mut Found) {
         return;
     };
     let two = w.pairs().len() == 1;
-    if w.pairs().iter().any(|p| p.tied()) {
-        // A two-fin fold is the contact classifier's; a tie among more fins is not decided.
-        if !two {
+    let thetas: Vec<f64> = if w.pairs().iter().any(|p| p.tied()) {
+        // A two-fin fold is the contact classifier's; a tie among more fins is read past
+        // the tangent faces' band where their sections allow, else not decided.
+        if two {
+            return;
+        }
+        let Some(read) = sections::tie_angles(&w, edge, zone, contact) else {
             out.undecided.push(Undecided::RadialOrder {
                 edge: id,
                 at: w.interval(),
                 why: Why::Tangent,
             });
-        }
-        return;
-    }
-    if !w.turns_once() {
+            return;
+        };
+        read
+    } else {
+        w.pairs().iter().map(|p| p.theta).collect()
+    };
+    if !turns_once(&thetas) {
         let s = 0.5 * (w.lo + w.hi);
         out.list.push(Finding::RadialOrder {
             edge: id,
@@ -791,7 +796,11 @@ fn one(edge: Edge<'_>, zone: f64, budget: &mut Budget, out: &mut Found) {
         });
         return;
     }
-    let ask: Vec<usize> = (0..w.pairs().len()).collect();
+    // A tied pair's order, read past the band, holds along the whole line edge: its faces'
+    // sections are the same at every point of it. The others are certified.
+    let ask: Vec<usize> = (0..w.pairs().len())
+        .filter(|&k| w.pairs().get(k).is_some_and(|p| !p.tied()))
+        .collect();
     match w.certify(&ask, budget) {
         Verdict::Kept => {}
         Verdict::Swapped { fins, at } => out.list.push(Finding::RadialOrder {

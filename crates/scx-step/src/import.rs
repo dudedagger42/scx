@@ -41,8 +41,6 @@ pub enum Waits {
     Extrusion,
     /// An `OFFSET_SURFACE` face (SP6).
     OffsetSurface,
-    /// A `DEGENERATE_TOROIDAL_SURFACE` face.
-    DegenerateTorus,
     /// A `RECTANGULAR_TRIMMED_SURFACE` face.
     TrimmedSurface,
     /// A surface kind not listed here.
@@ -71,7 +69,6 @@ impl Waits {
             Self::Revolution => "step_waits_revolution",
             Self::Extrusion => "step_waits_extrusion",
             Self::OffsetSurface => "step_waits_offset_surface",
-            Self::DegenerateTorus => "step_waits_degenerate_torus",
             Self::TrimmedSurface => "step_waits_trimmed_surface",
             Self::OtherSurface => "step_waits_other_surface",
             Self::Seamless => "step_waits_seamless",
@@ -139,6 +136,15 @@ pub enum BuildError {
         /// Why.
         cause: GapError,
     },
+    /// An edge of a spline face that runs past the patch's end farther than the patch is
+    /// continued (5% of its end span, the pin's `MAX_EXTENSION`): the pin's record refuses
+    /// its pcurve there, outside the surface's natural domain.
+    PastPatch {
+        /// The face.
+        face: u64,
+        /// The edge.
+        edge: u64,
+    },
     /// A face whose loops the exact pcurve writer cannot place.
     Pcurve {
         /// The face.
@@ -190,7 +196,8 @@ impl BuildError {
             Self::Degenerate { .. }
             | Self::NotOrientable { .. }
             | Self::Flat { .. }
-            | Self::Unfinished(_) => ErrorKind::Refused,
+            | Self::Unfinished(_)
+            | Self::PastPatch { .. } => ErrorKind::Refused,
             Self::Undecided { .. } => ErrorKind::Exhausted,
             Self::Gap { cause, .. } => cause.kind(),
             Self::Pcurve { cause, .. } => cause.kind(),
@@ -210,6 +217,7 @@ impl BuildError {
             Self::Geometry { .. } => "step_bad_geometry",
             Self::Degenerate { .. } => "step_degenerate_edge",
             Self::Undecided { .. } => "step_gap_undecided",
+            Self::PastPatch { .. } => "step_edge_past_patch",
             Self::Gap { cause, .. } => cause.name(),
             Self::Pcurve { cause, .. } => cause.name(),
             Self::NotOrientable { .. } => "step_not_orientable",
@@ -249,6 +257,10 @@ impl fmt::Display for BuildError {
                 reached.upper()
             ),
             Self::Gap { entity, cause } => write!(f, "the gap of #{entity}: {cause}"),
+            Self::PastPatch { face, edge } => write!(
+                f,
+                "edge #{edge} runs past the spline patch of face #{face} farther than it is continued"
+            ),
             Self::Pcurve { face, cause } => write!(f, "face #{face}: {cause}"),
             Self::NotOrientable { shell } => write!(f, "shell #{shell} is not orientable"),
             Self::Flat { shell } => write!(f, "shell #{shell} bounds no volume"),
@@ -296,6 +308,19 @@ pub enum Note {
     TurnedShell {
         /// The shell.
         shell: u64,
+    },
+    /// Loops of the face that touch at one vertex, written as bounds of their own, are one
+    /// loop through the vertex twice (ISO 10303-42's form of such a face, and the kernel's).
+    LoopsJoined {
+        /// The face.
+        face: u64,
+    },
+    /// The face's spline patch ended a little short of its edges: it is continued past its
+    /// knot range by its end pieces' own polynomials (the same surface on the old range) to
+    /// put them on it.
+    PatchContinued {
+        /// The face.
+        face: u64,
     },
     /// The face's surface was written as another kind and is built as the quadric it is
     /// within the body's allowance ([`Built::recognized`] holds the surface).

@@ -19,18 +19,22 @@
     clippy::panic
 )]
 
-use scx_blend::{BlendAsk, Blended, Chamfer, InsertError, Size, blend};
+use std::sync::Arc;
+
+use scx_blend::{BlendAsk, Blended, Chamfer, GeomError, InsertError, Size, blend};
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings, WarningKind, sampled_warnings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape, FaceId, UseGeom};
 use scx_check::{Class, Contacts, Scope};
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
-use scx_num::cert::{Basis, Owed, Recorded};
+use scx_num::cert::{Basis, Cert, Claim, Owed, Recorded};
+use scx_num::extent2d::Extent2d;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::Point3;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_surface::Surface;
 use scx_surface::blend::Section;
 use scx_testkit::bodies::made::{self, Region, Segment, Span};
 use scx_testkit::relations::{Map, agree, maps, measure, moved};
@@ -138,6 +142,92 @@ fn the_peg_s_front_edge_and_concave_arc_rounded_together_at_r5_roll_over_at_the_
     rolls_over_at_the_cusp(5.0, 9305.429136);
 }
 
+/// The peg's front edge rounded, then its concave arc with the first round's end arc, each
+/// step its own ask: the second round's tangent chain runs on down the first round's end.
+/// The pin's `fork_9bebf34_tangent_end_cases`, its two front-first cases.
+///
+/// The volumes are those of the shape itself, integrated apart from any kernel: the peg less
+/// the front round's cut outside the cylinder, with the fill under the ball rolled along
+/// the arc summed in columns (steady to 3e-7 between 60 and 160 nodes a side).
+///
+/// The round down the end arc is one face: where the arc's edge hands over to the end arc's the
+/// links meet at the crossing's section, as the pin's join (88, "PF1017 as built"); before,
+/// the roll-on's piece was a face of its own (research 80 `BL47b`). It is no sliver.
+#[test]
+fn the_peg_s_front_edge_rounded_then_its_concave_arc_runs_on_down_the_first_round_s_end() {
+    for (front, concave, end, want) in [
+        (1.5, 3.0, Point3::new(37.6, 0.4, 9.47), 9_432.862_229_5),
+        (2.0, 2.0, Point3::new(37.3, 0.5, 9.3), 9_399.383_265_9),
+    ] {
+        let body = peg();
+        let round = |x: &Brep, edges: Vec<EdgeId>, r: f64| {
+            let ask = BlendAsk {
+                edges,
+                size: Size::Radius(mm(r)),
+                section: Section::Circle,
+            };
+            run(x, &[ask])
+                .map(|o| o.done.body)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let edge = edge_at(&body, Point3::new(20.0, 0.0, 10.0));
+        let one = round(&body, vec![edge], front).unwrap();
+        let chain = [Point3::new(32.3, 10.0, 10.0), end].map(|p| edge_near(&one, p));
+        let b = &round(&one, chain.to_vec(), concave).unwrap();
+        let v = vol(b);
+        assert!((v - want).abs() < 1e-5, "r{front}, r{concave}: {v}");
+        let here = measure(b).unwrap_or_else(|e| panic!("r{front}, r{concave}: {e}"));
+        for map in maps() {
+            let there = round(
+                &moved(&one, &map).unwrap(),
+                chain.to_vec(),
+                map.length(concave),
+            )
+            .and_then(|b| measure(&b))
+            .and_then(|m| agree(&here.mapped(&map), &m, map.rounding(&here), true));
+            assert_eq!(there, Ok(()), "r{front}, r{concave} {}", map.name);
+        }
+        let net: Vec<f64> = b
+            .faces()
+            .filter(|f| matches!(f.surface(), Surface::Procedural(_)))
+            .map(area)
+            .collect();
+        assert_eq!((b.faces().len(), b.edges().len(), net.len()), (10, 23, 1));
+        assert!(net.iter().all(|a| *a > front * concave), "{net:?}");
+        // the end arc is exact here, so is the rib (a recorded body's, fitted, owes
+        // `RibTangentEnd`)
+        let owed = sampled_warnings(b);
+        assert!(owed.is_empty(), "r{front}, r{concave}: {owed:?}");
+    }
+}
+
+fn area(f: scx_brep::Face<'_>) -> f64 {
+    scx_mass::face_area(
+        f,
+        RelAccuracy::new(1e-8).unwrap(),
+        &mut Scratch::new(),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap()
+    .value
+}
+
+/// The edge whose curve passes nearest `at` at its middle, within a millimetre.
+fn edge_near(body: &Brep, at: Point3) -> EdgeId {
+    body.edges()
+        .filter_map(|e| match e.shape() {
+            EdgeShape::Curve { curve, interval } => {
+                Some(((curve.point(interval.mid()) - at).length(), e.id()))
+            }
+            EdgeShape::Collapsed => None,
+        })
+        .filter(|(d, _)| *d < 1.0)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap()
+        .1
+}
+
 fn vol(b: &Brep) -> f64 {
     volume(
         b,
@@ -223,12 +313,18 @@ fn the_peg_s_front_edge_and_concave_arc_in_one_chamfer_are_the_edges_chamfered_o
 
 /// The body's largest distance between an edge's curve and one of its pcurves on its
 /// surface, at one parameter, less the edge's record (row `PF841`): at 4097 stations an edge,
-/// and how many sampled edges it read.
+/// and how many edges it read, Sampled or marched from a tangent end and certified on both
+/// surfaces.
 fn past_record(b: &Brep) -> (f64, usize) {
-    let (mut worst, mut sampled) = (f64::NEG_INFINITY, 0);
+    let (mut worst, mut marched) = (f64::NEG_INFINITY, 0);
     for e in b.edges() {
         let Some(Recorded {
-            basis: Basis::Sampled { .. },
+            basis:
+                Basis::Sampled { .. }
+                | Basis::Certified(Cert {
+                    claim: Claim::CurveOnSurfaces,
+                    ..
+                }),
             acc,
         }) = e.accuracy()
         else {
@@ -237,7 +333,7 @@ fn past_record(b: &Brep) -> (f64, usize) {
         let EdgeShape::Curve { curve, interval } = e.shape() else {
             continue;
         };
-        sampled += 1;
+        marched += 1;
         for u in e.uses() {
             let UseGeom::Pcurve { curve: on, .. } = u.geom() else {
                 continue;
@@ -249,39 +345,47 @@ fn past_record(b: &Brep) -> (f64, usize) {
             }
         }
     }
-    (worst, sampled)
+    (worst, marched)
 }
 
 /// The concave arc rounded alone (row `PF841`; the fix is row `PF791`'s): the round fades out
-/// at the cusp on each side of the bar, so it ends in two ribs marched from a tangent end
-/// across its torus. A rib's curve runs evenly along its chords and the torus's parameters
-/// do not, so pcurves straight between the stations lay up to 2.1e-5 mm off the curve, past
-/// the edge's record and the checker's 1e-5. The bodies pass the check, in place and turned,
-/// mirrored and scaled, and no pcurve is further from its curve than the edge records.
+/// at the cusp on each side of the bar, so it ends in two ribs from a tangent end. On the
+/// cylinder's peg the bar's sides touch the round's torus on its inner equator, and the ribs
+/// are exact arcs of that section (row `PF895`). On the cone's they are marched: a rib's curve
+/// runs evenly along its chords and its supports' parameters do not, so pcurves straight
+/// between the stations lie off the curve by more than the edge's record. The bodies pass the
+/// check, in place and turned, mirrored and scaled, and no pcurve is further from its curve
+/// than the edge records.
 #[test]
-fn the_peg_s_concave_arc_rounded_alone_ends_in_ribs_their_pcurves_follow() {
-    let body = peg();
-    let arc = edge_at(&body, Point3::new(32.0, 8.0, 10.0));
-    for r in [2.0, 3.0] {
-        let round = |x: &Brep, map: &Map| {
-            let ask = BlendAsk {
-                edges: vec![arc],
-                size: Size::Radius(mm(map.length(r))),
-                section: Section::Circle,
+fn a_peg_s_concave_arc_rounded_alone_ends_in_ribs_their_pcurves_follow() {
+    let cylinder = (peg(), 32.0, [2.0, 3.0], 0);
+    let cone = turned_peg(Wall::Line, [10.0, 9.0], [8.0, 20.0]);
+    for (body, x, radii, marched) in [cylinder, (cone, 31.0, [1.0, 2.0], 2)] {
+        let arc = edge_at(&body, Point3::new(x, 8.0, 10.0));
+        for r in radii {
+            let round = |x: &Brep, map: &Map| {
+                let ask = BlendAsk {
+                    edges: vec![arc],
+                    size: Size::Radius(mm(map.length(r))),
+                    section: Section::Circle,
+                };
+                run(x, &[ask])
+                    .map(|o| o.done.body)
+                    .map_err(|e| format!("{e:?}"))
             };
-            run(x, &[ask])
-                .map(|o| o.done.body)
-                .map_err(|e| format!("{e:?}"))
-        };
-        let out = round(&body, &Map::IDENTITY).unwrap();
-        let (past, sampled) = past_record(&out);
-        assert!(sampled == 2 && past <= 1e-12, "r{r}: {past:e} of {sampled}");
-        let here = measure(&out).unwrap_or_else(|e| panic!("r{r}: {e}"));
-        for map in maps() {
-            let there = round(&moved(&body, &map).unwrap(), &map)
-                .and_then(|b| measure(&b))
-                .and_then(|m| agree(&here.mapped(&map), &m, map.rounding(&here), true));
-            assert_eq!(there, Ok(()), "r{r} {}", map.name);
+            let out = round(&body, &Map::IDENTITY).unwrap();
+            let (past, ribs) = past_record(&out);
+            assert!(
+                ribs == marched && past <= 1e-12,
+                "x{x} r{r}: {past:e} of {ribs}"
+            );
+            let here = measure(&out).unwrap_or_else(|e| panic!("x{x} r{r}: {e}"));
+            for map in maps() {
+                let there = round(&moved(&body, &map).unwrap(), &map)
+                    .and_then(|b| measure(&b))
+                    .and_then(|m| agree(&here.mapped(&map), &m, map.rounding(&here), true));
+                assert_eq!(there, Ok(()), "x{x} r{r} {}", map.name);
+            }
         }
     }
 }
@@ -307,4 +411,236 @@ fn a_refused_cusp_says_why_its_roll_over_was() {
         )),
         "{said}"
     );
+}
+
+/// How the end face of [`turned_peg`] stands over its height.
+#[derive(Debug, Clone, Copy)]
+enum Wall {
+    /// The straight line: a cone.
+    Line,
+    /// The arc about `(rho, z)`: a sphere with `rho = 0`, a torus otherwise.
+    Arc([f64; 2]),
+}
+
+/// The peg with a wall of any form: the half-section from `(foot, 0)` through `(waist, 10)` to
+/// the top `(head, top)`, turned about the vertical axis at `(40, 8)`, and the same section up
+/// to `z = 10` drawn along `x` from 0 to that axis. The bar's sides are tangent to the turned
+/// wall along its half-sections at `x = 40`, so the bar's top closes to a cusp there at either
+/// side.
+///
+/// A Boolean of a torus and a cylinder tangent along an arc is refused, so the wall's faces,
+/// the bar's sides and the two planes of a cone's peg (whose rims are the same circles and
+/// lines) are stitched.
+fn turned_peg(wall: Wall, [foot, waist]: [f64; 2], [head, top]: [f64; 2]) -> Brep {
+    let doc = Document::default();
+    let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let side = |s: f64, a: [f64; 2], b: [f64; 2]| {
+        let (a, b) = (q(s * a[0], a[1]), q(s * b[0], b[1]));
+        match wall {
+            Wall::Line => Segment::line(a, b),
+            Wall::Arc([rho, z]) => {
+                let sense = if s > 0.0 {
+                    Sense::Forward
+                } else {
+                    Sense::Reversed
+                };
+                Segment::arc(q(s * rho, z), a, b, sense)
+            }
+        }
+    };
+    let region = |segs| Region::new(segs, vec![], doc.resolution()).unwrap();
+    // the section's plane: x across (the world's y), y up
+    let across = |x: f64| {
+        Frame::from_axes(
+            Point3::new(x, 8.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap()
+    };
+    let half = region(vec![
+        Segment::line(q(0.0, 0.0), q(foot, 0.0)),
+        side(1.0, [foot, 0.0], [head, top]),
+        Segment::line(q(head, top), q(0.0, top)),
+        Segment::line(q(0.0, top), q(0.0, 0.0)),
+    ]);
+    let post = scx_make::revolve(&half, &across(40.0), scx_make::Turn::Full, &mut cx)
+        .unwrap()
+        .body;
+    let whole = region(vec![
+        Segment::line(q(-foot, 0.0), q(foot, 0.0)),
+        side(1.0, [foot, 0.0], [waist, 10.0]),
+        Segment::line(q(waist, 10.0), q(-waist, 10.0)),
+        side(-1.0, [foot, 0.0], [waist, 10.0]).reversed(),
+    ]);
+    let span = scx_make::Span::new(mm(0.0), mm(40.0));
+    let bar = scx_make::extrude(&whole, &across(0.0), span, &mut cx)
+        .unwrap()
+        .body;
+    if matches!(wall, Wall::Line) {
+        return boolean(&bar, &post, BooleanOp::Union, &mut cx)
+            .unwrap()
+            .body;
+    }
+    // the planes of the cone's peg on the same rims, the bar's sides and the post off the bar
+    let cone = turned_peg(Wall::Line, [foot, waist], [2.0 * waist - foot, 20.0]);
+    let at = |x: f64, y: f64, z: f64| {
+        Frame::new(
+            Point3::new(x, y, z),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+    };
+    let room = scx_make::block(
+        &at(-40.0, -40.0, -30.0).unwrap(),
+        [80.0, 96.0, 40.0].map(mm),
+        &mut cx,
+    )
+    .unwrap()
+    .body;
+    let post = boolean(&post, &room, BooleanOp::Subtract, &mut cx)
+        .unwrap()
+        .body;
+    let mut keep = |b: &Brep, wanted: &dyn Fn(Option<(Point3, Vec3)>) -> bool| {
+        let gone: Vec<_> = b
+            .faces()
+            .filter(|f| {
+                !wanted(match f.surface() {
+                    Surface::Plane(p) => Some((p.frame().origin(), p.frame().z().as_vec())),
+                    _ => None,
+                })
+            })
+            .map(scx_brep::Face::id)
+            .collect();
+        scx_local::remove_faces(b, &gone, &mut cx)
+            .unwrap()
+            .done
+            .body
+    };
+    let level = |z: &'static [f64]| {
+        move |p: Option<(Point3, Vec3)>| {
+            p.is_some_and(|(o, n)| n.z.abs() > 0.5 && z.iter().any(|z| (o.z - z).abs() < 1e-9))
+        }
+    };
+    let planes = keep(&cone, &level(&[0.0, 10.0]));
+    let wall = keep(&post, &|p| p.is_none_or(|(o, _)| (o.z - top).abs() < 1e-9));
+    let sides = keep(&bar, &|p| {
+        p.is_none_or(|(o, n)| n.x.abs() > 0.5 && o.x.abs() < 1e-9)
+    });
+    scx_stitch::stitch(&[&wall, &sides, &planes], scx_stitch::Want::Solid, &mut cx)
+        .unwrap()
+        .done
+        .body
+}
+
+/// The front edge and the arc of a [`turned_peg`] in one round of radius 1.
+fn turned_peg_rounded(wall: Wall, ends: [[f64; 2]; 2]) -> Result<Blended, InsertError> {
+    let body = turned_peg(wall, ends[0], ends[1]);
+    let w = ends[0][1];
+    let ask = BlendAsk {
+        edges: vec![
+            edge_at(&body, Point3::new(20.0, 8.0 - w, 10.0)),
+            edge_at(&body, Point3::new(40.0 - w, 8.0, 10.0)),
+        ],
+        size: Size::Radius(mm(1.0)),
+        section: Section::Circle,
+    };
+    run(&body, &[ask])
+}
+
+/// A cusp on a sphere or a torus is not rolled over, as the pin's is not: the seam between the
+/// two rounds' other faces must be straight (its `classify_mixed`), and neither face holds a
+/// line.
+#[test]
+fn a_cusp_whose_seam_is_not_straight_is_not_rolled_over() {
+    let sphere = (
+        Wall::Arc([0.0, 4.0]),
+        [[128f64.sqrt(), 108f64.sqrt()], [23f64.sqrt(), 15.0]],
+    );
+    let torus = (
+        Wall::Arc([10.0, 6.0]),
+        [
+            [10.0 + 45f64.sqrt(), 10.0 + 65f64.sqrt()],
+            [10.0 + 17f64.sqrt(), 14.0],
+        ],
+    );
+    for (wall, ends) in [sphere, torus] {
+        let refused = turned_peg_rounded(wall, ends);
+        assert!(
+            matches!(refused, Err(InsertError::RailsCross { rolled: None, .. })),
+            "{refused:?}"
+        );
+    }
+}
+
+/// On a cone the cusp rolls over: the wall's own seam ends at the cusp, and is turned away
+/// first (row `PF915`). The volume is from neither kernel: the cone and the bar in closed form,
+/// less the front round's strip outside the cone, plus the concave round's section turned about
+/// the axis and cut at the bar's back side, and the concave ball's fill over the front round by
+/// its centre's path. It is good to 1e-7, and the same rule on the cylinder's peg gives the
+/// volumes above at r 2 and 5.
+#[test]
+fn the_cone_s_peg_rolls_over_at_the_cusp() {
+    let out = turned_peg_rounded(Wall::Line, [[10.0, 9.0], [8.0, 20.0]]).unwrap();
+    let got = measure(&out.done.body).unwrap();
+    assert!((got.volume - 11288.786414).abs() < 1e-5, "{got:?}");
+    assert!(sampled_warnings(&out.done.body).iter().all(|w| w.kind
+        == WarningKind::Sampled {
+            owed: Owed::RibTangentEnd
+        }));
+}
+
+/// The peg with its cylinder as its NURBS image.
+fn net_peg() -> Brep {
+    let body = peg();
+    let face = body
+        .faces()
+        .find(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .unwrap();
+    // a whole turn, to the rounding of its ends
+    let b = face.uv_box().unwrap();
+    let turn = face.surface().domain().u.period().unwrap();
+    let over = Extent2d::from_bounds(
+        b.min().x.max(0.0),
+        b.min().y,
+        b.max().x.min(turn),
+        b.max().y,
+    )
+    .unwrap();
+    let image = face.surface().to_nurbs(&over).unwrap();
+    let id = face.id();
+    let mut draft = body.clone().into_draft();
+    draft.face_mut(id).unwrap().surface = Surface::Nurbs(Arc::new(image));
+    draft
+        .finish(&Document::default())
+        .map_err(|u| u.cause)
+        .unwrap()
+        .0
+}
+
+/// A cusp on a net is tried too, and refused: the rib of a tangent end on one is not traced.
+#[test]
+fn a_cusp_on_a_net_s_refusal_names_its_rib() {
+    let body = net_peg();
+    for r in [1.0, 2.0] {
+        let asks = asks_of(&body, &Size::Radius(mm(r)), Section::Circle);
+        let refused = run(&body, &asks);
+        let Err(InsertError::RailsCross {
+            rolled: Some(why), ..
+        }) = &refused
+        else {
+            panic!("{refused:?}");
+        };
+        assert!(
+            matches!(
+                **why,
+                InsertError::Geom {
+                    cause: GeomError::RibTrace { .. },
+                    ..
+                }
+            ),
+            "{why:?}"
+        );
+    }
 }

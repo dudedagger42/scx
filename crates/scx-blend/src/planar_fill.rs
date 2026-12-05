@@ -32,7 +32,9 @@
 //! the convexity ([`saddle`]); else the corner is refused.
 //!
 //! **Degrees.** `F` has the least degree from 5 to 9 whose conditions can be met and whose
-//! patches' control nets do not turn back (the body check's own test, [`net_turns_back`]).
+//! patches' control nets do not turn back (the body check's own test, [`net_turns_back`]),
+//! and that has the shape the caller asks where one does: at a corner of one convexity, bent
+//! one way ([`certify`]); where no degree is, the least that builds.
 
 use scx_algo::bernstein::{Bernstein2, Bernstein3};
 use scx_num::budget::{Budget, Stop};
@@ -50,7 +52,14 @@ use scx_make::PatchError;
 
 use crate::fill::{FillError, defect};
 
+pub(crate) mod affine;
+pub(crate) mod certify;
+// its parts, which the curved graph fill (next slice) puts together
+#[cfg_attr(not(test), allow(dead_code, unused_imports))]
+pub(crate) mod curved;
+pub(crate) mod graph;
 mod saddle;
+pub(crate) mod sector;
 mod sheet;
 
 pub(crate) use saddle::clear_of_faces;
@@ -87,6 +96,23 @@ pub enum PlanarFillRefusal {
     /// The fill is not proved inside its faces, or off the kept part of one between a convex
     /// and a concave round.
     ReachesFace,
+    /// The faces' planes meet in no one point.
+    NoCommonPoint,
+    /// The corner's rounds are of both convexities.
+    MixedConvexity,
+    /// Two rounds' rails on a face run parallel.
+    RailsParallel,
+    /// Two rounds' rails on a face cross behind their ends.
+    RailsCrossBehind,
+    /// The fill's base points coincide.
+    BasePointsCoincide,
+    /// Two sides of the fill's base polygon run parallel at a corner.
+    BaseSidesParallel,
+    /// No graph fill up to degree 9 is certified to bend one way.
+    NotCertified,
+    /// A round's end section is off the faces it runs between (the pin's "a round does not
+    /// meet its faces at its end").
+    RoundOffFaces,
 }
 
 impl PlanarFillRefusal {
@@ -99,6 +125,14 @@ impl PlanarFillRefusal {
             Self::MayFold => "setback_fill_may_fold",
             Self::MissesInterior => "setback_fill_misses_interior",
             Self::ReachesFace => "setback_fill_reaches_face",
+            Self::NoCommonPoint => "setback_fill_no_common_point",
+            Self::MixedConvexity => "setback_fill_mixed_convexity",
+            Self::RailsParallel => "setback_fill_rails_parallel",
+            Self::RailsCrossBehind => "setback_fill_rails_cross_behind",
+            Self::BasePointsCoincide => "setback_fill_base_points_coincide",
+            Self::BaseSidesParallel => "setback_fill_base_sides_parallel",
+            Self::NotCertified => "setback_fill_not_certified",
+            Self::RoundOffFaces => "setback_fill_round_off_faces",
         }
     }
 }
@@ -117,6 +151,16 @@ impl core::fmt::Display for PlanarFillRefusal {
             }
             Self::MissesInterior => "a setback patch does not meet the interior",
             Self::ReachesFace => "the fill is not proved off the faces it must keep clear of",
+            Self::NoCommonPoint => "the faces' planes meet in no one point",
+            Self::MixedConvexity => "the corner's rounds are of both convexities",
+            Self::RailsParallel => "two rounds' rails on a face run parallel",
+            Self::RailsCrossBehind => "two rounds' rails on a face cross behind their ends",
+            Self::BasePointsCoincide => "the fill's base points coincide",
+            Self::BaseSidesParallel => {
+                "two sides of the fill's base polygon run parallel at a corner"
+            }
+            Self::NotCertified => "no graph fill up to degree 9 is certified to bend one way",
+            Self::RoundOffFaces => "a round's end section is off the faces it runs between",
         })
     }
 }
@@ -208,7 +252,13 @@ pub(crate) struct PlanarFill {
     /// The interior map's degree.
     #[cfg_attr(not(test), allow(dead_code))] // read by the tests
     pub degree: usize,
+    /// Whether the nets have the shape the corner asked for; where no degree has it, the first
+    /// that builds is taken without it.
+    pub shaped: bool,
 }
+
+/// Whether a degree's nets have the shape a corner asks, within the work ([`planar_fill`]).
+pub(crate) type Shape<'a> = dyn FnMut(&[HomNet], &mut Work<'_>) -> Result<bool, FillError> + 'a;
 
 /// The limits a fill works within.
 pub(crate) struct Work<'a> {
@@ -231,18 +281,21 @@ pub(crate) fn algebra(_: scx_num::NumError) -> FillError {
 }
 
 /// The order-2 fill of the rounds and planes of `sides`, in their cycle (module docs), within
-/// `tolerance`. `shape` says whether a degree's nets have the shape the corner asks; where not,
-/// the next degree is tried. Each degree is one unit of `work`.
+/// `tolerance`. `shape` says whether a degree's nets have the shape the corner asks, within
+/// `work`: the least
+/// degree that builds and has it is taken; where none up to 9 has it, the least that builds,
+/// [`PlanarFill::shaped`] false (the pin's degree preference, `fill_hole_with` with its
+/// certificate and then without it, #13775, in one pass). Each degree is one unit of `work`.
 ///
 /// # Errors
 ///
-/// [`FillError::Planar`] where no map is found, or one is that may fold; [`FillError::Patch`]
-/// for the limits, and a defect for fewer than three sides or a section that does not meet its
-/// planes to order 2.
+/// [`FillError::Planar`] where no map is found, or one is that may fold before any degree has
+/// built; [`FillError::Patch`] for the limits, and a defect for fewer than three sides or a
+/// section that does not meet its planes to order 2.
 pub(crate) fn planar_fill(
     sides: &[FillSide],
     tolerance: f64,
-    shape: &mut dyn FnMut(&[HomNet]) -> Result<bool, FillError>,
+    shape: &mut Shape<'_>,
     work: &mut Work<'_>,
 ) -> Result<PlanarFill, FillError> {
     if sides.len() < 3 {
@@ -251,37 +304,45 @@ pub(crate) fn planar_fill(
     let rows = round_rows(sides, tolerance)?;
     let ngon = Polygon::new(sides.len());
     let mut turned_back = false;
+    // the least degree that built without the shape asked
+    let mut built: Option<PlanarFill> = None;
     for degree in ACROSS..=MOST {
         work.unit()?;
         let maps = maps(&rows, &ngon, degree)?;
         let Some(nets) = fair(sides, &maps, tolerance)? else {
             continue;
         };
+        // a degree past one that built is tried only for its shape: a refusal of its own
+        // leaves the one that built
+        let refused = |why| built.clone().ok_or(FillError::Planar(why));
         if !saddle::faces_one_way(sides, &nets, work)? {
-            return Err(FillError::Planar(PlanarFillRefusal::MayFold));
+            return refused(PlanarFillRefusal::MayFold);
         }
         let (setbacks, interior) = nets.split_at(sides.len());
         for (patch, part) in setbacks.iter().zip(interior) {
             let gap = patch.first(1.0, 0.25)?.0 - part.first(1.0, 0.5)?.0;
             if !above(tolerance, gap.length()) {
-                return Err(FillError::Planar(PlanarFillRefusal::MissesInterior));
+                return refused(PlanarFillRefusal::MissesInterior);
             }
-        }
-        if !shape(&nets)? {
-            continue;
         }
         let surfaces: Vec<_> = nets.iter().map(HomNet::surface).collect::<Result<_, _>>()?;
         if surfaces.iter().any(net_turns_back) {
             turned_back = true;
             continue;
         }
-        return Ok(PlanarFill {
+        let shaped = shape(&nets, work)?;
+        let fill = PlanarFill {
             nets,
             surfaces,
             degree,
-        });
+            shaped,
+        };
+        if shaped {
+            return Ok(fill);
+        }
+        built.get_or_insert(fill);
     }
-    Err(FillError::Planar(if turned_back {
+    built.ok_or(FillError::Planar(if turned_back {
         PlanarFillRefusal::NetTurnsBack
     } else {
         PlanarFillRefusal::NoInteriorMap

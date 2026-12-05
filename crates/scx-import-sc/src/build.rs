@@ -47,8 +47,9 @@
 //!   no bound of their own.
 //! - **Definitions.** A face whose record is a ball patch, a placed revolution or a blend
 //!   keeps its form as the geometry, and its record is returned in [`Built::stored`] so the
-//!   definition is not lost (86 Q13). An intersection curve has no constructor from its leader
-//!   and is refused.
+//!   definition is not lost (86 Q13). An offset is built by its definition ([`geom`]), with the
+//!   record's net as its net. An intersection curve has no constructor from its leader and is
+//!   refused.
 
 mod error;
 mod geom;
@@ -92,7 +93,8 @@ pub fn curve(edge: &record::Edge, allowance_mm: f64) -> Result<EdgeCurve, BuildE
 ///
 /// As [`curve`], for a face.
 pub fn surface(face: &record::Face, allowance_mm: f64) -> Result<(Surface, Kept), BuildError> {
-    geom::surface(face, allowance_mm).map_err(|c| BuildError::at(Site::Body, c))
+    geom::surface(face, allowance_mm, &mut Budget::unlimited(), &Stop::new())
+        .map_err(|c| BuildError::at(Site::Body, c))
 }
 
 /// Where each record entity went: the id of the entity at each record position.
@@ -135,7 +137,7 @@ pub struct FormFace {
 pub struct Stored {
     /// The face's position in the record.
     pub face: u32,
-    /// Its record surface: a ball patch, a placed revolution or a blend.
+    /// Its record surface: a ball patch, a placed revolution, a blend or a sweep.
     pub surface: record::Surface,
 }
 
@@ -375,7 +377,8 @@ pub fn build_as(
                 .ok_or_else(|| BuildError::at(site, BuildCause::BackwardSheetFace))?,
             _ => return Err(BuildError::at(site, BuildCause::SharedFace)),
         };
-        let (surf, kept) = geom::surface(f, body.tolerance).map_err(|c| BuildError::at(site, c))?;
+        let (surf, kept) =
+            geom::surface(f, body.tolerance, budget, stop).map_err(|c| BuildError::at(site, c))?;
         if let Kept::Form(why) = kept {
             forms.push(FormFace {
                 face: fi as u32,
@@ -386,6 +389,7 @@ pub fn build_as(
                 record::Surface::BallPatch { .. }
                     | record::Surface::PlacedRevolution { .. }
                     | record::Surface::Blend { .. }
+                    | record::Surface::Sweep { .. }
             ) {
                 stored.push(Stored {
                     face: fi as u32,
@@ -401,7 +405,9 @@ pub fn build_as(
                 LoopIn::Vertex(..) => None,
             })
             .collect();
-        let mut given = if matches!(surf, Surface::Nurbs(_)) {
+        let same_uv =
+            matches!(surf, Surface::Nurbs(_)) || matches!(kept, Kept::Defined { same_uv: true });
+        let mut given = if same_uv {
             givens(body, &intervals, f, &edge_loops)
         } else {
             Vec::new()

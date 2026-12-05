@@ -1,11 +1,12 @@
 // Written for solidcorex. Apache-2.0.
 //! `placement` (`PT27`) judged against loops whose relation is known by construction: nested
-//! and disjoint circles and polygons, a loop along itself, loops that cross, and the refusals.
+//! and disjoint circles and polygons, a loop along itself, loops that cross, and the refusals;
+//! `loop_nearest` (the pin's `Loop2::nearest`) against distances known in closed form.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use scx_num::frame::Sense;
 use scx_num::vector2d::Point2;
-use scx_planar::{LoopPlacement, PlacementError, Segment, placement};
+use scx_planar::{LoopPlacement, PlacementError, Segment, loop_nearest, placement};
 
 const TOL: f64 = 1e-7;
 
@@ -174,5 +175,60 @@ fn a_segment_knows_its_distance_to_a_point() {
     assert!((arc.distance_to(Point2::new(0.0, 3.0)).unwrap() - 2.0).abs() < 1e-12);
     assert!(
         (arc.distance_to(Point2::new(0.0, -3.0)).unwrap() - (1.0f64 + 9.0).sqrt()).abs() < 1e-12
+    );
+}
+
+/// The pin's `Loop2::nearest`: the least distance between two loops, closed forms. Squares 3
+/// apart side to side; a circle of radius 1 about (5, 0.5) beside the square [0, 2]² (its
+/// nearest point the side x = 2, so 5 - 1 - 2); the same circle beside the square's corner
+/// when moved to (5, 5) (|(5, 5) - (2, 2)| - 1 = 3√2 - 1); half circles whose nearest point
+/// is inside the arc and at its end; loops that cross or touch are zero; nested circles 1 and 3 about one centre are 2.
+#[test]
+fn the_least_distance_between_two_loops() {
+    let near = |a: &[Segment], b: &[Segment]| loop_nearest(a, b, TOL).unwrap();
+    let close = |got: f64, want: f64| assert!((got - want).abs() <= 1e-12, "{got} vs {want}");
+    let sq = rect(0.0, 0.0, 2.0, 2.0);
+    close(near(&sq, &rect(5.0, 0.0, 7.0, 2.0)), 3.0);
+    close(near(&sq, &circle(1.0, (5.0, 0.5))), 2.0);
+    close(near(&circle(1.0, (5.0, 5.0)), &sq), 3.0 * 2f64.sqrt() - 1.0);
+    // half the circle of radius 1 about (5, -2), closed by its diameter: the upper half comes
+    // nearest the square's corner (2, 0) inside the arc, on the line to its centre
+    // (sqrt(13) - 1); the lower half at the arc's end (4, -2), sqrt(8) away
+    let half = |sense: Sense| {
+        vec![
+            Segment::arc(
+                Point2::new(5.0, -2.0),
+                Point2::new(6.0, -2.0),
+                Point2::new(4.0, -2.0),
+                sense,
+            ),
+            Segment::line(Point2::new(4.0, -2.0), Point2::new(6.0, -2.0)),
+        ]
+    };
+    close(near(&half(Sense::Forward), &sq), 13f64.sqrt() - 1.0);
+    close(near(&half(Sense::Reversed), &sq), 8f64.sqrt());
+    assert_eq!(near(&sq, &rect(1.0, 1.0, 3.0, 3.0)), 0.0);
+    assert_eq!(near(&sq, &rect(2.0, 0.0, 4.0, 2.0)), 0.0);
+    close(
+        near(&circle(1.0, (0.0, 0.0)), &circle(3.0, (0.0, 0.0))),
+        2.0,
+    );
+}
+
+/// `loop_nearest` refuses what `placement` refuses before it places.
+#[test]
+fn the_least_distance_refuses_as_the_placement() {
+    let c = circle(1.0, (0.0, 0.0));
+    assert_eq!(loop_nearest(&c, &c, 0.0), Err(PlacementError::Tolerance));
+    assert_eq!(loop_nearest(&[], &c, TOL), Err(PlacementError::Size));
+    let cubic = vec![Segment::cubic(
+        Point2::new(0.0, 0.0),
+        Point2::new(1.0, 2.0),
+        Point2::new(2.0, 2.0),
+        Point2::new(3.0, 0.0),
+    )];
+    assert_eq!(
+        loop_nearest(&c, &cubic, TOL),
+        Err(PlacementError::NotLineOrArc)
     );
 }

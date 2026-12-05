@@ -32,10 +32,11 @@ const STEP_EXTRA: [&str; 2] = [
     "solidcore/crates/solidcore-ops/tests/data/assembly_extract.stp",
 ];
 const OPS_DATA: &str = "solidcore/crates/solidcore-ops/tests/data";
-const OPS_FILES: [&str; 3] = [
+const OPS_FILES: [&str; 4] = [
     "issue_20408_hoop.smb",
     "issue_20408_back.smb",
     "issue_17118_wedge_cut_over_groove_rounds.bodies.json.gz",
+    "atomic_seed2_b27.bodies.json.gz",
 ];
 /// The calls `t_booleans` replays.
 const BOOLEAN_OPS: [&str; 2] = ["boolean", "union_all"];

@@ -16,7 +16,10 @@
 //! **The route, by case** (80 Q5). With `d1`, `d2` the supports' distances (zero for an
 //! unasked one):
 //!
-//! - `d1 = d2 = d ≠ 0`: the blend face is offset by `d`. A constant circle is the exact
+//! - `d1 = d2 = d ≠ 0`: the blend face is offset by `d`. A cylinder round asked itself at
+//!   `d` whose offset radius `r'` is above zero is offset in place as an ordinary face, as the
+//!   pin's extended offset offsets every face of a shell: its offset is the cylinder at `r'`,
+//!   the same round the exact route below makes. Otherwise a constant circle is the exact
 //!   route: the ball of the offset radius `r'` rolling on the moved supports with the old
 //!   spine has, as its feet, the old feet moved by `d` along the normals, so it *is* the
 //!   offset of the round; it is made again on the moved supports at `r'` (zero or less
@@ -24,9 +27,10 @@
 //!   identity `r - s_0 d` of [`scx_surface::blend::Blend::offset`], read off its definition,
 //!   never by offsetting its surface: a round whose net is not rebuilt (a plane and a
 //!   cylinder at a slant, the pin's #22985) would offset to a procedural offset whose
-//!   certification costs minutes and is no blend. Any other section is offset by its
-//!   procedural [`Definition::Offset`](scx_surface::Definition::Offset) (77 `PK2`): not built
-//!   yet, [`BlendWhy::NotExact`].
+//!   certification costs minutes and is no blend. Any other round (a chord's width or a
+//!   conic section) is moved in place, its points along its normals, on a fitted net
+//!   ([`crate::moved_round`]). A stored chamfer and a smooth round are not:
+//!   [`BlendWhy::NotExact`].
 //! - Otherwise (one support moves, or neither and an end face does): the blend is removed
 //!   ([`scx_local::delete_faces`], `LO5`), the other faces are offset as without blends, and
 //!   the blend is made again on the supports' new edge at its recorded size and section
@@ -49,8 +53,8 @@ use scx_brep::{Brep, EdgeId, EdgeShape, FaceId, Origin, VertexId};
 use scx_curve::Curve;
 use scx_local::blend::{Identified, Recognised, RoundKind};
 use scx_num::units::Length;
-use scx_surface::blend::{Section, Size};
-use scx_surface::{Definition, Surface};
+use scx_surface::blend::{Blend, Section, Size};
+use scx_surface::{Definition, Surface, same_surface};
 
 use crate::error::{
     BlendWhy, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported,
@@ -77,6 +81,8 @@ enum Route {
     Reblend,
     /// A constant circle made again at the offset radius; `None` where it collapses.
     Exact(Option<Length>),
+    /// Any other round, moved in place along its normals ([`crate::moved_round`]).
+    Moved(Length),
 }
 
 /// How the asked faces move, for the blends that follow them.
@@ -144,13 +150,29 @@ fn found(
             if linked.contains(&f) {
                 return Err(unsupported(f, BlendWhy::Chain));
             }
-            if section != Section::Circle || !matches!(size, AskSize::Radius(_)) {
-                return Err(unsupported(f, BlendWhy::NotExact));
+            let d = Length::from_mm(d1);
+            match (section, &size) {
+                (Section::Circle, AskSize::Radius(_)) => {
+                    Route::Exact(exact_radius(body, f, d, cx)?)
+                }
+                (Section::Chord | Section::Smooth { .. }, _) => {
+                    return Err(unsupported(f, BlendWhy::NotExact));
+                }
+                _ => Route::Moved(d),
             }
-            Route::Exact(exact_radius(body, f, Length::from_mm(d1), cx)?)
         } else {
             Route::Reblend
         };
+        // An asked analytic round whose offset is a round (`r' > 0`) is offset in place as an
+        // ordinary face, as the pin's extended offset offsets it (its offset is the cylinder
+        // at `r'`); only a collapsing one is taken off. A stored blend has no offset surface
+        // of its own and is made again.
+        if let Route::Exact(Some(_)) = route
+            && asked.contains_key(&f)
+            && matches!(face.surface(), Surface::Cylinder(_))
+        {
+            continue;
+        }
         out.push(Carried {
             face: f,
             supports,
@@ -190,17 +212,27 @@ type Read = Option<([FaceId; 2], AskSize, Section)>;
 
 /// A stored blend's supports (the faces across its edges on the definition's support
 /// surfaces, one face each) and its size as the blend asks it.
-fn stored(body: &Brep, f: FaceId, blend: &scx_surface::blend::Blend) -> Result<Read, OffsetError> {
+fn stored(body: &Brep, f: FaceId, blend: &Blend) -> Result<Read, OffsetError> {
     let Some(face) = body.face(f) else {
         return Ok(None);
     };
     let mut on: [BTreeSet<FaceId>; 2] = [BTreeSet::new(), BTreeSet::new()];
+    let res = body.resolution();
+    let own = face.bounding_box();
     for u in face.uses() {
         for n in u.edge().fins().filter(|n| n.face != f) {
             let Some(g) = body.face(n.face) else { continue };
+            // The two faces' reach: where a support's surface must agree with the face's.
+            // Without a box only the same record is the same surface.
+            let over = g.bounding_box().zip(own).map(|(a, b)| a.union(b));
             for (k, s) in blend.supports().iter().enumerate() {
-                if g.surface() == s.surface()
-                    && let Some(set) = on.get_mut(k)
+                // One point set, whatever frame: a support whose face had its seam turned
+                // about its axis (the shell's seam step) is the same cylinder on another
+                // frame, so its round is still this body's.
+                if over.as_ref().map_or_else(
+                    || g.surface() == s.surface(),
+                    |o| same_surface(g.surface(), s.surface(), o, res),
+                ) && let Some(set) = on.get_mut(k)
                 {
                     set.insert(n.face);
                 }
@@ -256,7 +288,9 @@ fn analytic(
         across.retain(|g| !linked.contains(g));
     } else {
         let chain = match scx_local::blend::identify(body, f, cx) {
-            Ok(Recognised::Found(chain)) => chain,
+            // A NURBS round read from samples is not offset as a round (yet): offset it as
+            // the face it is, as before NURBS rounds were read.
+            Ok(Recognised::Found(chain)) if !matches!(chain.how(), Identified::Sampled) => chain,
             Ok(_) => return Ok(None),
             Err(e) => return Err(OffsetError::Local(e)),
         };
@@ -342,6 +376,16 @@ fn rules(round: &Surface, edge: &EdgeShape) -> bool {
     }
 }
 
+/// A constant round's radius offset by `along` along its own normal: `r - s_0 along`, the
+/// first support's side `s_0` (module docs); `None` for a round whose size varies.
+pub(crate) fn round_radius(blend: &Blend, along: f64) -> Option<f64> {
+    let Size::Constant(r) = blend.size() else {
+        return None;
+    };
+    let [s0, _] = blend.supports();
+    Some(r.mm() - s0.side().sign() * along)
+}
+
 /// The radius of a constant circular round offset by `d` away from the material, `None`
 /// where it collapses.
 fn exact_radius(
@@ -355,15 +399,14 @@ fn exact_radius(
         && let Definition::Blend(b) = p.definition()
     {
         let blend = b.base().blend();
-        let Size::Constant(r) = blend.size() else {
+        if !matches!(blend.size(), Size::Constant(_)) {
             return Err(unsupported(f, BlendWhy::NotExact));
-        };
+        }
         let along = offsets_by(body, &[(f, d)], cx.stop, |_, along| Ok(along))
             .map_err(OffsetError::Faces)?
             .first()
             .map_or(d, |m| m.2);
-        let [s0, _] = blend.supports();
-        let r1 = r.mm() - s0.side().sign() * along.mm();
+        let r1 = round_radius(blend, along.mm()).unwrap_or(0.0);
         return Ok((r1 > 0.0).then(|| Length::from_mm(r1)));
     }
     let aim = body.resolution().xsect().mm();
@@ -391,21 +434,39 @@ pub(crate) fn with_blends(
     asks: &[(FaceId, Length)],
     cx: &mut Cx<'_>,
 ) -> Result<Option<Done<Offset>>, OffsetError> {
-    let carried = found(body, asks, Moves::Offset, cx)?;
+    let mut carried = found(body, asks, Moves::Offset, cx)?;
     if carried.is_empty() {
         return Ok(None);
     }
+    // The rounds moved in place are asked with their supports, not taken off.
+    let mut rounds: Vec<(FaceId, Length)> = Vec::new();
+    carried.retain(|c| match c.route {
+        Route::Moved(d) => {
+            rounds.push((c.face, d));
+            false
+        }
+        _ => true,
+    });
     let gone: Vec<FaceId> = carried.iter().map(|c| c.face).collect();
-    let rest: Vec<(FaceId, Length)> = asks
+    let mut rest: Vec<(FaceId, Length)> = asks
         .iter()
         .copied()
         .filter(|(f, _)| !gone.contains(f))
         .collect();
+    for &(f, d) in &rounds {
+        if asks.iter().all(|&(a, _)| a != f) {
+            rest.push((f, d));
+        }
+    }
+    let rounds: Vec<FaceId> = rounds.into_iter().map(|(f, _)| f).collect();
+    if carried.is_empty() {
+        return extend_resolved(body, &rest, &rounds, cx).map(Some);
+    }
     follow(body, &carried, cx, |removed, cx| {
         if rest.is_empty() {
             return Ok(None);
         }
-        let off = extend_resolved(removed, &rest, cx)?;
+        let off = extend_resolved(removed, &rest, &rounds, cx)?;
         Ok(Some((off.body, off.changes, off.report.work)))
     })
     .map(Some)
@@ -472,8 +533,9 @@ fn follow<K>(
         let size = match c.route {
             Route::Reblend => c.size.clone(),
             Route::Exact(Some(r)) => AskSize::Radius(r),
-            // The round collapses: the edge stays sharp.
-            Route::Exact(None) => continue,
+            // The round collapses and the edge stays sharp; `with_blends` keeps a round that
+            // moves in place out.
+            Route::Exact(None) | Route::Moved(_) => continue,
         };
         let mut edges = made_between(body, &moved, &changes, c.supports);
         if !alike {
@@ -524,15 +586,37 @@ fn made_between(body: &Brep, moved: &Brep, changes: &Changes, [a, b]: [FaceId; 2
         body.edge(e)
             .is_some_and(|e| e.fins().any(|n| n.face == a) && e.fins().any(|n| n.face == b))
     };
+    // A support is itself in `moved`, or the faces made from it where the move built it
+    // anew (a contracting draft's sweep, whose inner wall is the drafted face by lineage).
+    let now = |f: FaceId| -> Vec<FaceId> {
+        if moved.face(f).is_some() {
+            return vec![f];
+        }
+        moved
+            .faces()
+            .map(scx_brep::Face::id)
+            .filter(|&g| {
+                changes
+                    .faces
+                    .origins(g)
+                    .is_some_and(|o| o.iter().any(|o| matches!(o, Origin::Face(x) if *x == f)))
+            })
+            .collect()
+    };
+    let (a_now, b_now) = (now(a), now(b));
     let mut found = Vec::new();
-    for u in moved.face(a).into_iter().flat_map(scx_brep::Face::uses) {
+    for u in a_now
+        .iter()
+        .filter_map(|&f| moved.face(f))
+        .flat_map(scx_brep::Face::uses)
+    {
         let e = u.edge();
         let old = was(e.id())
             || changes
                 .edges
                 .origins(e.id())
                 .is_some_and(|o| o.iter().any(|o| matches!(o, Origin::Edge(x) if was(*x))));
-        if !old && e.fins().any(|n| n.face == b) && !found.contains(&e.id()) {
+        if !old && e.fins().any(|n| b_now.contains(&n.face)) && !found.contains(&e.id()) {
             found.push(e.id());
         }
     }

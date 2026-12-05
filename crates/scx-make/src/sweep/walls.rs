@@ -13,6 +13,10 @@
 //!   a line's wall is a plane normal to the axis, a cylinder or a cone (the revolve's snap
 //!   rules), an arc's a sphere, a ring torus or a horn torus. A helix piece needs the
 //!   procedural kind and is [`Unsupported::HelixPiece`].
+//! - **Collinear lines joined** (the pin's `join_collinear_path_lines`, #24492): a run of
+//!   line pieces on one line with no corner between them is swept as that one line, so its
+//!   walls are one face each; [`SweepFaces::walls`] still has an entry per piece given, each
+//!   piece of a run naming the run's walls.
 //! - **Sections shared.** Each joint's section (the profile placed there) is one set of
 //!   vertices and edges, used by the walls either side and by a cap. The edge joining a
 //!   profile vertex across a piece is a line on a line piece and a circle about the axis on
@@ -30,7 +34,10 @@
 //!   ([`Wall::OnAxis`]). Each such vertex is merged where the walls either side meet (the
 //!   path-tangent lines through its places at the chain's two ends), its accuracy recorded
 //!   when the spread passes the zone; the walls keep the true offset, so the volume does.
-//!   It must lie between two lines of the outer loop, and arcs and holes must keep `near`
+//!   It must lie between two lines of the outer loop, or where an arc's circle touches the
+//!   axis: an outer arc or circle touching it inside itself is split there first (the pin's
+//!   horn bend, [`Wall::Split`]), each part's wall a horn torus closing to the touch. Other
+//!   arcs and holes must keep `near`
 //!   off the axis.
 //! - **Refused.** An arc piece the profile passes through the axis of by more than `near`,
 //!   or touches other than as above ([`Refusal::TightArc`]); a line piece too short for
@@ -79,11 +86,15 @@ pub struct SweepFaces {
     pub start: Option<FaceId>,
     /// The cap at the path's end, its front facing on along it; none for a closed path.
     pub end: Option<FaceId>,
-    /// The walls, `[piece][loop][segment]`: each path piece's in order; loop 0 is the
+    /// The walls, `[piece][loop][segment]`: each path piece's in order (the pieces of a run
+    /// of collinear lines all name the run's one wall); loop 0 is the
     /// profile's outer loop and loop `1 + k` hole `k`, each segment at its index as given to
     /// [`Region::new`], whichever way the region turned the loop. A sweep with a twist or
     /// an end scale has one entry for the whole path: each wall runs its length. A segment
-    /// lying on an arc piece's axis sweeps no face there: [`Wall::OnAxis`].
+    /// lying on an arc piece's axis sweeps no face there: [`Wall::OnAxis`]. An arc or circle
+    /// of the outer loop touching an arc piece's axis inside itself is split at the touch
+    /// along every piece: [`Wall::Split`] (a circle's `before` part from the touch, a third
+    /// of a turn on in its sense).
     pub walls: Vec<Vec<Vec<Wall>>>,
 }
 
@@ -111,9 +122,11 @@ pub(crate) fn build(
     path: &Path,
     doc: Document,
 ) -> Result<Made<SweepFaces>, MakeError> {
-    let plan = Plan::new(profile, frame, path, doc)?;
+    let joined = Joined::of(path, doc);
+    let plan = Plan::new(profile, frame, joined.path.as_ref().unwrap_or(path), doc)
+        .map_err(|e| joined.named(e))?;
     let mut build = Build::new(&plan, Assembly::new(&doc)?);
-    let walls = build.walls()?;
+    let walls = joined.spread(build.walls()?);
     let (start, end) = if plan.closed {
         (None, None)
     } else {
@@ -122,6 +135,230 @@ pub(crate) fn build(
     Ok(Made {
         body: build.asm.finish()?,
         faces: SweepFaces { start, end, walls },
+    })
+}
+
+/// A path with each run of consecutive line pieces that lie on one line joined into that one
+/// line (the pin's `join_collinear_path_lines`, #24492 and #24563): the walls swept along a
+/// run are then one face each, not one per piece with an edge between faces on one surface,
+/// and a short piece inside a run is no edge of its own (it was [`Refusal::ShortPiece`],
+/// where the pin builds).
+///
+/// A run ([`collinear_run`]) is two or more line pieces with no corner between them, each
+/// starting within the resolution of where the last ended, every joint within the
+/// resolution of the line through the run's ends with the run going one way
+/// ([`joints_on_line`]), every piece running along that line ([`legs_along_line`]) with its
+/// tangent the line's to the frames' G1 rule ([`tangents_kept`], stricter than the pin), so
+/// the profile is placed along the joined line as it was along the pieces. The joined path
+/// is the given one to the resolution. A run is not joined across a closed path's seam.
+struct Joined {
+    /// The joined path; `None` when nothing joins.
+    path: Option<Path>,
+    /// By given piece, its piece of the joined path.
+    of: Vec<usize>,
+    /// By joined piece, the first given piece it stands for.
+    first: Vec<usize>,
+}
+
+impl Joined {
+    fn of(path: &Path, doc: Document) -> Self {
+        let zone = doc.resolution().zone().mm();
+        let joints: Vec<(Piece, Option<Corner>)> =
+            path.joints().map(|(p, _, c)| (*p, c.copied())).collect();
+        let straight: Vec<Straight> = joints
+            .iter()
+            .map(|(p, c)| Straight {
+                ends: match *p {
+                    Piece::Line { from, to } => Some((from, to)),
+                    Piece::Arc { .. } | Piece::Helix { .. } => None,
+                },
+                after_corner: c.is_some(),
+            })
+            .collect();
+        let mut pieces = Vec::with_capacity(joints.len());
+        let mut of = Vec::with_capacity(joints.len());
+        let mut first = Vec::with_capacity(joints.len());
+        let mut i = 0;
+        while let Some(&(piece, _)) = joints.get(i) {
+            first.push(i);
+            // a run starts at a line piece (collinear_run reads only lines)
+            let end = if let Some((end, from, to)) = collinear_run(&straight, i, zone) {
+                pieces.push(Piece::Line { from, to });
+                end
+            } else {
+                pieces.push(piece);
+                i + 1
+            };
+            of.extend(core::iter::repeat_n(pieces.len() - 1, end - i));
+            i = end;
+        }
+        let unjoined = || Self {
+            path: None,
+            of: (0..joints.len()).collect(),
+            first: (0..joints.len()).collect(),
+        };
+        if pieces.len() == joints.len() {
+            return unjoined();
+        }
+        // The joined path keeps the given one's corners and closure: its lines' tangents are
+        // each run's pieces' to the G1 rule, so a joint the frames read smooth stays smooth.
+        // Where rounding takes one past the rule, the path is swept as given.
+        let res = doc.resolution();
+        match path.alike(&pieces, res) {
+            Ok(p)
+                if p.corners().count() == path.corners().count()
+                    && p.is_closed(res) == path.is_closed(res) =>
+            {
+                Self {
+                    path: Some(p),
+                    of,
+                    first,
+                }
+            }
+            Ok(_) | Err(_) => unjoined(),
+        }
+    }
+
+    /// `e` with the joined path's piece it names read as the first given piece it stands for.
+    fn named(&self, e: MakeError) -> MakeError {
+        let given = |piece: usize| self.first.get(piece).copied().unwrap_or(piece);
+        match e {
+            MakeError::Refused(r) => MakeError::Refused(match r {
+                Refusal::TightArc {
+                    piece,
+                    radius,
+                    reach,
+                } => Refusal::TightArc {
+                    piece: given(piece),
+                    radius,
+                    reach,
+                },
+                Refusal::MitresMeet { piece } => Refusal::MitresMeet {
+                    piece: given(piece),
+                },
+                Refusal::ShortPiece { piece, length } => Refusal::ShortPiece {
+                    piece: given(piece),
+                    length,
+                },
+                Refusal::ArcTurn { piece, angle } => Refusal::ArcTurn {
+                    piece: given(piece),
+                    angle,
+                },
+                other => other,
+            }),
+            MakeError::Unsupported(Unsupported::HelixPiece { piece }) => {
+                MakeError::Unsupported(Unsupported::HelixPiece {
+                    piece: given(piece),
+                })
+            }
+            other => other,
+        }
+    }
+
+    /// The walls by joined piece, by given piece: each piece of a run names the run's walls.
+    fn spread(&self, walls: Vec<Vec<Vec<Wall>>>) -> Vec<Vec<Vec<Wall>>> {
+        if self.path.is_none() {
+            return walls;
+        }
+        self.of
+            .iter()
+            .filter_map(|&j| walls.get(j).cloned())
+            .collect()
+    }
+}
+
+/// A path piece as [`collinear_run`] reads it.
+#[derive(Debug, Clone, Copy)]
+struct Straight {
+    /// Its ends, for a line piece.
+    ends: Option<(Point3, Point3)>,
+    /// Whether a corner comes before it.
+    after_corner: bool,
+}
+
+/// The run of line pieces starting at `i` that lies on one line, given each piece's ends
+/// (`None` for a piece that is not a line) and the corners: no corner inside the run, each next piece starting
+/// within `zone` of where the run ends, every joint (where a piece ends and where the next
+/// starts) within `zone` of the line through the run's ends with the run going one way
+/// ([`joints_on_line`]), and every piece running along that line ([`legs_along_line`]). The
+/// polyline is then that line to `zone`: the distance to a line is convex along each
+/// straight piece, so it is largest at the pieces' ends. `Some((end, start, last))` for a run
+/// of two pieces or more (the pieces `i..end`, from `start` to `last`); `None` for a run of
+/// one. The pin's `collinear_run`, for a path (`legs_along`).
+fn collinear_run(straight: &[Straight], i: usize, zone: f64) -> Option<(usize, Point3, Point3)> {
+    let (start, mut last) = straight.get(i)?.ends?;
+    let mut end = i + 1;
+    let mut joints = Vec::new();
+    let mut legs = vec![(start, last)];
+    while let Some(&Straight {
+        ends: Some((next_start, next_end)),
+        after_corner: false,
+    }) = straight.get(end)
+    {
+        let mut trial = joints.clone();
+        trial.push(last);
+        trial.push(next_start);
+        let mut trial_legs = legs.clone();
+        trial_legs.push((next_start, next_end));
+        if next_start.distance(last) > zone
+            || !joints_on_line(start, next_end, &trial, zone)
+            || !legs_along_line(start, next_end, &trial_legs, zone)
+            || !tangents_kept(start, next_end, &trial_legs)
+        {
+            break;
+        }
+        joints = trial;
+        legs = trial_legs;
+        last = next_end;
+        end += 1;
+    }
+    (end > i + 1).then_some((end, start, last))
+}
+
+/// Whether the line from `start` to `end` passes within `zone` of every point of `joints`,
+/// each lying strictly between the two ends along it: the polyline through them is that line
+/// to `zone`, running one way (the pin's `joints_on_line`).
+fn joints_on_line(start: Point3, end: Point3, joints: &[Point3], zone: f64) -> bool {
+    let d = end - start;
+    let len2 = d.dot(d);
+    if !(len2.is_finite() && len2 > 0.0) {
+        return false;
+    }
+    joints.iter().all(|&j| {
+        let along = (j - start).dot(d);
+        let off = (j - start) - d * (along / len2);
+        along > 0.0 && along < len2 && off.length() <= zone
+    })
+}
+
+/// Whether every leg `(p, q)` of `legs` has the unit tangent of the line from `start` to
+/// `end` to the frames' G1 rule ([`G1_TANGENTS`]): the joined line leaves and arrives as its
+/// pieces did, so the profile's placement at the path's start and every corner stay as they
+/// were. Stricter than the pin, which joins legs turning up to `zone` over the run's length:
+/// there the frames see a corner, and a corner is kept.
+fn tangents_kept(start: Point3, end: Point3, legs: &[(Point3, Point3)]) -> bool {
+    let Some(d) = (end - start).normalized() else {
+        return false;
+    };
+    legs.iter().all(|&(p, q)| {
+        (q - p)
+            .normalized()
+            .is_some_and(|t| (t.as_vec() - d.as_vec()).length() <= G1_TANGENTS)
+    })
+}
+
+/// Whether every leg `(p, q)` of `legs` runs along the line from `start` to `end`: the leg's
+/// direction, carried the line's length, stays within `zone` of the line's,
+/// `|(q - p) x (end - start)| <= zone |q - p|` (the line's length times the sine of the angle
+/// between them). A short leg whose ends lie within `zone` of the line can still run across
+/// it; a sweep along the joined line would then turn its profile by that angle less (the
+/// pin's `legs_along_line`).
+fn legs_along_line(start: Point3, end: Point3, legs: &[(Point3, Point3)], zone: f64) -> bool {
+    let d = end - start;
+    legs.iter().all(|&(p, q)| {
+        let leg = q - p;
+        let across = leg.cross(d).length();
+        across.is_finite() && across <= zone * leg.length()
     })
 }
 
@@ -185,16 +422,32 @@ pub(super) enum Run {
     },
 }
 
-/// A profile loop as stored, with whether the region turned it and its id.
+/// A profile loop as stored, with whether the region turned it and its id. An outer-loop
+/// arc or circle touching an arc piece's axis inside itself is stored as two arcs split at
+/// the touch ([`split_touches`]); `parts` maps each stored segment to the stored segment it
+/// was and which part of it, of the `given` stored before splitting.
 struct Lp {
     segments: Vec<Segment>,
     turned: bool,
     id: LoopId,
+    given: usize,
+    parts: Vec<(usize, Part)>,
+}
+
+/// Which part of a stored segment a segment is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Whole,
+    /// The part from the stored segment's start to the touch.
+    First,
+    /// The part from the touch to its end.
+    Second,
 }
 
 impl Lp {
     fn at(&self, i: usize) -> SegmentRef {
-        given(self.id, self.turned, self.segments.len(), i)
+        let (j, _) = self.parts.get(i).copied().unwrap_or((i, Part::Whole));
+        given(self.id, self.turned, self.given, j)
     }
 }
 
@@ -238,11 +491,13 @@ impl Plan {
             }));
         }
         let zone = doc.resolution().zone().mm();
-        let loops: Vec<Lp> = loops_of(profile)
+        let mut loops: Vec<Lp> = loops_of(profile)
             .map(|(l, turned, id)| Lp {
                 segments: l.segments().to_vec(),
                 turned,
                 id,
+                given: l.segments().len(),
+                parts: (0..l.segments().len()).map(|i| (i, Part::Whole)).collect(),
             })
             .collect();
         for lp in &loops {
@@ -255,7 +510,6 @@ impl Plan {
                 }
             }
         }
-        let outer: &[Segment] = loops.first().map_or(&[], |l| &l.segments);
         let joints: Vec<(Piece, f64, Option<Corner>)> =
             path.joints().map(|(p, f, c)| (*p, f, c.copied())).collect();
         let n = joints.len();
@@ -296,6 +550,26 @@ impl Plan {
             return Err(MakeError::Refused(Refusal::Placement { offset, tilt }));
         }
         let (x, y) = (*frame.x(), *frame.y());
+
+        // An outer arc or circle touching an arc piece's axis inside itself is split there,
+        // so the touch is a vertex turning in place (the pin's horn bend).
+        let mut axes = Vec::new();
+        for (i, (piece, ..)) in joints.iter().enumerate() {
+            if let Piece::Arc {
+                centre,
+                axis,
+                start,
+                ..
+            } = *piece
+            {
+                let place = Place::station(&station(i)?, x, y);
+                axes.push(AxisReach::of(centre, axis, start, &place, zone)?);
+            }
+        }
+        if let Some(lp) = loops.first_mut() {
+            split_touches(lp, &axes);
+        }
+        let outer: &[Segment] = loops.first().map_or(&[], |l| &l.segments);
         let farthest = farthest(outer);
 
         // A closed path closes smoothly or at a corner between two lines, and must bring
@@ -344,19 +618,14 @@ impl Plan {
                     angle,
                 } => {
                     let a = axis.as_vec();
-                    let d = start - centre;
-                    let radial = d - a * a.dot(d);
-                    let radius = radial.length();
-                    let u = radial
-                        .normalized()
-                        .ok_or(MakeError::Defect(Defect::PlaneFrame))?
-                        .as_vec();
-                    let toward = place.coords(u * -1.0);
+                    let AxisReach {
+                        radius,
+                        u,
+                        toward,
+                        near,
+                    } = AxisReach::of(centre, axis, start, &place, zone)?;
+                    let radial = u * radius;
                     let inward = reach(outer, toward);
-                    // Within `near` of the axis a profile vertex turns about it in place
-                    // (#23447, #23517): the larger of the resolution and the pin's corner
-                    // band for this radius, `zone_for_size(radius) √2`.
-                    let near = zone.max(zone_for_size(radius).mm() * SQRT_2);
                     let tight = || {
                         MakeError::Refused(Refusal::TightArc {
                             piece: i,
@@ -840,8 +1109,9 @@ fn turns(
 /// radius` in the profile's plane (`d` towards the axis), by stored segment start; none when
 /// the profile reaches the axis by no vertex. Such a vertex turns about the axis in place
 /// (#23447, #23517): it sweeps no edge, and a line between two of them no face. The walls
-/// are not moved. Only a vertex between two lines may do so: none for an arc reaching that
-/// close (its wall would pinch off its ends) or a hole.
+/// are not moved. Only a vertex between two lines, or an arc whose circle touches the axis
+/// there (a horn torus's pole, `split_touches`), may do so: none for an arc reaching that
+/// close inside itself (its wall would pinch off its ends) or a hole.
 fn touch(
     outer: &[Segment],
     holes: &[Lp],
@@ -854,16 +1124,27 @@ fn touch(
         return None;
     }
     let line = |s: &Segment| matches!(s, Segment::Line { .. });
+    // an arc whose circle touches the axis at its end `q` (split there, `split_touches`)
+    let tangent_at = |s: &Segment, q: Point2| {
+        arc2(s).is_some_and(|g| {
+            let t = touch_point(&g, d);
+            fmath::hypot(t.x - q.x, t.y - q.y) <= near
+        })
+    };
     let m = outer.len();
     let mut flags = vec![false; m];
     for (j, here) in outer.iter().enumerate() {
         let before = outer.get((j + m - 1) % m)?;
-        if !line(here) && reach(&[*here], d) > inside {
+        if !line(here)
+            && reach(&[*here], d) > inside
+            && !(tangent_at(here, here.start()) || tangent_at(here, here.end()))
+        {
             return None;
         }
         let q = here.start();
         if d.0 * q.x + d.1 * q.y > inside {
-            if !line(here) || !line(before) {
+            let ok = |s: &Segment| line(s) || tangent_at(s, q);
+            if !ok(here) || !ok(before) {
                 return None;
             }
             if let Some(f) = flags.get_mut(j) {
@@ -872,6 +1153,147 @@ fn touch(
         }
     }
     flags.contains(&true).then_some(flags)
+}
+
+/// An arc piece's axis seen from the profile placed at its start.
+#[derive(Debug, Clone, Copy)]
+struct AxisReach {
+    /// The piece's radius.
+    radius: f64,
+    /// The unit radial direction from the axis to the path at the start.
+    u: Vec3,
+    /// The unit direction towards the axis in the profile's coordinates: the axis is the
+    /// line `toward . q = radius`.
+    toward: (f64, f64),
+    /// Within this of the axis a profile vertex turns about it in place (#23447, #23517):
+    /// the larger of the resolution and the pin's corner band for this radius,
+    /// `zone_for_size(radius) √2`.
+    near: f64,
+}
+
+impl AxisReach {
+    fn of(
+        centre: Point3,
+        axis: UnitVec3,
+        start: Point3,
+        place: &Place,
+        zone: f64,
+    ) -> Result<Self, MakeError> {
+        let a = axis.as_vec();
+        let d = start - centre;
+        let radial = d - a * a.dot(d);
+        let radius = radial.length();
+        let u = radial
+            .normalized()
+            .ok_or(MakeError::Defect(Defect::PlaneFrame))?
+            .as_vec();
+        Ok(Self {
+            radius,
+            u,
+            toward: place.coords(u * -1.0),
+            near: zone.max(zone_for_size(radius).mm() * SQRT_2),
+        })
+    }
+}
+
+/// Where the circle of `g` reaches farthest along the unit `d`.
+fn touch_point(g: &Arc2, d: (f64, f64)) -> Point2 {
+    Point2::new(g.centre.x + g.radius * d.0, g.centre.y + g.radius * d.1)
+}
+
+/// Splits each arc or circle of the outer loop `lp` whose circle touches an arc piece's axis
+/// (`axes`) inside itself, from the inside to within the piece's `near`, at the touch (the
+/// pin's horn bend, `srf_adv::p6` `profile_end_is_fixed`): its two parts meet at a vertex
+/// that turns about the axis in place ([`touch`]), each part's wall a horn torus closing to
+/// it. A circle is split at the touch and a third of a turn on. Touches more than `near` apart on one
+/// segment are left for [`touch`] to refuse ([`Refusal::TightArc`]); so is one within `near`
+/// of an end, which is already a vertex.
+fn split_touches(lp: &mut Lp, axes: &[AxisReach]) {
+    let mut segments = Vec::with_capacity(lp.segments.len() + 2);
+    let mut parts = Vec::with_capacity(lp.segments.len() + 2);
+    for (j, s) in lp.segments.iter().enumerate() {
+        let (j, whole) = lp.parts.get(j).copied().unwrap_or((j, Part::Whole));
+        let split = arc2(s).filter(|_| whole == Part::Whole).and_then(|g| {
+            let mut at: Option<Point2> = None;
+            for a in axes {
+                let len = fmath::hypot(a.toward.0, a.toward.1);
+                if len.is_nan() || len <= 0.0 {
+                    continue;
+                }
+                let d = (a.toward.0 / len, a.toward.1 / len);
+                let far = d.0 * g.centre.x + d.1 * g.centre.y + g.radius;
+                let phi = fmath::atan2(d.1, d.0);
+                let off = (phi - g.a0).rem_euclid(TAU);
+                // clear of both ends by more than `near` along the arc
+                let margin = a.near / g.radius.max(f64::MIN_POSITIVE);
+                let inside = g.sweep >= TAU || (off > margin && off < g.sweep - margin);
+                if (far - a.radius).abs() > a.near || !inside {
+                    continue;
+                }
+                let t = touch_point(&g, d);
+                match at {
+                    None => at = Some(t),
+                    Some(q) if fmath::hypot(q.x - t.x, q.y - t.y) <= a.near => {}
+                    Some(_) => return None,
+                }
+            }
+            at
+        });
+        let Some(t) = split else {
+            segments.push(*s);
+            parts.push((j, whole));
+            continue;
+        };
+        match *s {
+            Segment::Arc {
+                centre,
+                start,
+                end,
+                sense,
+            } => {
+                segments.push(Segment::Arc {
+                    centre,
+                    start,
+                    end: t,
+                    sense,
+                });
+                segments.push(Segment::Arc {
+                    centre,
+                    start: t,
+                    end,
+                    sense,
+                });
+            }
+            Segment::Circle { centre, sense, .. } => {
+                // the second split a third of a turn on, so neither part is a half turn
+                // (whose sweep `arc2` could not tell from a whole one)
+                let (c, s3) = (-0.5, 0.75_f64.sqrt());
+                let (vx, vy) = (t.x - centre.x, t.y - centre.y);
+                let o = Point2::new(centre.x + c * vx - s3 * vy, centre.y + s3 * vx + c * vy);
+                segments.push(Segment::Arc {
+                    centre,
+                    start: t,
+                    end: o,
+                    sense,
+                });
+                segments.push(Segment::Arc {
+                    centre,
+                    start: o,
+                    end: t,
+                    sense,
+                });
+            }
+            _ => {
+                segments.push(*s);
+                parts.push((j, whole));
+                continue;
+            }
+        }
+        parts.push((j, Part::First));
+        parts.push((j, Part::Second));
+    }
+    lp.segments = segments;
+    lp.parts = parts;
 }
 
 /// The most `d . q` over the points `q` of the loop `segments` (a region's outer loop
@@ -1138,19 +1560,48 @@ impl<'p, 'd> Build<'p, 'd> {
             let mut per_loop = Vec::with_capacity(self.plan.loops.len());
             for l in 0..self.plan.loops.len() {
                 let n = self.count(l);
-                let mut faces = vec![None; n];
+                let (given, turned) = self
+                    .plan
+                    .loops
+                    .get(l)
+                    .map(|lp| (lp.given, lp.turned))
+                    .ok_or(MakeError::Defect(Defect::Interval))?;
+                let mut faces = vec![None; given];
+                let mut halves: BTreeMap<usize, [Option<FaceId>; 2]> = BTreeMap::new();
                 for i in 0..n {
                     let face = self.wall(p, l, i)?;
-                    let at = self
+                    let (at, part) = self
                         .plan
                         .loops
                         .get(l)
-                        .map(|lp| lp.at(i))
+                        .and_then(|lp| Some((lp.at(i), lp.parts.get(i)?.1)))
                         .ok_or(MakeError::Defect(Defect::Interval))?;
+                    if part == Part::Whole {
+                        let slot = faces
+                            .get_mut(at.segment)
+                            .ok_or(MakeError::Defect(Defect::Interval))?;
+                        *slot = Some(face);
+                        continue;
+                    }
+                    // a split part's face: the given segment's start is the stored end of
+                    // a turned loop
+                    let Wall::Face(f) = face else {
+                        return Err(MakeError::Defect(Defect::Interval));
+                    };
+                    let before = (part == Part::First) != turned;
+                    let h = halves.entry(at.segment).or_insert([None, None]);
+                    if let Some(slot) = h.get_mut(usize::from(!before)) {
+                        *slot = Some(f);
+                    }
+                }
+                for (j, h) in halves {
+                    let [Some(before), Some(after)] = h else {
+                        return Err(MakeError::Defect(Defect::Interval));
+                    };
                     let slot = faces
-                        .get_mut(at.segment)
+                        .get_mut(j)
                         .ok_or(MakeError::Defect(Defect::Interval))?;
-                    *slot = Some(face);
+                    *slot = Some(Wall::Split { before, after });
                 }
                 per_loop.push(
                     faces
@@ -1209,17 +1660,26 @@ impl<'p, 'd> Build<'p, 'd> {
             let loops: Vec<_> = rings.into_iter().map(|(_, u)| u).collect();
             return Ok(Wall::Face(self.asm.face_between(surface, &loops, sides)?));
         }
-        // A vertex on an arc piece's axis has no rail: the wall closes to it.
+        // A vertex on an arc piece's axis has no rail: the wall closes to it. On a horn
+        // torus that vertex is the surface's pole, which the face's loop passes by a
+        // collapsed edge of its own (as the revolve's).
+        let pole = matches!(surface, Surface::Torus(_));
         let mut uses = Vec::with_capacity(4);
         uses.push(self.rim(p, l, i)?);
         if !self.on_axis(p, l, i + 1) {
             uses.push(self.rail(p, l, i + 1)?);
+        } else if pole {
+            let v = self.vertex(p, l, i + 1)?;
+            uses.push((self.asm.collapsed(v)?, Sense::Forward));
         }
         let (back, back_sense) = self.rim(p + 1, l, i)?;
         uses.push((back, back_sense.reversed()));
         if !self.on_axis(p, l, i) {
             let (down, down_sense) = self.rail(p, l, i)?;
             uses.push((down, down_sense.reversed()));
+        } else if pole {
+            let v = self.vertex(p, l, i)?;
+            uses.push((self.asm.collapsed(v)?, Sense::Forward));
         }
         Ok(Wall::Face(self.asm.face_between(
             surface,

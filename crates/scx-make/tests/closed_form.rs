@@ -481,7 +481,9 @@ fn the_ops_table_of_the_pin_against_closed_forms() {
     );
 
     // pi r^2 L along two lines end to end (the pin's cylinder from two lines). The frame
-    // at the first piece's start along `+z`; the section between them is no corner.
+    // at the first piece's start along `+z`; the two lines are joined into one (the pin's
+    // `join_collinear_path_lines`, #24492), so the wall is one cylinder, as the pin's
+    // `sweep_placed` builds it (its linear sweep along the path proved straight).
     let rod = [vec![circle([0.0, 0.0], 2.0)]];
     let pieces = [
         line(Point3::ORIGIN, p3(0.0, 0.0, 6.0)),
@@ -491,7 +493,7 @@ fn the_ops_table_of_the_pin_against_closed_forms() {
     let t = solid::cylinder(2.0, 10.0).unwrap();
     judge(
         &m.body,
-        &Want::of(&t, [4, 5, 3], 2),
+        &Want::of(&t, [3, 3, 2], 2),
         "sweep_circle_straight",
     );
 

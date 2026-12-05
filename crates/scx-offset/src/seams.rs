@@ -114,7 +114,7 @@ pub(crate) fn back<C>(cleared: Cleared, done: Done<C>, cx: &Cx<'_>) -> Done<C> {
     let mut draft = body.edit();
     // A face the writer refuses on its input surface keeps the turned seam, as one the
     // operation changed does.
-    if !turn_back(&mut draft, &cleared.turned, cx.doc).is_ok_and(|b| !b.is_empty()) {
+    if !turn_back(&mut draft, &cleared.turned, cx.doc).is_ok_and(|b| !b.back.is_empty()) {
         return Done::new(body, changes, report);
     }
     match draft.finish(cx.doc) {

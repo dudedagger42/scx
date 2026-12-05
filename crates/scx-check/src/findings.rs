@@ -45,6 +45,15 @@
 //!   [`Undecided::SsiRefused`] with its cause, and a pair folded onto each other along a
 //!   shared edge with tied bends is [`Undecided::FacesTangent`].
 //!
+//! and, under [`Scope::Full`], by the edges round each face ([`crate::loops`], `PF776`):
+//!
+//! - [`Finding::LoopsCross`]: two edges of a face cross away from a vertex they share, proved
+//!   deeper than the sum of their reaches;
+//! - [`Finding::EdgesOverlap`]: two edges of a face lie along each other within the
+//!   wider of their reaches, with a vertex of one in the other's middle. Edges that lie along each other from one
+//!   shared vertex to another may be a line the solid touches itself along, and are
+//!   [`Undecided::LoopsCross`] with [`Why::Contact`].
+//!
 //! and, by the radial order along the whole edge ([`crate::radial`], `CF2c`):
 //!
 //! - [`Finding::RadialOrder`]: two consecutive faces round an edge pass through each other
@@ -65,6 +74,12 @@
 //!   degenerate control row, or its net doubles back. These are the pin's sampled tests,
 //!   not proved bounds, and say so in their `basis`.
 //!
+//! and by the nesting of each face's loops ([`crate::nest_loops`], the pin's face test 37):
+//!
+//! - [`Finding::LoopNotNested`]: an inner loop lies outside the outer loop or on it, or
+//!   inside another inner loop, at its sample point. Certified containment; a containment
+//!   the enclosures leave open passes, as the pin's unknown containment does.
+//!
 //! and, under [`Scope::Full`], by the shape of each NURBS UV trim on its face
 //! ([`crate::trims`], `R10K1`, tests 11 and 13 of the pin's `SmBSplineCurve::AssertValid`):
 //!
@@ -84,8 +99,10 @@ use scx_surface::{Bracket, Flaw};
 use crate::clearance;
 use crate::cross;
 use crate::error::CheckError;
-use crate::gaps;
+use crate::gaps::{self, Found};
 use crate::health;
+use crate::loops;
+use crate::nest_loops;
 use crate::radial;
 use crate::structure::{Class, classify, pinched};
 use crate::trims;
@@ -112,7 +129,8 @@ pub enum Scope {
     Stitched,
     /// Everything: as [`Scope::Import`], the ratio limit of results of our own operations
     /// ([`Finding::WideVertex`] past twice it, a vertex from once to twice it held by its
-    /// clearance; [`Finding::WideEdge`]), faces crossing ([`Finding::FacesCross`], `CF3`)
+    /// clearance; [`Finding::WideEdge`]), faces crossing ([`Finding::FacesCross`], `CF3`),
+    /// a face's own edges crossing ([`Finding::LoopsCross`], [`Finding::EdgesOverlap`], `PF776`)
     /// and the shape of the NURBS UV trims ([`Finding::TrimShape`], `R10K1`).
     Full,
 }
@@ -250,6 +268,57 @@ pub enum Finding {
         /// the two faces' accuracies): the tolerance their intersection is found to.
         allowed: Length,
     },
+    /// The face's inner loop `inner` (an index into its loops) does not lie inside its outer
+    /// loop, or lies inside its inner loop `within` (the pin's face test 37,
+    /// [`crate::nest_loops`]): at the loop's sample point, the middle of its first use with a
+    /// pcurve. `within` is `None` where the loop is outside the outer loop or on it.
+    LoopNotNested {
+        /// The face.
+        face: FaceId,
+        /// The inner loop, by its index in the face's loops.
+        inner: usize,
+        /// The other inner loop it lies inside, by index; `None` for the outer loop.
+        within: Option<usize>,
+    },
+    /// Under [`Scope::Full`]: two edges of the face cross (`PF776`, [`crate::loops`]): the
+    /// boundary passes through itself or through another loop, away from a vertex the two
+    /// share. `depth` is how far past the other each of the two runs on both sides of the
+    /// crossing, and its lower bound is past `allowed`. `a == b` for an edge that crosses
+    /// itself.
+    LoopsCross {
+        /// The face.
+        face: FaceId,
+        /// The lower edge.
+        a: EdgeId,
+        /// The higher edge.
+        b: EdgeId,
+        /// A point at the crossing.
+        witness: Point3,
+        /// The crossing's depth.
+        depth: Bracket,
+        /// The two edges' reaches, summed.
+        allowed: Length,
+    },
+    /// Under [`Scope::Full`]: two edges of the face lie along each other (`PF776`,
+    /// [`crate::loops`]) over a run longer than ten times `allowed`, and at an end of the run
+    /// only one of them has a vertex: a spike, or a loop that runs along another unsplit.
+    EdgesOverlap {
+        /// The face.
+        face: FaceId,
+        /// The lower edge.
+        a: EdgeId,
+        /// The higher edge.
+        b: EdgeId,
+        /// The run's ends.
+        ends: [Point3; 2],
+        /// The run's length.
+        length: Bracket,
+        /// The largest distance of one edge from the other over the run; its upper bound is
+        /// within `allowed`.
+        gap: Bracket,
+        /// The wider of the two edges' reaches.
+        allowed: Length,
+    },
     /// Two consecutive faces round the edge pass through each other along it (74 §3.3,
     /// `CF2c`): the angle between the directions they leave the edge in crosses zero inside
     /// `at`, a bracket on the edge's parameter, while it is clear of zero at the middle.
@@ -330,6 +399,10 @@ pub enum Why {
     /// Two faces leave an edge in one direction (within their spread): the order is past
     /// first order and no enclosure of the bends is built.
     Tangent,
+    /// Two edges of a face lie along each other from one vertex they share to another: a
+    /// line the solid touches itself along, or two sides of a face of no width there. The
+    /// records are the same for both.
+    Contact,
 }
 
 impl core::fmt::Display for Why {
@@ -340,6 +413,7 @@ impl core::fmt::Display for Why {
             Self::AtAllowance => "the gap is the allowance, to the width the bracket closed to",
             Self::Enclosure => "the enclosure cannot be made tighter by its own cuts",
             Self::Tangent => "two faces leave the edge in one direction",
+            Self::Contact => "the edges lie along each other from one shared vertex to another",
         })
     }
 }
@@ -484,6 +558,22 @@ pub enum Undecided {
         /// The edge.
         edge: EdgeId,
     },
+    /// As [`Finding::LoopsCross`] and [`Finding::EdgesOverlap`], undecided: one entry for a
+    /// pair of edges, with the first place that could not be told.
+    LoopsCross {
+        /// The face.
+        face: FaceId,
+        /// The lower edge.
+        a: EdgeId,
+        /// The higher edge.
+        b: EdgeId,
+        /// A point of `a` near the place.
+        near: Point3,
+        /// The two edges' reaches, summed.
+        allowed: Length,
+        /// Why.
+        why: Why,
+    },
     /// As [`Finding::RadialOrder`], undecided over `at`: a piece the certificate could not
     /// close ([`Why::Precision`]), a spent share ([`Why::Exhausted`]), a geometry it could
     /// not enclose ([`Why::Enclosure`], `at` the whole interval) or faces tangent at the
@@ -560,6 +650,34 @@ pub fn faces_cross(body: &Brep, cx: &mut Cx<'_>) -> Result<Findings, CheckError>
     })
 }
 
+/// Only the part of [`check`] at [`Scope::Full`] that asks each face whether its own edges
+/// cross or lie along each other ([`Finding::LoopsCross`], [`Finding::EdgesOverlap`],
+/// [`Undecided::LoopsCross`]), with the body's class. Reads only; the work is charged to a
+/// fresh budget of `cx`'s settings.
+///
+/// # Errors
+///
+/// As [`faces_cross`].
+pub fn loops_cross(body: &Brep, cx: &mut Cx<'_>) -> Result<Findings, CheckError> {
+    cx.stop.check().map_err(|_| CheckError::Cancelled)?;
+    let mut budget = cx.budget();
+    let (class, _) = classify(body);
+    let Found {
+        mut list,
+        mut undecided,
+    } = loops::run(body, &mut budget, cx.stop)?;
+    list.sort_by_key(gaps::finding_key);
+    undecided.sort_by_key(gaps::undecided_key);
+    Ok(Findings {
+        list,
+        undecided,
+        class,
+        spent: Spent {
+            work: budget.used(),
+        },
+    })
+}
+
 /// Only the faces-crossing part of [`check`] at [`Scope::Full`], and only for the pairs
 /// given (each asked once, the lower id first, as [`faces_cross`] asks it): for a caller that
 /// knows which faces are new (a blend's room check, research 80 row `BL40`). The findings
@@ -595,7 +713,9 @@ pub fn faces_cross_pairs(
 /// (74 R6), one unit per point evaluated; an edge that spends its share is listed as
 /// undecided with what it reached, and its unspent share passes to the edges after it.
 /// The radial order then shares what is left the same way over the edges with two fins or
-/// more, one unit per fin's normal enclosed over a piece.
+/// more, one unit per fin's normal enclosed over a piece. The loops' nesting
+/// charges one unit per containment it asks. Under [`Scope::Full`] the face
+/// pairs, then the faces' own edges, share what is left in turn.
 ///
 /// # Errors
 ///
@@ -603,6 +723,61 @@ pub fn faces_cross_pairs(
 /// [`CheckError::Cancelled`] when `cx.stop` is set. Neither says anything about the body.
 pub fn check(body: &Brep, cx: &mut Cx<'_>, scope: Scope) -> Result<Findings, CheckError> {
     check_proved(body, &[], cx, scope)
+}
+
+/// The gaps alone of [`check`] (the pin's `Bad Gap` tests, `SmBrep::Test #0` to `#4`, as
+/// its `heal::bad_gaps` asks them): each edge against its faces, its uses and its vertices
+/// and its own extent, and under [`Scope::Full`] the ratio limit, with [`check`]'s
+/// allowances and budget shares. No structure, clearance, radial or crossing test is asked,
+/// so a caller that only needs the gaps does not pay for those. `class` is the body's.
+///
+/// # Errors
+///
+/// [`CheckError::Cancelled`] when `cx.stop` is set; [`CheckError::Exhausted`] is never
+/// given (an edge that spends its share is listed as undecided).
+pub fn gaps(body: &Brep, cx: &mut Cx<'_>, scope: Scope) -> Result<Findings, CheckError> {
+    cx.stop.check().map_err(|_| CheckError::Cancelled)?;
+    let mut budget = cx.budget();
+    let found = gaps::run(body, scope, &[], &mut budget, cx.stop)?;
+    let (mut list, mut undecided) = (found.list, found.undecided);
+    list.sort_by_key(gaps::finding_key);
+    undecided.sort_by_key(gaps::undecided_key);
+    Ok(Findings {
+        list,
+        undecided,
+        class: classify(body).0,
+        spent: Spent {
+            work: budget.used(),
+        },
+    })
+}
+
+/// Whether one vertex's ball or one edge's tube, at its recorded reach whatever its width,
+/// reaches an entity it does not bound (the pin's `vertex_ball_reaches` and
+/// `edge_tube_reaches_trimmed`, which `heal::bad_gaps` asks of each tolerance it grows):
+/// [`check`]'s search, asked of `entity` alone. Clean when the ball or tube is proved clear;
+/// otherwise one [`Finding::TubeNotClear`] or [`Undecided::TubeNotClear`], at the first
+/// entity it is not proved clear of. A face, or an entity the body does not have, is clean.
+///
+/// # Errors
+///
+/// As [`gaps`].
+pub fn tube_clearance(
+    body: &Brep,
+    entity: Entity,
+    cx: &mut Cx<'_>,
+) -> Result<Findings, CheckError> {
+    cx.stop.check().map_err(|_| CheckError::Cancelled)?;
+    let mut budget = cx.budget();
+    let found = tube::one(body, entity, &mut budget, cx.stop)?;
+    Ok(Findings {
+        list: found.list,
+        undecided: found.undecided,
+        class: classify(body).0,
+        spent: Spent {
+            work: budget.used(),
+        },
+    })
 }
 
 /// [`check`], taking what the body's builder proved of its uses (`PF107`): under
@@ -643,11 +818,13 @@ pub fn check_proved(
     let tubes = tube::run(body, scope, &mut budget, cx.stop)?;
     let order = radial::run(body, &mut budget, cx.stop)?;
     let flaws = health::run(body, &mut budget, cx.stop)?;
+    let unnested = nest_loops::run(body, &mut budget, cx.stop)?;
     list.extend(found.list);
     list.extend(clear.list);
     list.extend(tubes.list);
     list.extend(order.list);
     list.extend(flaws);
+    list.extend(unnested);
     let mut undecided = found.undecided;
     undecided.extend(clear.undecided);
     undecided.extend(tubes.undecided);
@@ -656,6 +833,9 @@ pub fn check_proved(
         let crossed = cross::run(body, &mut budget, cx.stop)?;
         list.extend(crossed.list);
         undecided.extend(crossed.undecided);
+        let looped = loops::run(body, &mut budget, cx.stop)?;
+        list.extend(looped.list);
+        undecided.extend(looped.undecided);
         list.extend(trims::run(body, &mut budget, cx.stop)?);
     }
     list.sort_by_key(gaps::finding_key);

@@ -15,7 +15,8 @@
 //! - **An end moved** (the face `x = 10`): the blend runs on along the longer edge.
 //! - **Both supports moved by `d`** (an exact circle): the round's offset, radius `r + d`,
 //!   on the block grown by `d` at the top and front; a collapse (`r + d ≤ 0`) leaves the edge
-//!   sharp.
+//!   sharp. Any other round is moved in place, against Steiner's formula, or refused where it
+//!   folds.
 //!
 //! Every result checks as `Class::Solid` and encodes to the same bytes on a second run.
 
@@ -33,14 +34,18 @@ use scx_blend::{BlendAsk, Size as AskSize, blend};
 use scx_brep::op::{Cx, Done, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeShape, FaceId};
 use scx_check::{Class, Scope};
-use scx_mass::{RelAccuracy, volume};
+use scx_mass::{RelAccuracy, edge_length, volume};
 use scx_num::budget::{Budget, Stop};
+use scx_num::cert::{Basis, Owed};
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_offset::{BlendWhy, Join, Offset, OffsetError, OffsetUnsupported, offset_faces};
+use scx_offset::{
+    BlendWhy, Join, Offset, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported,
+    Part, offset_faces,
+};
 use scx_surface::blend::{Fullness, Rho, Section, Size, SmoothOrder};
 use scx_surface::{Definition, NetProof, Surface};
 
@@ -138,6 +143,17 @@ fn vol(b: &Brep) -> f64 {
         b,
         RelAccuracy::new(1e-10).unwrap(),
         &mut Scratch::new(),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap()
+    .value
+}
+
+fn length(e: scx_brep::Edge<'_>) -> f64 {
+    edge_length(
+        e,
+        RelAccuracy::new(1e-10).unwrap(),
         &mut Budget::unlimited(),
         &Stop::new(),
     )
@@ -309,8 +325,80 @@ fn a_circular_round_with_both_supports_moved_is_its_exact_offset() {
     );
 }
 
+/// A round that is no constant circle, both its supports moved by `d`, is moved in place (row
+/// `PF742`). The block's profile from the back edge over the top, round the corner and down the
+/// front is one smooth convex line of length `l` that turns a right angle, so a slab of
+/// thickness `d` on it has the area `l d + π d² / 4` (Steiner), inward too while `d` is under the
+/// round's least radius.
 #[test]
-fn a_blend_asked_apart_from_its_supports_and_an_inexact_offset_are_typed() {
+fn a_round_that_is_no_circle_moves_in_place_with_both_its_supports() {
+    let b = blended(Section::Conic(Rho::new(0.5).unwrap()));
+    let (rf, t, f) = (round(&b), top(&b), front(&b));
+    let arc = b
+        .face(end(&b))
+        .unwrap()
+        .uses()
+        .map(scx_brep::Use::edge)
+        .find(|e| e.fins().any(|n| n.face == rf))
+        .unwrap();
+    let ends = arc.ends().map(|v| b.vertex(v).unwrap().point());
+    let flats: f64 = ends
+        .iter()
+        .map(|p| if p.y > 1e-9 { 10.0 - p.y } else { p.z })
+        .sum();
+    let l = flats + length(arc);
+    for d in [1.0, -0.8] {
+        let want = vol(&b) + 10.0 * (l * d + FRAC_PI_4 * d * d);
+        let out = offset_to(&b, &[(t, d), (f, d)], want, 2e-5);
+        // asked by name with its supports, it is the same body
+        let by_name = offset_to(&b, &[(rf, d), (t, d), (f, d)], want, 2e-5);
+        assert!((vol(&out) - vol(&by_name)).abs() < 1e-9);
+        let moved = out.face(rf).unwrap();
+        assert!(matches!(moved.surface(), Surface::Nurbs(_)));
+        for u in moved.uses() {
+            let r = u.edge().accuracy().unwrap();
+            assert!(
+                matches!(
+                    r.basis,
+                    Basis::Sampled {
+                        owed: Owed::MovedRound
+                    }
+                ),
+                "{r:?}"
+            );
+        }
+    }
+}
+
+/// A round moved inward past its least radius of curvature folds. The parabola of the control
+/// triangle with legs of 2 has the least radius `√2`, at its middle.
+#[test]
+fn a_round_too_tight_for_the_move_is_refused_as_a_fold() {
+    let b = blended(Section::Conic(Rho::new(0.5).unwrap()));
+    let (rf, t, f) = (round(&b), top(&b), front(&b));
+    for d in [-1.45, -3.0] {
+        let got = offset(&b, &[(t, d), (f, d)]).unwrap_err();
+        let OffsetError::Faces(OffsetFacesError::Face {
+            face,
+            cause:
+                OffsetSurfaceError::Collapses {
+                    part: Part::Fold { .. },
+                    radius,
+                    at,
+                },
+        }) = got
+        else {
+            panic!("{got:?}")
+        };
+        assert_eq!(face, rf);
+        // the fold is read where the fit is judged: at a radius between the least and the move
+        assert!(radius < 0.0 && (radius + d.abs() - at.abs()).abs() < 1e-12);
+        assert!(at.abs() > 2.0_f64.sqrt() - 1e-6 && at.abs() < d.abs());
+    }
+}
+
+#[test]
+fn a_blend_asked_apart_from_its_supports_is_typed() {
     let b = blended(g2());
     let rf = round(&b);
     let blend_refused = |asks: &[(FaceId, f64)], want: BlendWhy| {
@@ -325,5 +413,8 @@ fn a_blend_asked_apart_from_its_supports_and_an_inexact_offset_are_typed() {
     };
     blend_refused(&[(rf, 1.0)], BlendWhy::Distance);
     blend_refused(&[(rf, 1.0), (top(&b), 1.0)], BlendWhy::Distance);
-    blend_refused(&[(top(&b), 1.0), (front(&b), 1.0)], BlendWhy::NotExact);
+    // a smooth round with both its supports is not moved in place (PF918); the pin refuses it too
+    for d in [1.0, -0.8] {
+        blend_refused(&[(top(&b), d), (front(&b), d)], BlendWhy::NotExact);
+    }
 }

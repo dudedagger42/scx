@@ -33,10 +33,17 @@
 //! **Blended toes.** A convex arc of radius `R` between the toes and at each toe a concave arc
 //! of radius `r`, tangent to the chord's line at its outer end and to the convex arc at the
 //! toe. With half the chord `a`, `x = a + o`: `R + r = (x² + h²) / 2h`, `R = a (R + r) / x`.
-//! The blend runs along the chord's line, so it is built only where the sides beyond the toes
-//! do: [`Channel::depth_normal`] given and square to the chord, else
-//! [`FillFailure::BlendedToesOffChord`]. An overlap within the zone is built with sharp toes
-//! ([`FillNote::SharpToes`]).
+//! The sides beyond the toes run square to [`Channel::depth_normal`], so blended toes are built
+//! only where it is given, else [`FillFailure::BlendedToesOffChord`]. Where it is square to the
+//! chord the blends run along the chord's line (the formulas above). **At two levels** (plates
+//! offset, or of unequal thickness on the root side: the chord is not square to the normal) the
+//! convex arc is the one above, and each blend is the circle tangent to its own side `o` past
+//! its own toe and to that arc: radius `r = (|T - C|^2 - R^2) / 2 (R - n . (T - C))`, `T` the
+//! blend's outer end, `C` the arc's centre, `n` the side's outward normal (for level sides this
+//! is the `r` above), taken about the arc's top so a large `R` does not cancel (#23749). Where a
+//! blend has no such circle (the toes' levels too far apart for the overlap and the height) the
+//! face is refused as [`FillFailure::BlendedToesOffChord`], with no fit. An overlap within the
+//! zone is built with sharp toes ([`FillNote::SharpToes`]).
 //!
 //! **Depth `s`.** From the deeper toe along `-depth_normal` where given (the fill's bottom
 //! square to it), else from the chord. The rest of the channel stays empty, and the second
@@ -59,11 +66,12 @@
 //! |---|---|
 //! | `prism::fill::fill` | [`fill`] (whole) |
 //! | `build`, `check_input`, `scale`, `second`, `finite` | [`fill`] and its private parts (whole) |
-//! | `close`, `sagitta_arc`, `arc_about` | [`close`] (whole) |
+//! | `close`, `close_beside`, `sagitta_arc`, `arc_about` | [`close`], and its private two-level form `close_beside` (whole) |
+//! | `two_level_blend`, `two_level_fit` (#23749) | private, same rules |
 //! | `arc_clearance`, `leaving`, `roots` | [`arc_clearance`] (whole) |
 //! | `cut_chain`, `part` | [`cut_chain`] (whole) |
 //! | `margin`, `margin_of` (#22504) | [`margin`], and the fill's own `delta` |
-//! | `shallow`, `toes`, `check_face`, `unbuilt` | private, same rules (the arc floor is the radius bound only: scx builds any arc above the zone, the pin's conic-window sweep floor is its circle builder's) |
+//! | `shallow`, `toes`, `check_face`, `unbuilt` | private, same rules; `toes` takes whether a depth normal is given (the sides' direction), `unbuilt` is told apart for two-level toes (the arc floor is the radius bound only: scx builds any arc above the zone, the pin's conic-window sweep floor is its circle builder's) |
 //! | `loop_crosses`, `near_miss`, `check_regions` over the loop | [`Region::new`] (replaced by the certified check; `MAX_SEGMENTS` is not needed) |
 //! | `FillFailure` (`error::fill`), `InvalidInput` strings | [`FillFailure`], [`FillInvalid`], [`FillError`] (typed) |
 //! | `k.tolerances.zone_tol_3d` | the [`Resolution`]'s zone |
@@ -203,6 +211,11 @@ impl fmt::Display for FillFailure {
                 f,
                 "{side}: the sides beyond blended toes do not run along the chord between them"
             ),
+            Self::NoTouchingLine => f.write_str("no line touches both walls from that side"),
+            Self::FaceBelowRoot { below } => write!(
+                f,
+                "a face {below} below the touching line reaches the walls' root"
+            ),
         }
     }
 }
@@ -249,6 +262,15 @@ pub enum FillFailure {
     BlendedToesOffChord {
         /// Which face.
         side: FillSide,
+    },
+    /// No line touches both walls of a bridge from the side asked ([`crate::bridge`]), or the
+    /// walls' nearest points are not on the walls.
+    NoTouchingLine,
+    /// A bridge's face lowered by `below` reaches a wall's root ([`crate::bridge`]). The fit is
+    /// the deepest `below` that builds.
+    FaceBelowRoot {
+        /// The depth asked for.
+        below: f64,
     },
 }
 
@@ -591,13 +613,24 @@ fn build(
     // heights: a height fit cannot make blended toes build where the sides do not allow them)
     let second_used = through && !cut;
     let mut shallow_options = *options;
-    // the sides beyond a face's toes run along its chord: the depth normal given, square to it
-    let along = |p: Point2, q: Point2| normal.is_some_and(|n| (q - p).dot(n).abs() <= eps);
+    // the sides beyond a face's toes: square to the depth normal, each at its own toe's level;
+    // `beside` gives their direction from `p`'s toe towards `q`'s where the chord is not square
+    // to the normal (the toes at two levels), `None` where it is (or no normal is given)
+    let beside = |p: Point2, q: Point2| {
+        normal.filter(|n| (q - p).dot(*n).abs() > eps).map(|n| {
+            let along = Vec2::new(n.y, -n.x);
+            if along.dot(q - p) >= 0.0 {
+                along
+            } else {
+                -along
+            }
+        })
+    };
     shallow_options.face = toes(
         FillSide::Face,
         options.face,
         0.5 * l0.distance(r0),
-        along(l0, r0),
+        normal.is_some(),
         (zone, eps),
         &mut notes,
     )?;
@@ -606,44 +639,40 @@ fn build(
             FillSide::Second,
             second(options),
             0.5 * rb.distance(lb),
-            along(rb, lb),
+            normal.is_some(),
             (zone, eps),
             &mut notes,
         )?);
     }
     let face_floor;
-    (shallow_options.face, face_floor) = shallow(
-        FillSide::Face,
-        l0,
-        r0,
-        shallow_options.face,
-        zone,
-        &mut notes,
-    )?;
+    let face_asked = shallow_options.face;
+    (shallow_options.face, face_floor) =
+        shallow(FillSide::Face, l0, r0, face_asked, zone, &mut notes)
+            .map_err(|e| two_level_fit(e, FillSide::Face, l0, r0, face_asked, beside(l0, r0)))?;
     let mut second_floor = 0.0;
     if second_used {
-        let (contour, floor) = shallow(
-            FillSide::Second,
-            rb,
-            lb,
-            second(&shallow_options),
-            zone,
-            &mut notes,
-        )?;
+        let second_asked = second(&shallow_options);
+        let (contour, floor) = shallow(FillSide::Second, rb, lb, second_asked, zone, &mut notes)
+            .map_err(|e| {
+                two_level_fit(e, FillSide::Second, rb, lb, second_asked, beside(rb, lb))
+            })?;
         shallow_options.second_face = Some(contour);
         second_floor = floor;
     }
     let options = &shallow_options;
     if second_used {
-        check_face(FillSide::Second, rb, lb, second(options), eps)?;
+        check_face(FillSide::Second, rb, lb, second(options), eps).map_err(|e| {
+            two_level_fit(e, FillSide::Second, rb, lb, second(options), beside(rb, lb))
+        })?;
     }
-    check_face(FillSide::Face, l0, r0, options.face, eps)?;
+    check_face(FillSide::Face, l0, r0, options.face, eps)
+        .map_err(|e| two_level_fit(e, FillSide::Face, l0, r0, options.face, beside(l0, r0)))?;
     let second_path = if second_used {
-        close(rb, lb, second(options))
+        close_beside(rb, lb, second(options), beside(rb, lb))
     } else {
         None
     };
-    let face_path = close(l0, r0, options.face);
+    let face_path = close_beside(l0, r0, options.face, beside(l0, r0));
     // a concave face: the deepest that touches none of the section's other sides
     let walls: Vec<Seg2> = right_wall.iter().chain(&left_wall).copied().collect();
     let mut limits = Vec::new();
@@ -710,10 +739,18 @@ fn build(
         };
         return Err(refused(why, Some(fit)));
     }
+    // blended toes at two levels with no blend circle: refused as such, not as too high
+    let unbuilt_at = |side: FillSide, p: Point2, q: Point2, contour: Contour| match contour {
+        Contour::ConvexBlended { .. } if beside(p, q).is_some() => {
+            refused(FillFailure::BlendedToesOffChord { side }, None)
+        }
+        _ => unbuilt(side, p, q, contour),
+    };
     if second_used {
-        bottom = second_path.ok_or_else(|| unbuilt(FillSide::Second, rb, lb, second(options)))?;
+        bottom =
+            second_path.ok_or_else(|| unbuilt_at(FillSide::Second, rb, lb, second(options)))?;
     }
-    let face = face_path.ok_or_else(|| unbuilt(FillSide::Face, l0, r0, options.face))?;
+    let face = face_path.ok_or_else(|| unbuilt_at(FillSide::Face, l0, r0, options.face))?;
 
     // the loop, clockwise: face, right wall down, bottom, left wall up
     let mut segs = face.clone();
@@ -964,6 +1001,14 @@ fn on_seg(s: &Seg2, p: Point2, tol: f64) -> bool {
 /// order); `None` for a convex or concave arc past half a circle.
 #[must_use]
 pub fn close(p: Point2, q: Point2, contour: Contour) -> Option<Vec<Seg2>> {
+    close_beside(p, q, contour, None)
+}
+
+/// [`close`] with blended toes run out along `beside` (a unit vector from `p`'s side towards
+/// `q`'s, square to the sides' outward normal) on sides at two levels, each blend tangent to its
+/// own side and to the crest's arc (see the module's docs); `None` also where a blend has no such
+/// circle. With `beside` `None` the sides run along the chord.
+fn close_beside(p: Point2, q: Point2, contour: Contour, beside: Option<Vec2>) -> Option<Vec<Seg2>> {
     let chord = q - p;
     let c = chord.length();
     if !(c.is_finite() && c > 0.0) {
@@ -990,10 +1035,27 @@ pub fn close(p: Point2, q: Point2, contour: Contour) -> Option<Vec<Seg2>> {
             let small = sum - big;
             let at = |u: f64, v: f64| m + e * u + n * v;
             let c_main = at(0.0, h - big);
-            let (c_left, c_right) = (at(-x, small), at(x, small));
-            let inflect = |c_blend: Point2| c_main + (c_blend - c_main) * (big / sum);
-            let (i_left, i_right) = (inflect(c_left), inflect(c_right));
-            let (t_left, t_right) = (at(-x, 0.0), at(x, 0.0));
+            let ((c_left, i_left, t_left), (c_right, i_right, t_right)) = match beside {
+                None => {
+                    let (c_left, c_right) = (at(-x, small), at(x, small));
+                    let inflect = |c_blend: Point2| c_main + (c_blend - c_main) * (big / sum);
+                    (
+                        (c_left, inflect(c_left), at(-x, 0.0)),
+                        (c_right, inflect(c_right), at(x, 0.0)),
+                    )
+                }
+                Some(along) => {
+                    // each blend: the circle tangent to its side `o` past its toe and to the arc
+                    let out = left_normal(along);
+                    let top = at(0.0, h);
+                    let blend = |toe: Point2, run: f64| {
+                        let t = toe + along * run;
+                        let (r, inflect) = two_level_blend(t - top, n, out, big)?;
+                        Some((t + out * r, top + inflect, t))
+                    };
+                    (blend(p, -o)?, blend(q, o)?)
+                }
+            };
             Some(vec![
                 Seg2::Line { a: p, b: t_left },
                 arc_about(c_left, t_left, i_left, true)?,
@@ -1012,6 +1074,56 @@ pub fn close(p: Point2, q: Point2, contour: Contour) -> Option<Vec<Seg2>> {
 fn sagitta_arc(p: Point2, q: Point2, sagitta: f64) -> Option<Seg2> {
     let bulge = -2.0 * sagitta / (q - p).length();
     bulge_arc(Vertex { at: p, bulge }, q).ok()
+}
+
+/// A blend on a side at its own level (see the module's docs): the circle tangent to the side at
+/// `t` (its outward normal `out`, a unit vector) and to the crest's arc, of radius `big` and its
+/// top `top` (`w = t - top`; the arc's centre lies `big` below `top` along `n`, the chord's unit
+/// normal). Its radius `r` and where it meets the arc, from `top`; `None` where no such circle is
+/// outside the arc (`r` not finite and positive).
+///
+/// Numerics: `|T - C|^2 - R^2` and `R - out . (T - C)` cancel badly when `R` is large (a crest
+/// low over a long chord), so both are taken about the arc's top, not its centre:
+/// `T - C = w + R n` gives `|T - C|^2 - R^2 = |w|^2 + 2 R (n . w)` and
+/// `R - out . (T - C) = R |out - n|^2 / 2 - out . w` (`out` and `n` unit vectors), with no `R^2`
+/// and no `1 - out . n`; the meeting point is `R / (R + r) (w + r (out - n))` from `top`, with
+/// no `R` subtracted (the pin's review on #23749).
+fn two_level_blend(w: Vec2, n: Vec2, out: Vec2, big: f64) -> Option<(f64, Vec2)> {
+    let tilt = out - n;
+    let power = w.dot(w) + 2.0 * big * n.dot(w);
+    let reach = 0.5 * big * tilt.dot(tilt) - out.dot(w);
+    let r = power / (2.0 * reach);
+    (r.is_finite() && r > 0.0).then(|| (r, (w + tilt * r) * (big / (big + r))))
+}
+
+/// A fit offered for blended toes at two levels (`along` given) that the blends would not build
+/// at: refused as such instead, with no fit (the pin's review on #23749). Any other refusal is
+/// `err`.
+fn two_level_fit(
+    err: FillError,
+    side: FillSide,
+    p: Point2,
+    q: Point2,
+    contour: Contour,
+    along: Option<Vec2>,
+) -> FillError {
+    match (contour, along, err.fit()) {
+        (Contour::ConvexBlended { overlap, .. }, Some(_), Some(fit))
+            if close_beside(
+                p,
+                q,
+                Contour::ConvexBlended {
+                    height: fit,
+                    overlap,
+                },
+                along,
+            )
+            .is_none() =>
+        {
+            refused(FillFailure::BlendedToesOffChord { side }, None)
+        }
+        _ => err,
+    }
 }
 
 /// The arc about `centre` from `p` to `q`, counter-clockwise when `ccw`, as the polyline arc
@@ -1465,5 +1577,48 @@ fn part(seg: &Seg2, t: f64) -> Seg2 {
             sweep: sweep * t,
         },
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review on #23749: a crest 0.001 over a chord 2000 long (its arc's radius about 5e8), the
+    /// right toe 0.001 lower, blends running 0.1 out. Taken about the arc's centre the blends'
+    /// radii are lost to cancellation (one came out 113792 against 44448); taken about its top
+    /// they keep it. The exact radii from a 60-digit evaluation of the same construction:
+    /// 44448.3950179544266 (left) and 48004.6079815838692 (right). (The built face is not
+    /// asked through [`fill`]: a section whose blends leave their sides by 1e-7 under arcs of
+    /// 5e8 is within the certified region check's zone at any resolution.)
+    #[test]
+    fn a_two_level_blend_keeps_its_radius_under_a_large_crest_arc() {
+        let (p, q) = (Point2::new(-1000.0, 0.0), Point2::new(1000.0, -0.001));
+        let up = Vec2::new(0.0, 1.0);
+        let along = Vec2::new(up.y, -up.x);
+        let face = close_beside(
+            p,
+            q,
+            Contour::ConvexBlended {
+                height: 0.001,
+                overlap: 0.1,
+            },
+            Some(along),
+        )
+        .unwrap();
+        let radii: Vec<f64> = face
+            .iter()
+            .filter_map(|s| match *s {
+                Seg2::Arc { radius, .. } => Some(radius),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(radii.len(), 3, "{radii:?}");
+        for (got, want) in [
+            (radii[0], 44_448.395_017_954_43),
+            (radii[2], 48_004.607_981_583_87),
+        ] {
+            assert!((got - want).abs() <= 1e-9 * want, "{got} != {want}");
+        }
     }
 }

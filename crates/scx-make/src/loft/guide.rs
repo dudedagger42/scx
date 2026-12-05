@@ -59,8 +59,8 @@ pub const MAX_WIRES: usize = 257;
 pub struct RailNode {
     /// The rail's parameter.
     pub t: f64,
-    /// The wire's parameter, `u` of the skin: segment `j` of the matched sections is on
-    /// `[j, j + 1]`.
+    /// The wire's parameter, `u` of the skin: wall `j`'s segment of the matched sections, or its
+    /// run ([`Section::with_joins`](super::Section::with_joins)), is on `[j, j + 1]`.
     pub u: f64,
 }
 
@@ -162,8 +162,9 @@ fn loft_guided_within(
 ) -> Result<Made<LoftFaces>, MakeError> {
     let doc = cx.doc;
     let stop = cx.stop;
+    super::leave::plain_only(how.ends)?;
     check_tolerance(tolerance, *doc)?;
-    let plan = Plan::new(sections, how, *doc, budget, stop)?;
+    let plan = Plan::new(sections, how, &[], *doc, budget, stop)?;
     guided(&plan, guides, tolerance, *doc, budget, stop)
 }
 
@@ -202,7 +203,7 @@ pub(super) fn guided(
     let skin = |wires: &CompatibleCurves<3>, v: &[f64]| plan.skin(wires, v);
     let done = rounds(
         start,
-        plan.pieces() as f64,
+        plan.walls() as f64,
         guides,
         tolerance,
         &skin,

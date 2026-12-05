@@ -10,8 +10,9 @@
 //! [`NotOneSurface::Opposite`]. Every other pair (a cylinder on another frame, NURBS and
 //! procedural surfaces) is proved by the pin's drop grid ([`face_covers`], over
 //! [`Surface::covers`], row `PT64c`), each face's uv box against the other's surface: the
-//! middle, the corners and a 6 x 6 grid within `Resolution::approx`, inside the surface's
-//! domain, the normals agreeing in sense. That proof is [`Basis::Sampled`], owed
+//! middle, the corners and a 6 x 6 grid within `Resolution::approx`, on the surface grown to
+//! its reach where its kind allows and proved not to fold over the domain the drops need
+//! ([`Surface::covers_grown`]), the normals agreeing in sense. That proof is [`Basis::Sampled`], owed
 //! [`Owed::SurfaceCover`]: the samples are proved, the surface between them is not. A pair
 //! whose middle already misses (a cylinder and the plane of its cap) is
 //! [`NotOneSurface::Kind`].
@@ -41,9 +42,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::{Brep, EdgeId, EdgeShape, Entity, FaceId};
 use scx_num::budget::{Budget, Stop};
+use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
 use scx_num::units::Length;
-use scx_surface::{Cover, NotNear, Plane, Surface, SurfaceError, plane_bound};
+use scx_surface::{Cover, GrownCover, NotNear, Plane, Surface, SurfaceError, plane_bound};
 
 use crate::error::{BodyqError, BodyqRefusal};
 
@@ -66,9 +68,12 @@ pub enum NotOneSurface {
     Apart(Length),
     /// A face reaches infinity or cannot be boxed, so its extent is not known.
     NoBox,
-    /// A drop from the face lands outside the other surface's domain: that surface would
-    /// have to grow to cover it (Open, the pin's domain growth and fold rule).
+    /// A drop from the face lands outside the other surface's domain grown to its reach
+    /// ([`Surface::reach`]).
     Outside,
+    /// The other surface grown over the domain the drops need folds past its own domain, or
+    /// that is not proved (the pin's fold rule, [`Surface::grown_over`]).
+    Folds,
     /// The nearest-point search of a drop failed inside.
     Undecided,
 }
@@ -350,9 +355,12 @@ fn by_cover(body: &Brep, a: FaceId, b: FaceId) -> bool {
 }
 
 /// Whether face `f`'s uv box lies on `onto` within `approx` by the pin's drop grid
-/// ([`Surface::covers`], `cover_coincident_surface_inner`): the largest distance found.
-/// A drop at the middle that already misses is [`NotOneSurface::Kind`] (a crease, not a
-/// near miss). [`Basis::Sampled`](scx_num::cert::Basis::Sampled), owed
+/// ([`Surface::covers_grown`], `cover_coincident_surface_inner`): the largest distance found.
+/// `onto` is grown past its domain where its kind allows (its reach), and a continuation that
+/// folds over the domain the feet need is [`NotOneSurface::Folds`]; [`face_covers_grown`]
+/// also gives the feet's box. A drop at the middle that already misses is
+/// [`NotOneSurface::Kind`] (a crease, not a near miss).
+/// [`Basis::Sampled`](scx_num::cert::Basis::Sampled), owed
 /// [`Owed::SurfaceCover`](scx_num::cert::Owed::SurfaceCover): the samples are proved, the
 /// surface between them is not.
 ///
@@ -367,25 +375,42 @@ pub fn face_covers(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Result<f64, NotOneSurface>, BodyqError> {
+    Ok(face_covers_grown(body, f, onto, approx, budget, stop)?.map(|(max, _)| max))
+}
+
+/// [`face_covers`] with the box of the feet on `onto` grown: the largest distance found and
+/// that box, from which [`Surface::grown_over`] makes the surface over the domain they need.
+///
+/// # Errors
+///
+/// [`BodyqError::Exhausted`] and [`BodyqError::Cancelled`].
+pub fn face_covers_grown(
+    body: &Brep,
+    f: FaceId,
+    onto: &Surface,
+    approx: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Result<(f64, Extent2d), NotOneSurface>, BodyqError> {
     let Some(face) = body.face(f) else {
         return Ok(Err(NotOneSurface::NoBox));
     };
     let Some(region) = face.uv_box() else {
         return Ok(Err(NotOneSurface::NoBox));
     };
+    let mid = region.evaluate(0.5, 0.5);
     Ok(
-        match onto.covers(face.surface(), &region, approx, budget, stop) {
-            Ok(Cover::Within { max, .. }) => Ok(max),
-            Ok(Cover::Apart { at, .. } | Cover::Outside { at })
-                if at == region.evaluate(0.5, 0.5) =>
-            {
+        match onto.covers_grown(face.surface(), &region, approx, budget, stop) {
+            Ok(GrownCover::Within { max, reached, .. }) => Ok((max, reached)),
+            Ok(GrownCover::Not(Cover::Apart { at, .. } | Cover::Outside { at })) if at == mid => {
                 Err(NotOneSurface::Kind)
             }
-            Ok(Cover::Apart { distance, .. }) => {
+            Ok(GrownCover::Not(Cover::Apart { distance, .. })) => {
                 Err(NotOneSurface::Apart(Length::from_mm(distance)))
             }
-            Ok(Cover::Outside { .. }) => Err(NotOneSurface::Outside),
-            Ok(Cover::Opposite) => Err(NotOneSurface::Opposite),
+            Ok(GrownCover::Not(Cover::Outside { .. })) => Err(NotOneSurface::Outside),
+            Ok(GrownCover::Not(Cover::Opposite)) => Err(NotOneSurface::Opposite),
+            Ok(GrownCover::Folds { .. }) => Err(NotOneSurface::Folds),
             Err(SurfaceError::Exhausted(e)) => return Err(e.into()),
             Err(SurfaceError::Stopped) => return Err(BodyqError::Cancelled),
             Ok(_) | Err(_) => Err(NotOneSurface::Undecided),

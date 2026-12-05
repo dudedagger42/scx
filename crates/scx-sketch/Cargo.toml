@@ -7,6 +7,7 @@ license.workspace = true
 version.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+autotests = false
 
 # SK1 needs the rings, the exact predicates, fmath and frames (scx-num). The solver (SK2)
 # and the profile hand-off (SK3) add scx-planar, which layers.txt already orders below this
@@ -18,3 +19,8 @@ scx-planar = { path = "../scx-planar" }
 
 [lints]
 workspace = true
+
+# One test program for every file of tests/ (tests/all.rs; `cargo xtask test-list` rewrites it).
+[[test]]
+name = "all"
+path = "tests/all.rs"

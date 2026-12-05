@@ -6,9 +6,10 @@ use core::fmt;
 
 use super::StructureCause as C;
 use crate::record::blend::{
-    BlendDefinition, BlendDefinitionRecord, ChamferKindRecord, ChamferRecord, ChamferSizeRecord,
-    ExactClassRecord, ExactRoundDefinition, NurbsCurveRecord, NurbsSurfaceRecord,
-    ProceduralBlendRecord, RadiusRecord, RevolutionRecord, SupportRecord,
+    BlendDefinition, BlendDefinitionRecord, BlendOffsetRecord, ChamferKindRecord, ChamferRecord,
+    ChamferSizeRecord, ExactClassRecord, ExactRoundDefinition, NurbsCurveRecord,
+    NurbsSurfaceRecord, OffsetDefinitionRecord, PlaneSupportRecord, ProceduralBlendRecord,
+    RadiusRecord, RevolutionRecord, SupportRecord,
 };
 
 /// How deep blends nest in blends, the outermost one counted.
@@ -40,6 +41,8 @@ pub enum BlendWhy {
     SurfaceNumbers,
     /// A cone or cylinder support's numbers are not finite.
     SupportNumbers,
+    /// A plane support's numbers are not finite, or a scale is zero.
+    PlaneSupport,
     /// Blends nest past [`MAX_BLEND_DEPTH`].
     TooDeep,
     /// A definition's numbers are not finite.
@@ -66,6 +69,12 @@ pub enum BlendWhy {
     BallRadius,
     /// A ball's section is order 1 with no chamfer.
     BallOrder,
+    /// An offset's distance is zero: it is its base.
+    OffsetDistance,
+    /// An offset's bound is negative.
+    OffsetBound,
+    /// An offset's map has no scale in a direction.
+    OffsetMap,
 }
 
 impl fmt::Display for BlendWhy {
@@ -82,6 +91,7 @@ impl fmt::Display for BlendWhy {
             Self::SurfaceWeights => "a rational surface has a finite weight per point",
             Self::SurfaceNumbers => "a surface's numbers are finite",
             Self::SupportNumbers => "a cone or cylinder's numbers are finite",
+            Self::PlaneSupport => "a plane's numbers are finite with non-zero scales",
             Self::TooDeep => "blends nest at most 3 definitions deep",
             Self::DefinitionNumbers => "a definition's numbers are finite",
             Self::Setbacks => {
@@ -99,6 +109,9 @@ impl fmt::Display for BlendWhy {
             Self::ExactSetbacks => "an exact round's chamfer is of offsets",
             Self::BallRadius => "the ball's radius is positive",
             Self::BallOrder => "an exact round's section is the ball's circle",
+            Self::OffsetDistance => "an offset's distance is not zero",
+            Self::OffsetBound => "an offset's bound is not negative",
+            Self::OffsetMap => "an offset's map has a scale each way",
         })
     }
 }
@@ -176,14 +189,24 @@ fn surface(s: &NurbsSurfaceRecord, field: &'static str) -> R {
     Ok(())
 }
 
+fn plane_finite(p: &PlaneSupportRecord) -> bool {
+    points_finite(&[p.origin, p.x_axis, p.y_axis])
+        && finite(&p.uv_scale)
+        && p.uv_scale.iter().all(|&s| s != 0.0)
+}
+
 fn support_form(
     form: &NurbsSurfaceRecord,
     revolution: Option<&RevolutionRecord>,
+    plane: Option<&PlaneSupportRecord>,
     field: &'static str,
 ) -> R {
     surface(form, field)?;
     if revolution.is_some_and(|r| !revolution_finite(r)) {
         return Err(refuse(field, BlendWhy::SupportNumbers));
+    }
+    if plane.is_some_and(|p| !plane_finite(p)) {
+        return Err(refuse(field, BlendWhy::PlaneSupport));
     }
     Ok(())
 }
@@ -191,8 +214,11 @@ fn support_form(
 fn support(s: &SupportRecord, depth: u32, field: &'static str) -> R {
     match s {
         SupportRecord::Nurbs {
-            form, revolution, ..
-        } => support_form(form, revolution.as_ref(), field),
+            form,
+            revolution,
+            plane,
+            ..
+        } => support_form(form, revolution.as_ref(), plane.as_ref(), field),
         SupportRecord::Blend(b) => nested(b, depth + 1),
     }
 }
@@ -287,8 +313,11 @@ fn exact(r: &ExactRoundDefinition) -> R {
     for s in &r.supports {
         match s {
             SupportRecord::Nurbs {
-                form, revolution, ..
-            } => support_form(form, revolution.as_ref(), "supports")?,
+                form,
+                revolution,
+                plane,
+                ..
+            } => support_form(form, revolution.as_ref(), plane.as_ref(), "supports")?,
             SupportRecord::Blend(_) => return Err(refuse("supports", W::SupportIsBlend)),
         }
     }
@@ -341,11 +370,54 @@ fn exact(r: &ExactRoundDefinition) -> R {
     Ok(())
 }
 
+fn offset(d: &OffsetDefinitionRecord) -> R {
+    use BlendWhy as W;
+    surface(&d.base, "offset.base")?;
+    let ([a0, a1], [b0, b1]) = (d.map.a, d.map.b);
+    if !finite(&[d.distance, d.bound, a0, a1, b0, b1]) {
+        return Err(refuse("offset", W::DefinitionNumbers));
+    }
+    if d.distance == 0.0 {
+        return Err(refuse("offset.distance", W::OffsetDistance));
+    }
+    if d.bound < 0.0 {
+        return Err(refuse("offset.bound", W::OffsetBound));
+    }
+    if b0 == 0.0 || b1 == 0.0 {
+        return Err(refuse("offset.map", W::OffsetMap));
+    }
+    Ok(())
+}
+
+/// An offset of a blend: the blend as a nested one (its supports nested at most
+/// [`MAX_BLEND_DEPTH`] deep with it), the distance finite and not zero (the offset by zero is
+/// the blend itself), the bound finite and not negative (the pin's
+/// `BlendOffsetRecord::validate`).
+fn blend_offset(o: &BlendOffsetRecord) -> R {
+    use BlendWhy as W;
+    nested(&o.blend, 1)?;
+    if !o.distance.is_finite() {
+        return Err(refuse("blend_offset.distance", W::DefinitionNumbers));
+    }
+    if o.distance == 0.0 {
+        return Err(refuse("blend_offset.distance", W::OffsetDistance));
+    }
+    if !o.net_bound.is_finite() {
+        return Err(refuse("blend_offset.net_bound", W::DefinitionNumbers));
+    }
+    if o.net_bound < 0.0 {
+        return Err(refuse("blend_offset.net_bound", W::OffsetBound));
+    }
+    Ok(())
+}
+
 /// The structure of a blend definition, nested supports included.
 pub(super) fn validate(d: &BlendDefinition) -> R {
     match d {
         BlendDefinition::Procedural(p) => definition(p, 1),
         BlendDefinition::ExactRound(r) => exact(r),
+        BlendDefinition::Offset(o) => offset(o),
+        BlendDefinition::BlendOffset(o) => blend_offset(o),
     }
 }
 
@@ -396,5 +468,9 @@ pub(super) fn items(d: &BlendDefinition) -> usize {
             .map(support_items)
             .chain([r.leader.as_ref().map_or(0, curve_items)])
             .fold(0usize, usize::saturating_add),
+        BlendDefinition::Offset(o) => surface_items(&o.base),
+        BlendDefinition::BlendOffset(o) => {
+            items_of_definition(&o.blend.definition).saturating_add(surface_items(&o.blend.net))
+        }
     }
 }

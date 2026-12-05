@@ -29,7 +29,8 @@
 //! - `g~' = λ g'` with `λ = 1 + d t.(g'' x g') / |g'|^3` (`1 - d k`, `k` the curvature
 //!   towards `n`): the meridian offset is regular and keeps its sense exactly where `λ > 0`,
 //!   enclosed in intervals over pieces between the generator's breaks and bisected,
-//!   [`RevolvedError::Fold`] where it fails at a point;
+//!   [`RevolvedError::Fold`] where it fails at a point, and [`RevolvedError::Collapses`]
+//!   where it fails everywhere ([`collapses_everywhere`]);
 //! - the offset parallels keep their radius positive (so `t` and the normal's sense are
 //!   kept): `ρ~ = x.(g~ - O) > 0` on every piece clear of a pole, and on a piece at a pole
 //!   `ρ~' = λ ρ'` of the sign that leaves the pole (with `ρ~ = 0` at it),
@@ -37,6 +38,17 @@
 //!
 //! Undecided after [`MAX_PIECES`] pieces is [`RevolvedError::Undecided`]. As for every local
 //! offset check, two far parts of the offset meeting are not decided here.
+//!
+//! **A collapse everywhere** ([`collapses_everywhere`], the pin's `SurfOfRevolution`
+//! `OffsetCollapses`, WR-567): the offset passes every centre of curvature of the generator,
+//! as a round inset past its radius does, so it is no surface and a body drops the face. It is
+//! the mirror of the regularity check: `λ < 0` enclosed on every piece, with `d` widened by
+//! the tolerance (`|d| + tol` past every radius of curvature on the offset's side, the pin's
+//! `rho - along < tol`). Any piece proved `λ > 0`, a point of it at `λ >= 0`, or a piece
+//! undecided within [`MAX_PIECES`], is no such collapse. It replaces the pin's Bernstein
+//! certificate (`nurbs::certificate::meridian_collapse` and its pieces), which proves the
+//! same sign on the generator's control polygon for one circular arc only: the enclosure
+//! holds for any generator.
 //!
 //! **A NURBS revolution.** A NURBS surface of u-degree 2 in Bezier segments whose every row of
 //! its net is a circular arc about one axis and whose columns are scaled copies of one
@@ -131,6 +143,12 @@ pub enum RevolvedError {
         /// The radius of curvature there, on the offset's side.
         radius: f64,
     },
+    /// The offset passes every centre of curvature of the generator: `1 - k d` is negative
+    /// all along ([`collapses_everywhere`]). `Refused`.
+    Collapses {
+        /// The largest radius of curvature on the offset's side (an upper bound).
+        radius: f64,
+    },
     /// The offset meridian reaches or crosses the axis at `at`. `Refused`.
     CrossesAxis {
         /// The middle of the piece where it was found.
@@ -167,9 +185,10 @@ impl RevolvedError {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::OffPlane | Self::Periodic | Self::Apex { .. } => ErrorKind::Unsupported,
-            Self::NoTangent { .. } | Self::Fold { .. } | Self::CrossesAxis { .. } => {
-                ErrorKind::Refused
-            }
+            Self::NoTangent { .. }
+            | Self::Fold { .. }
+            | Self::Collapses { .. }
+            | Self::CrossesAxis { .. } => ErrorKind::Refused,
             Self::Undecided { .. } | Self::NotWithin { .. } | Self::Exhausted => {
                 ErrorKind::Exhausted
             }
@@ -189,6 +208,7 @@ impl RevolvedError {
             Self::Apex { .. } => "revolved_apex",
             Self::NoTangent { .. } => "revolved_no_tangent",
             Self::Fold { .. } => "revolved_fold",
+            Self::Collapses { .. } => "revolved_collapses",
             Self::CrossesAxis { .. } => "revolved_crosses_axis",
             Self::Undecided { .. } => "revolved_undecided",
             Self::Fit(_) => "revolved_fit",
@@ -213,6 +233,11 @@ impl fmt::Display for RevolvedError {
             Self::Fold { at, radius } => write!(
                 f,
                 "the offset meridian folds at {at}, where the radius of curvature is {radius}"
+            ),
+            Self::Collapses { radius } => write!(
+                f,
+                "the offset passes every centre of curvature of the generator (radius at most \
+                 {radius})"
             ),
             Self::CrossesAxis { at } => write!(f, "the offset meridian reaches the axis at {at}"),
             Self::Undecided { at } => write!(f, "the offset's regularity is undecided at {at}"),
@@ -286,6 +311,55 @@ pub fn revolution_axis(surface: &Surface) -> Option<(Point3, Vec3)> {
     }
 }
 
+/// Whether the offset of `surface` by `d` passes every centre of curvature of its generator,
+/// `|d| + tol` past each radius of curvature on the offset's side (module docs): the largest
+/// such radius (an upper bound) where it does, `None` where it does not, is not proved to,
+/// or `surface` is no revolution [`offset_revolved`] reads.
+///
+/// The work charged is one unit per piece; nothing is fitted.
+///
+/// # Errors
+///
+/// [`RevolvedError::Exhausted`] and [`RevolvedError::Stopped`] from `budget` and `stop`.
+pub fn collapses_everywhere(
+    surface: &Surface,
+    d: f64,
+    tol: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<f64>, RevolvedError> {
+    let widened = d + tol.abs().copysign(d);
+    if d == 0.0 || !widened.is_finite() {
+        return Ok(None);
+    }
+    let made;
+    let r = match surface {
+        Surface::Procedural(p) => match p.definition() {
+            Definition::Revolution(r) => r,
+            _ => return Ok(None),
+        },
+        Surface::Nurbs(n) => match NurbsRevolution::of(n) {
+            Some(nr) => {
+                made = nr.revolution()?;
+                &made
+            }
+            None => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    match Meridian::new(r, widened) {
+        Ok(m) => m.everywhere(budget, stop),
+        // A generator this offset does not read has no meridian to decide on.
+        Err(
+            RevolvedError::OffPlane
+            | RevolvedError::Periodic
+            | RevolvedError::Apex { .. }
+            | RevolvedError::NoTangent { .. },
+        ) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// A procedural revolution's offset: the revolution of the fitted meridian.
 fn procedural(
     r: &Revolution,
@@ -316,6 +390,7 @@ fn procedural(
 // ------------------------------------------------------------------ meridian
 
 /// The offset meridian `g + d t x g' / |g'|` of a revolution's generator, as a fit's source.
+#[derive(Clone)]
 struct Meridian<'a> {
     profile: &'a Profile,
     origin: Point3,
@@ -423,7 +498,7 @@ impl<'a> Meridian<'a> {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<(NurbsCurve<3>, f64), RevolvedError> {
-        self.regular(budget, stop)?;
+        self.regular(within, budget, stop)?;
         let range = self.profile.range;
         let start = self.slope(range.min(), Approach::Above).1;
         let end = self.slope(range.max(), Approach::Below).1;
@@ -448,8 +523,42 @@ impl<'a> Meridian<'a> {
     }
 
     /// `λ > 0` over the range, and the offset parallels' radius positive off the poles
-    /// (module docs).
-    fn regular(&self, budget: &mut Budget, stop: &Stop) -> Result<(), RevolvedError> {
+    /// (module docs). A fold found at a point is [`RevolvedError::Collapses`] where the offset,
+    /// widened by `tol`, passes every centre of curvature.
+    fn regular(&self, tol: f64, budget: &mut Budget, stop: &Stop) -> Result<(), RevolvedError> {
+        let mut queue = self.pieces();
+        let mut pieces = queue.len();
+        while let Some((a, b)) = queue.pop_front() {
+            stop.check().map_err(|_| RevolvedError::Stopped)?;
+            budget.charge(1).map_err(|_| RevolvedError::Exhausted)?;
+            if self.clear(a, b) {
+                continue;
+            }
+            let mid = 0.5 * (a + b);
+            match self.at_point(mid, a, b) {
+                Err(fold @ RevolvedError::Fold { .. }) => {
+                    let widened = self.d + tol.abs().copysign(self.d);
+                    let whole = Self {
+                        d: widened,
+                        ..self.clone()
+                    }
+                    .everywhere(budget, stop)?;
+                    return Err(whole.map_or(fold, |radius| RevolvedError::Collapses { radius }));
+                }
+                other => other?,
+            }
+            if pieces >= MAX_PIECES || !(a < mid && mid < b) {
+                return Err(RevolvedError::Undecided { at: mid });
+            }
+            pieces += 1;
+            queue.push_back((a, mid));
+            queue.push_back((mid, b));
+        }
+        Ok(())
+    }
+
+    /// The generator's range cut at its breaks: the first pieces of the checks.
+    fn pieces(&self) -> VecDeque<(f64, f64)> {
         let range = self.profile.range;
         let mut cuts = vec![range.min()];
         cuts.extend(
@@ -460,28 +569,39 @@ impl<'a> Meridian<'a> {
         );
         cuts.push(range.max());
         cuts.dedup();
-        let mut queue: VecDeque<(f64, f64)> = cuts
-            .iter()
+        cuts.iter()
             .zip(cuts.iter().skip(1))
             .map(|(&a, &b)| (a, b))
-            .collect();
+            .collect()
+    }
+
+    /// `λ < 0` on every piece (module docs): the largest radius of curvature on the offset's
+    /// side, `|d| / (1 - λ)` at the top of `λ`'s enclosure, or `None` where a piece is proved
+    /// `λ > 0`, a piece's middle has `λ >= 0`, or a piece is left undecided.
+    fn everywhere(&self, budget: &mut Budget, stop: &Stop) -> Result<Option<f64>, RevolvedError> {
+        let mut queue = self.pieces();
         let mut pieces = queue.len();
+        let mut radius = 0.0_f64;
         while let Some((a, b)) = queue.pop_front() {
             stop.check().map_err(|_| RevolvedError::Stopped)?;
             budget.charge(1).map_err(|_| RevolvedError::Exhausted)?;
-            if self.clear(a, b) {
+            let (lam, _, _) = self.factors(Ivl::new(a, b), 0.5 * (a + b));
+            if lam.hi < 0.0 {
+                radius = radius.max(self.d.abs() / (1.0 - lam.hi));
                 continue;
             }
             let mid = 0.5 * (a + b);
-            self.at_point(mid, a, b)?;
-            if pieces >= MAX_PIECES || !(a < mid && mid < b) {
-                return Err(RevolvedError::Undecided { at: mid });
+            let (at_mid, _, _) = self.factors(mid, mid);
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN is no proof either
+            if lam.is_positive() || !(at_mid < 0.0) || pieces >= MAX_PIECES || !(a < mid && mid < b)
+            {
+                return Ok(None);
             }
             pieces += 1;
             queue.push_back((a, mid));
             queue.push_back((mid, b));
         }
-        Ok(())
+        Ok(Some(radius))
     }
 
     /// Whether the piece `[a, b]` is proved regular: `λ > 0` and the radius condition.
@@ -723,6 +843,17 @@ impl NurbsRevolution {
         })
     }
 
+    /// The net as the revolution of its first column's curve.
+    fn revolution(&self) -> Result<Revolution, RevolvedError> {
+        Revolution::new(
+            &Curve::Nurbs(Arc::new(self.profile.clone())),
+            self.profile.domain(),
+            self.centre,
+            self.z,
+        )
+        .map_err(RevolvedError::Built)
+    }
+
     /// The offset net (module docs).
     fn offset(
         &self,
@@ -732,14 +863,7 @@ impl NurbsRevolution {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<RevolvedOffset, RevolvedError> {
-        let domain = self.profile.domain();
-        let r = Revolution::new(
-            &Curve::Nurbs(Arc::new(self.profile.clone())),
-            domain,
-            self.centre,
-            self.z,
-        )
-        .map_err(RevolvedError::Built)?;
+        let r = self.revolution()?;
         let (g, bound) = Meridian::new(&r, d)?.fitted(within, budget, stop)?;
         let x = self.x;
         let t = self.z.cross(x);

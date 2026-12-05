@@ -839,15 +839,6 @@ pub enum SizeError {
         /// The edge that does not run on.
         edge: EdgeId,
     },
-    /// A rolling-ball law turns at a corner (the pieces' slopes differ): its two cones touch
-    /// the corner's ball on different circles, and the corner ball's zone (a dip) or the
-    /// cones' crossing (a peak) that joins them is not built (row `PT200`, Open).
-    LawCornerRolling {
-        /// The edge.
-        edge: EdgeId,
-        /// The corner, a fraction of the edge from the law's `from`.
-        at: f64,
-    },
     /// A distance-and-angle chamfer is measured along a face whose section square to the
     /// edge is curved: no reading of the distance on it is settled (row `BL30`; Open).
     AlongCurved {
@@ -900,7 +891,6 @@ impl SizeError {
             Self::LawPieces { .. } => "size_law_pieces",
             Self::LawBreaks { .. } => "size_law_breaks",
             Self::LawChain { .. } => "size_law_chain",
-            Self::LawCornerRolling { .. } => "size_law_corner_rolling",
             Self::AlongCurved { .. } => "size_along_curved",
             Self::AngleMissesFace { .. } => "size_angle_misses_face",
             Self::AngleNotHeld { .. } => "size_angle_not_held",
@@ -981,11 +971,6 @@ impl fmt::Display for SizeError {
                 f,
                 "a size law's chain of edges does not run on through the edge as one \
                  open tangent chain from its start"
-            ),
-            Self::LawCornerRolling { at, .. } => write!(
-                f,
-                "the rolling-ball law at the edge turns at a corner {at} of the way along; \
-                 its corner ball's zone is not built"
             ),
             Self::AlongCurved { .. } => write!(
                 f,

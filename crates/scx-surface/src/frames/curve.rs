@@ -251,7 +251,7 @@ pub fn curve_frames(
         && x0.distance(x) <= res.zone().mm()
         && (t0.as_vec() - t.as_vec()).length() <= G1_TANGENTS;
     if closed {
-        close(&mut stations, first, last);
+        spread_closing(&mut stations);
     }
     Ok(CurveFrames {
         stations,
@@ -262,12 +262,16 @@ pub fn curve_frames(
     })
 }
 
-/// Spreads the closing angle over the stations (#18117; Wang, Juettler, Zheng and Liu, ACM
-/// TOG 27, 2008, §6) and makes the last normal the first.
-fn close(stations: &mut [CurveStation], first: f64, last: f64) {
+/// Spreads the closing angle over the stations of a frame carried round a closed curve
+/// (#18117; Wang, Juettler, Zheng and Liu, ACM TOG 27, 2008, §6): the signed angle about the
+/// last tangent from the last normal to the first, each normal between turned about its own
+/// tangent by its share in proportion to its parameter, and the last normal made the first.
+/// [`curve_frames`] closes its frame so; the free-form path sweep closes its own.
+pub fn spread_closing(stations: &mut [CurveStation]) {
     let (Some(&head), Some(&tail)) = (stations.first(), stations.last()) else {
         return;
     };
+    let (first, last) = (head.param, tail.param);
     let (b0, bk, tk) = (
         head.normal.as_vec(),
         tail.normal.as_vec(),
