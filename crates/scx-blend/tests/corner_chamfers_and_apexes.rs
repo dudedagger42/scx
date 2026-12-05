@@ -978,6 +978,16 @@ const SYMMETRIC: &[Symmetric] = &[
     ),
 ];
 
+/// The rows of the family that are tables (not the symmetry checks): what the suite's
+/// report (`suite_report`) and the sized-refusal sweep read.
+pub(crate) fn cases() -> Vec<CaseN> {
+    CASES
+        .iter()
+        .copied()
+        .chain(EITHER.iter().map(|e| e.case))
+        .collect()
+}
+
 /// Cases that do not meet their expectation at the scx commit in the module doc.
 const KNOWN: &[Known] = &[
     Known {
@@ -1139,6 +1149,27 @@ fn either(tally: &mut Tally) {
     }
 }
 
+/// Judges the [`SYMMETRIC`] rows' symmetry into `tally`.
+fn symmetric(tally: &mut Tally) {
+    for &(id, body, picks, r, n, size) in SYMMETRIC {
+        let v = match body() {
+            Ok(b) => symmetry(&b, picks, r, n, size),
+            Err(e) => Verdict::new(Class::NotJudged, e),
+        };
+        tally.judge(id, v);
+    }
+}
+
+/// Every row and check of the family judged into one tally, as its five tests judge them:
+/// what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(CASES, |_| true, &mut tally);
+    symmetric(&mut tally);
+    either(&mut tally);
+    vec![("chamfer corners and apexes", tally)]
+}
+
 fn finish(tally: &Tally, name: &str) {
     let report = tally.report(name);
     println!("{report}");
@@ -1187,13 +1218,7 @@ fn chamfers_at_a_pyramid_apex_mitre_to_the_planes_polytope() {
 fn rounds_at_a_pyramid_apex_meet_on_one_ball_and_keep_its_symmetry() {
     let mut tally = Tally::new(KNOWN);
     table_n(CASES, |c| starts(c.id, GROUPS[3]), &mut tally);
-    for &(id, body, picks, r, n, size) in SYMMETRIC {
-        let v = match body() {
-            Ok(b) => symmetry(&b, picks, r, n, size),
-            Err(e) => Verdict::new(Class::NotJudged, e),
-        };
-        tally.judge(id, v);
-    }
+    symmetric(&mut tally);
     finish(&tally, "apex rounds");
 }
 

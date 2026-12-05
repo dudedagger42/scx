@@ -907,6 +907,16 @@ fn judge_speed(s: &Standin, tally: &mut Tally) {
     tally.judge(c.id, v);
 }
 
+/// Every row of the file, the wide ones too, judged into one tally against its allowance,
+/// as its tests judge them: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    for s in PART_1.iter().chain(WIDE) {
+        judge_speed(s, &mut tally);
+    }
+    vec![("reported: F13 speed", tally)]
+}
+
 fn run_rows(rows: &[&Standin], name: &str) {
     let mut tally = Tally::new(KNOWN);
     for s in rows {

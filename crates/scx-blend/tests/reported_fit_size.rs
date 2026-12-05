@@ -1647,9 +1647,27 @@ pub(crate) const PART_2: &[CaseN] = &[
     ),
 ];
 
-/// Part 2's stand-ins, for the report and the named-size sweep.
+/// Both parts' stand-ins, for the report and the named-size sweep.
 pub(crate) fn cases() -> Vec<CaseN> {
-    PART_2.to_vec()
+    PART_1
+        .iter()
+        .map(|s| s.case)
+        .chain(PART_2.iter().copied())
+        .collect()
+}
+
+/// Each part's rows judged into one tally against its own `KNOWN`, as its tests judge them:
+/// what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let one: Vec<CaseN> = PART_1.iter().map(|s| s.case).collect();
+    let mut part_1 = Tally::new(KNOWN_PART_1);
+    table_n(&one, |_| true, &mut part_1);
+    let mut part_2 = Tally::new(KNOWN_2);
+    table_n(PART_2, |_| true, &mut part_2);
+    vec![
+        ("reported fit size, part 1", part_1),
+        ("reported fit size, part 2", part_2),
+    ]
 }
 
 /// Part 2's stand-ins that do not meet their expectation at the scx commit in the module doc.
@@ -1749,7 +1767,7 @@ fn every_part_2_case_is_in_exactly_one_test() {
 
 #[test]
 fn every_part_2_known_entry_covers_a_case() {
-    let all = cases();
+    let all = PART_2;
     for k in KNOWN_2 {
         assert!(
             all.iter().any(|c| k.covers(c.id)),

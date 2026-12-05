@@ -1003,6 +1003,14 @@ fn group(id: &str) -> &'static str {
     }
 }
 
+/// Every row of the family judged into one tally against its `KNOWN`, as its tests judge
+/// them slice by slice: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(&cases(), |c| group(c.id) != "none", &mut tally);
+    vec![("edges and seams", tally)]
+}
+
 fn run_group(table: &[CaseN], g: &str, name: &str) {
     let mut tally = Tally::new(KNOWN);
     table_n(table, |c| group(c.id) == g, &mut tally);

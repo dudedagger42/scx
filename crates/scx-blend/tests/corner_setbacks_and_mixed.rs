@@ -977,6 +977,29 @@ fn mixed_either_tally() -> Tally {
     finish(tally, "mixed corners, bounds or refused by name")
 }
 
+/// Every test's tally, as its test runs it (each prints its report and asserts it clean):
+/// what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    vec![
+        ("corner setbacks, suitcase", suitcase_tally()),
+        (
+            "corner setbacks, unequal radii and arm cuts",
+            setback_tally(),
+        ),
+        ("corner setbacks, asked", asked_tally()),
+        (
+            "corner setbacks, ball split through its vertex",
+            ball_tally(),
+        ),
+        ("corner setbacks, beside a curved face", curved_tally()),
+        ("mixed corners, closed forms", mixed_tally()),
+        (
+            "mixed corners, bounds or refused by name",
+            mixed_either_tally(),
+        ),
+    ]
+}
+
 #[test]
 fn two_rounds_and_a_round_twice_their_size_meet_on_a_suitcase_torus() {
     suitcase_tally();

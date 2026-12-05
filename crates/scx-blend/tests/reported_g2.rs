@@ -908,6 +908,14 @@ const KNOWN: &[Known] = &[
 
 // ---- the tests ----------------------------------------------------------------------------
 
+/// Every row of the file judged into one tally against its `KNOWN`, as its tests judge them
+/// slice by slice: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(&cases(), |_| true, &mut tally);
+    vec![("reported: F10 G2", tally)]
+}
+
 /// The rows of `issue` that `pick` takes, run into one tally, reported. Every `KNOWN` entry
 /// for one of those rows must have covered it (`Tally::unused` over this test's slice).
 fn run_issue_rows(issue: &str, pick: impl Fn(&str) -> bool, name: &str) {

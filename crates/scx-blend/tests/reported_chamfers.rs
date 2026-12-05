@@ -53,8 +53,8 @@
 //! no distance and angle), so `cases()` does not hold them; they run through the same judges
 //! here ([`angle_rows`]).
 //!
-//! Not written: #15082's reporter part (a sailing block's half, its edges given only as two
-//! pick points; our bar with a rounded end is the probe's reduction of it); core#3420's and
+//! Not written: #15082's own part (its edges given only as two pick points in the issue's
+//! text; our bar with a rounded end is the probe's reduction of it); core#3420's and
 //! core#3461's designs are private to their tickets, so their rows are generic: a slot's rim
 //! loop of lines and arcs, small chamfers on ordinary edges, a corner of three chamfers.
 //! #13203's time is SX-21's (speed); here only its geometry. core#3429 is closed (fixed by
@@ -1717,6 +1717,15 @@ const KNOWN: &[Known] = &[Known {
 }];
 
 // ---- the tests -------------------------------------------------------------------------------
+
+/// Every row of the file judged into one tally against its `KNOWN`, as its tests judge them
+/// slice by slice: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(&cases(), |_| true, &mut tally);
+    angle_rows(ANGLE_ROWS, &mut tally);
+    vec![("reported: F11 F12 chamfers", tally)]
+}
 
 /// The rows of `table`, run into one tally, reported.
 fn run_part(table: &[&Standin], name: &str) {

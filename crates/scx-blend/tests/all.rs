@@ -100,6 +100,7 @@ mod split_edges_and_seams;
 mod split_rows;
 mod sub_reach;
 mod suite;
+mod suite_report;
 mod suite_selftest;
 mod swept_turn;
 mod tangent_rollover;
