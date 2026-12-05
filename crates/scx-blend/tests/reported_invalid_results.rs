@@ -24,10 +24,11 @@
 //! core#3398): a box edge's round, whose surface must be a cylinder; a cylinder's rim
 //! chamfered by its radius, to a cone; a chamfer at twice the zone at the origin, 1 km out and
 //! beside corner rounds; rounds beside slivers at twice the zone; a round over an earlier
-//! round's end arc; the five refusals of #20532's synthetic recipes (a pocket rim as wide as
-//! its wall, a thin boss's two rims, a concave-convex-concave run, a keyway floor beside a
-//! 0.01 neck, a boss foot at a block's end); finishing blends beside earlier rounds and on
-//! short edges; and a slotted ball's floor ring after its walls' rims are rounded.
+//! round's end arc; #20532's five refusals, four from its synthetic recipes and E a stand-in
+//! for its "corner of this kind" message (a pocket rim as wide as its wall, a thin boss's two
+//! rims, a concave-convex-concave run, a keyway floor beside a 0.01 neck, a boss foot at a
+//! block's end); finishing blends beside earlier rounds and on short edges; and a slotted
+//! ball's floor ring after its walls' rims are rounded.
 //!
 //! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
 //! the fork's `blend-suite` branch).
@@ -546,13 +547,7 @@ fn sphere_six_rims_r01_lo() -> f64 {
 /// takes only points within `2r` of the edge: at most the tube `π (2r)² L` and its two end
 /// balls `4π (2r)³ / 3`. A convex edge's round only takes.
 fn crossing14807_lo() -> f64 {
-    let (r, a) = (0.1, SPHERE.1);
-    let len = a * integral(
-        |t| (1.0 + fmath::sin(t) * fmath::sin(t)).sqrt(),
-        -PI / 4.0,
-        PI / 4.0,
-    );
-    sphere_v0() - PI * 4.0 * r * r * len - 4.0 * PI * 8.0 * r * r * r / 3.0
+    crossing_lo(0.1)
 }
 
 fn sphere_v0_hi() -> f64 {
@@ -1269,7 +1264,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "20532-boss-foot-flush-with-the-end-face-r1",
-        cause: "unsupported: blend_rails_cross (BL35j): the foot ring meets the end face's top edge along one tangent",
+        cause: "unsupported: blend_rails_cross (BL35j): the foot ring meets the end face's top edge along one tangent, where the top's width falls to 0 and the band runs past the sharp rim; the truth is bounds",
         row: "I/20532-boss-foot-flush-with-the-end-face-r1",
     },
     Known {
@@ -1814,7 +1809,8 @@ fn block19475_v0() -> f64 {
     24_000.0 - straight_round(R19475, 40.0)
 }
 
-// #20532: five refusals, each from the report's own synthetic recipe.
+// #20532: five refusals, A-D from the report's synthetic recipes, E a stand-in for its
+// "corner of this kind" message.
 
 /// A: the block `30 × 20 × 10` less a pocket of radius 5, 5 deep, centred at `(10, 6)`: its
 /// wall 1 from the face `y = 0`.
@@ -2249,30 +2245,29 @@ fn keyway20532_r03() -> f64 {
     keyway20532_v0() - ring_section_swept(10.0, 0.3, |p| 2.0 * fmath::asin(1.5 / p))
 }
 
-/// #20532 E: the boss's foot rounded 1 adds the ring's section where it lies over the top,
-/// `x ≤ 40`: at `ρ` from the boss's axis `x = c`, all but `2 acos((40 − c)/ρ)` of the turn.
-/// The end face cuts the round there.
-fn boss_on_end20532_r1(c: f64) -> f64 {
-    8000.0
-        + 250.0 * PI
-        + ring_section_swept(5.0, 1.0, |p| {
-            2.0 * PI - 2.0 * fmath::acos(((40.0 - c) / p).min(1.0))
-        })
+/// #20532 E, the boss flush with the end: the top's width between the foot and the sharp rim
+/// `x = 40` falls to 0 at `y = 10`, so the band of 1 runs past that edge there and no closed
+/// form follows (the sized refusal of the 0.1-inside row cannot name a size of 0). Bounds:
+/// a concave round only adds, and only inside the square prism of side 1 about the foot,
+/// `π (6² − 5²) = 11π`.
+fn boss_flush20532_lo() -> f64 {
+    8000.0 + 250.0 * PI
 }
 
-fn boss_flush20532_r1() -> f64 {
-    boss_on_end20532_r1(35.0)
+fn boss_flush20532_hi() -> f64 {
+    8000.0 + 250.0 * PI + 11.0 * PI
 }
 
 /// #20532 E, the boss 0.1 past the end: the smooth run is the whole foot ring, concave over
 /// the top and convex under the overhang past `x = 40`, so it has no closed form. Bounds:
-/// the body less or plus the square prism of side 1 along the ring (length `2π 5`).
+/// the body less or plus the square prism of side 1 about the foot, `π (6² − 5²) = 11π`;
+/// the round adds or takes only inside it.
 fn boss_past20532_lo() -> f64 {
-    8000.0 + 250.0 * PI - 10.0 * PI
+    8000.0 + 250.0 * PI - 11.0 * PI
 }
 
 fn boss_past20532_hi() -> f64 {
-    8000.0 + 250.0 * PI + 10.0 * PI
+    8000.0 + 250.0 * PI + 11.0 * PI
 }
 
 /// #20532 E, the boss 0.1 inside the end: the top is 0.1 wide past the foot, with the sharp
@@ -2653,12 +2648,12 @@ pub(crate) const PART_2: &[Standin] = &[
     Standin {
         issue: "#20532",
         group: "F14",
-        what: "E: a boss's foot rounded 1 where the boss is flush with (tangent to) the block's end face: the end face cuts the round",
+        what: "E: a boss's foot rounded 1 where the boss is flush with (tangent to) the block's end face: the band runs past the sharp rim where the top's width falls to 0",
         case: row(
             "20532-boss-foot-flush-with-the-end-face-r1",
             boss_flush20532,
             &[(&[[30.0, 10.0, 10.0]], Kind::Round, 1.0)],
-            volume(boss_flush20532_r1, 9),
+            bounds(boss_flush20532_lo, boss_flush20532_hi),
         ),
     },
     Standin {
