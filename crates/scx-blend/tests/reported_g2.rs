@@ -29,6 +29,23 @@
 //! between the sweeps at the square's two sides. Every circular-round twin has its exact
 //! closed form. Never a kernel's output.
 //!
+//! **Telling G2 from a circle.** The volumes alone cannot: a circular twin's exact volume
+//! lies inside every G2 bound, and on a straight edge between square end faces the two take
+//! the same volume. So each family has a curvature probe at the feet
+//! (`g2_sections_bend_as_their_supports_at_the_feet_and_circles_do_not`). G2 contact means
+//! the made face's second fundamental form at a foot is its support's: both principal
+//! curvatures 0 on a plane, `1/R` round and 0 along on a cylinder of radius `R` (convex
+//! positive out of the material, as `scx_bodyq::principal_curvatures` reads them). The
+//! circle's twin bends `±1/r` across there, also a closed form. Both are read at the same
+//! feet, so the probe shows it can tell them apart.
+//!
+//! **The demanded G2 corner** (`ContinuityDemand::RefuseBelowG2`, #14427's rows) is checked
+//! only as far as scx states it: the demand refuses a corner beside a face that is not a
+//! plane, and the box's corner has only planes, so those rows show that the demand does not
+//! refuse a corner scx can fill for G2. The fill's own continuity is scx's
+//! `FillContinuity::G2Unproven`, never asserted and not exposed by `Blended::fills`; it is
+//! not checked here. The rounds' G2 feet beside the fill are (the corner probe).
+//!
 //! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
 //! the fork's `blend-suite` branch).
 
@@ -68,10 +85,10 @@ pub(crate) struct Standin {
     pub case: CaseN,
 }
 
-/// `body` if its volume is `want` to `1e-10` relative.
+/// `body` if its volume is `want` to `1e-12` relative (as `bodies::base`).
 fn checked(body: Brep, want: f64, name: &str) -> Result<Brep, String> {
     let v = vol(&body)?;
-    if (v - want).abs() > 1e-10 * want {
+    if (v - want).abs() > 1e-12 * want {
         return Err(format!("{name} measures {v}, not {want}"));
     }
     Ok(body)
@@ -891,12 +908,13 @@ const KNOWN: &[Known] = &[
 
 // ---- the tests ----------------------------------------------------------------------------
 
-/// The rows of `issue`, run into one tally, reported.
-fn run_issue(issue: &str, name: &str) {
+/// The rows of `issue` that `pick` takes, run into one tally, reported. Every `KNOWN` entry
+/// for one of those rows must have covered it (`Tally::unused` over this test's slice).
+fn run_issue_rows(issue: &str, pick: impl Fn(&str) -> bool, name: &str) {
     let mut tally = Tally::new(KNOWN);
     let rows: Vec<CaseN> = PART_1
         .iter()
-        .filter(|s| s.issue == issue)
+        .filter(|s| s.issue == issue && pick(s.case.id))
         .map(|s| s.case)
         .collect();
     assert!(!rows.is_empty(), "no rows for {issue}");
@@ -904,7 +922,23 @@ fn run_issue(issue: &str, name: &str) {
     let report = tally.report(name);
     println!("{report}");
     assert!(tally.clean(), "{report}");
+    let stale: Vec<&str> = tally
+        .unused()
+        .into_iter()
+        .filter(|k| rows.iter().any(|c| c.id == *k))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "known entries that met their rows unused: {stale:?}"
+    );
 }
+
+fn run_issue(issue: &str, name: &str) {
+    run_issue_rows(issue, |_| true, name);
+}
+
+/// #13730's half-width control (r 5): fast, so in the quick tier.
+const CYL_HALF_WIDTH: &str = "13730-g2-rim-half-width-control";
 
 #[test]
 fn g2_rounds_on_a_rounded_rectangle_and_between_leaning_end_faces_meet_their_truths() {
@@ -920,7 +954,20 @@ fn g2_rounds_on_a_plates_circular_edges_meet_their_bounds() {
 #[test]
 #[ignore = "wide sweep: CI's slow tier"]
 fn wide_a_g2_round_just_short_of_a_cylinders_full_width_meets_its_bounds() {
-    run_issue("#13730", "reported: F10 G2, #13730");
+    run_issue_rows(
+        "#13730",
+        |id| id != CYL_HALF_WIDTH,
+        "reported: F10 G2, #13730 r 9.99",
+    );
+}
+
+#[test]
+fn a_g2_round_on_half_a_cylinders_width_meets_its_bounds() {
+    run_issue_rows(
+        "#13730",
+        |id| id == CYL_HALF_WIDTH,
+        "reported: F10 G2, #13730 r 5",
+    );
 }
 
 #[test]
@@ -1064,4 +1111,277 @@ fn every_g2_row_names_its_issue_and_every_known_entry_covers_a_case() {
         unused.is_empty(),
         "known entries that cover no case: {unused:?}"
     );
+}
+
+// ---- telling G2 from a circle: the bend at the feet ----------------------------------------
+
+/// A foot of a probed round and the principal curvatures `[k1, k2]` (`k1 >= k2`, 1/mm,
+/// convex positive out of the material) its made face has there: the G2 section's are the
+/// support's own (G2 contact), the circle's are its twin's closed form.
+struct Foot {
+    at: [f64; 3],
+    g2: [f64; 2],
+    circle: [f64; 2],
+}
+
+/// One probe: a row's body and picks, read with the G2 section and with the circle.
+struct Probe {
+    row: &'static str,
+    body: fn() -> Result<Brep, String>,
+    picks: &'static [[f64; 3]],
+    size: f64,
+    opts: fn() -> BlendOptions,
+    feet: &'static [Foot],
+}
+
+/// A plane foot of a convex round `r`: the circle bends `1/r` across, 0 along.
+const fn flat_convex(at: [f64; 3], r: f64) -> Foot {
+    Foot {
+        at,
+        g2: [0.0, 0.0],
+        circle: [1.0 / r, 0.0],
+    }
+}
+
+/// A plane foot of a concave round `r`: the circle bends `-1/r` across.
+const fn flat_concave(at: [f64; 3], r: f64) -> Foot {
+    Foot {
+        at,
+        g2: [0.0, 0.0],
+        circle: [0.0, -1.0 / r],
+    }
+}
+
+/// How far a probed curvature may stray from its closed form, 1/mm: a two-thousandth of the
+/// smallest circle's bend probed (`1/5`). scx's G2 faces read within about `1e-6` of it.
+const BEND_TOL: f64 = 1e-4;
+
+/// One probe per family: the straight edges (#2708's box control, its leaning edge and its
+/// rounded rectangle's sides), the circular rims (#13383's boss rim, bore rim and root,
+/// #13730's half-width rim), #14427's set-back corner and #21178's notch.
+const PROBES: &[Probe] = &[
+    Probe {
+        row: "2708-g2-square-end-faces-control",
+        body: box40,
+        picks: BOX_FRONT,
+        size: 3.0,
+        opts,
+        feet: &[
+            flat_convex([20.0, 3.0, 20.0], 3.0),
+            flat_convex([20.0, 0.0, 17.0], 3.0),
+        ],
+    },
+    Probe {
+        row: "2708-g2-leaning-end-faces",
+        body: leaning,
+        picks: LEAN_EDGE,
+        size: 3.0,
+        opts,
+        feet: &[flat_convex([30.0, 27.0, 10.0], 3.0)],
+    },
+    Probe {
+        row: "2708-g2-on-a-rounded-rectangle",
+        body: rounded_rect,
+        picks: RR_LOOP,
+        size: 3.0,
+        opts,
+        feet: &[flat_convex([50.0, 3.0, 10.0], 3.0)],
+    },
+    // the boss rim, R 12, r 2: the top foot on the plane at radius 10; the side foot on the
+    // boss's cylinder (1/12 round), where the circle's torus bends 1/2 across
+    Probe {
+        row: "13383-g2-boss-top-rim-r2",
+        body: plate13383,
+        picks: BOSS_RIM,
+        size: 2.0,
+        opts,
+        feet: &[
+            flat_convex([30.0, 25.0, 22.0], 2.0),
+            Foot {
+                at: [28.0, 25.0, 20.0],
+                g2: [1.0 / 12.0, 0.0],
+                circle: [0.5, 1.0 / 12.0],
+            },
+        ],
+    },
+    // the bore rim, R 6, r 2: the wall seen from the material bends -1/6 round; the circle's
+    // torus at its inner equator, 1/2 across and -1/6 along
+    Probe {
+        row: "13383-g2-bore-top-rim",
+        body: plate13383,
+        picks: BORE_RIM,
+        size: 2.0,
+        opts,
+        feet: &[
+            flat_convex([32.0, 25.0, 22.0], 2.0),
+            Foot {
+                at: [34.0, 25.0, 20.0],
+                g2: [0.0, -1.0 / 6.0],
+                circle: [0.5, -1.0 / 6.0],
+            },
+        ],
+    },
+    // the root, concave: on the plate at radius 14; on the boss's cylinder at z 10, where
+    // the circle's torus (material outside its tube) bends -1/2 across and 1/12 along
+    Probe {
+        row: "13383-g2-boss-root",
+        body: plate13383,
+        picks: BOSS_ROOT,
+        size: 2.0,
+        opts,
+        feet: &[
+            flat_concave([26.0, 25.0, 8.0], 2.0),
+            Foot {
+                at: [28.0, 25.0, 10.0],
+                g2: [1.0 / 12.0, 0.0],
+                circle: [1.0 / 12.0, -0.5],
+            },
+        ],
+    },
+    Probe {
+        row: CYL_HALF_WIDTH,
+        body: cyl13730,
+        picks: CYL_RIM,
+        size: 5.0,
+        opts,
+        feet: &[
+            flat_convex([0.0, 5.0, 20.0], 5.0),
+            Foot {
+                at: [0.0, 10.0, 15.0],
+                g2: [0.1, 0.0],
+                circle: [0.2, 0.1],
+            },
+        ],
+    },
+    // the round along x at the corner, away from the fill; and the upright round's foot
+    Probe {
+        row: "14427-g2-corner-set-back-3.5595",
+        body: box40,
+        picks: CORNER_EDGES,
+        size: 3.0,
+        opts: sb_reported,
+        feet: &[
+            flat_convex([20.0, 27.0, 20.0], 3.0),
+            flat_convex([40.0, 27.0, 10.0], 3.0),
+        ],
+    },
+    Probe {
+        row: "21178-g2-notch-top-r2",
+        body: notched_top,
+        picks: NOTCH_TOP_EDGE,
+        size: 2.0,
+        opts,
+        feet: &[
+            flat_concave([7.0, 0.0, 26.0], 2.0),
+            flat_concave([5.0, 0.0, 28.0], 2.0),
+        ],
+    },
+];
+
+/// The principal curvatures `[k1, k2]` of the faces `made` at `q`: of every made face whose
+/// surface passes within `1e-6` of `q`, which must agree.
+fn bend_at(body: &Brep, made: &[scx_brep::FaceId], q: [f64; 3]) -> Result<[f64; 2], String> {
+    let p = Point3::new(q[0], q[1], q[2]);
+    let mut got: Vec<[f64; 2]> = Vec::new();
+    for &f in made {
+        let read = scx_bodyq::principal_curvatures(
+            body,
+            f,
+            p,
+            &mut scx_num::budget::Budget::unlimited(),
+            &scx_num::budget::Stop::new(),
+        );
+        if let Ok(k) = read
+            && (k.point - p).length() < 1e-6
+        {
+            got.push([k.k1, k.k2]);
+        }
+    }
+    let Some(&first) = got.first() else {
+        return Err(format!("no made face passes through {q:?}"));
+    };
+    if got
+        .iter()
+        .any(|k| (k[0] - first[0]).abs() > BEND_TOL || (k[1] - first[1]).abs() > BEND_TOL)
+    {
+        return Err(format!("the made faces at {q:?} disagree: {got:?}"));
+    }
+    Ok(first)
+}
+
+/// What `probe` with `kind` gives at each foot, against `want` (the foot's G2 or circle
+/// truth); `Err` names the first foot off its truth, or the refusal.
+fn probe_feet(
+    probe: &Probe,
+    kind: Kind,
+    want: impl Fn(&Foot) -> [f64; 2],
+) -> Result<Vec<String>, String> {
+    let body = (probe.body)()?;
+    let asks = crate::suite::run::asks(&body, probe.picks, kind, probe.size)?;
+    let done =
+        crate::suite::run::blend_raw(&body, &asks, &(probe.opts)(), crate::suite::run::BUDGET)
+            .map_err(|e| format!("{} {}: refused: {e}", probe.row, kind.name()))?;
+    let made: Vec<scx_brep::FaceId> = done.made.iter().map(scx_blend::MadeFace::face).collect();
+    let mut lines = Vec::new();
+    for foot in probe.feet {
+        let k = bend_at(&done.done.body, &made, foot.at)?;
+        let w = want(foot);
+        let line = format!(
+            "{} {} at {:?}: [{:.6}, {:.6}], truth [{:.6}, {:.6}]",
+            probe.row,
+            kind.name(),
+            foot.at,
+            k[0],
+            k[1],
+            w[0],
+            w[1]
+        );
+        if (k[0] - w[0]).abs() > BEND_TOL || (k[1] - w[1]).abs() > BEND_TOL {
+            return Err(line);
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+#[test]
+fn g2_sections_bend_as_their_supports_at_the_feet_and_circles_do_not() {
+    let mut faults = Vec::new();
+    for probe in PROBES {
+        assert!(
+            PART_1.iter().any(|s| s.case.id == probe.row),
+            "{}: not a row",
+            probe.row
+        );
+        for (kind, want) in [
+            (Kind::G2, (|f: &Foot| f.g2) as fn(&Foot) -> [f64; 2]),
+            (Kind::Round, |f: &Foot| f.circle),
+        ] {
+            match probe_feet(probe, kind, want) {
+                Ok(lines) => lines.iter().for_each(|l| println!("{l}")),
+                Err(e) => {
+                    println!("OFF {e}");
+                    faults.push(e);
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{faults:#?}");
+}
+
+#[test]
+fn every_probe_tells_its_g2_truth_from_its_circle() {
+    for probe in PROBES {
+        for foot in probe.feet {
+            let gap = (foot.g2[0] - foot.circle[0])
+                .abs()
+                .max((foot.g2[1] - foot.circle[1]).abs());
+            assert!(
+                gap > 25.0 * BEND_TOL,
+                "{} at {:?}: G2 and circle differ by {gap} only",
+                probe.row,
+                foot.at
+            );
+        }
+    }
 }
