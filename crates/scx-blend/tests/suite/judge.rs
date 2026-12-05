@@ -421,9 +421,24 @@ pub fn against_truth(out: &Outcome, expect: &Expect) -> Verdict {
                 Verdict::new(Class::Right, format!("volume {volume}, {faces} faces"))
             }
         }
-        (Outcome::Built { volume, .. }, Expect::Bounds { lo, hi }) => {
+        (
+            Outcome::Built {
+                volume,
+                made,
+                fills,
+                ..
+            },
+            Expect::Bounds { lo, hi },
+        ) => {
             let (lo, hi) = (lo(), hi());
-            if *volume < lo - tol(lo) || *volume > hi + tol(hi) {
+            // most bounds have the unblended body as one end, where a blend that makes
+            // nothing would sit and pass
+            if *made == 0 && *fills == 0 {
+                Verdict::new(
+                    Class::Wrong,
+                    format!("built with no blend face made, volume {volume}: volume off by 0"),
+                )
+            } else if *volume < lo - tol(lo) || *volume > hi + tol(hi) {
                 Verdict::new(
                     Class::Wrong,
                     format!(
