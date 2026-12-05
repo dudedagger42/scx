@@ -403,6 +403,22 @@ fn ledge12254() -> Result<Brep, String> {
     checked(b, ledge12254_v0(), "#12254's ledge and tower")
 }
 
+/// The control: the ledge and its lower back with no tower, so the back top edge is one
+/// convex edge, square at both ends.
+fn bare12254() -> Result<Brep, String> {
+    let b = combine(
+        &block_at([0.0; 3], [20.0, 5.0, 15.0])?,
+        &block_at([0.0, 5.0, 0.0], [20.0, 5.0, 10.0])?,
+        BooleanOp::Union,
+    )?;
+    checked(b, 2500.0, "#12254's ledge without its tower")
+}
+
+/// The bare ledge's edge rounded 1: the spandrel taken along 20.
+fn bare12254_round() -> f64 {
+    2500.0 - straight_round(1.0, 20.0)
+}
+
 fn ledge12254_v0() -> f64 {
     1500.0 + 1000.0 + 250.0
 }
@@ -651,9 +667,13 @@ fn octa_planes(d: f64) -> Vec<([f64; 3], f64)> {
     planes
 }
 
-/// Every edge of the octahedron chamfered 1, mitred: `truth::convex_volume` of its planes.
+/// The issue's chamfer size `√6`, past the `1.2247` the reported fault says fits.
+const SQRT6: f64 = 2.449_489_742_783_178;
+
+/// Every edge of the octahedron chamfered `√6`, mitred: `truth::convex_volume` of its planes,
+/// the issue's `2944/3`.
 fn octa13706_chamfer() -> f64 {
-    convex_volume(&octa_planes(1.0), [[-11.0; 3], [11.0; 3]])
+    convex_volume(&octa_planes(SQRT6), [[-11.0; 3], [11.0; 3]])
 }
 
 /// The octahedron's twelve edges, by their middles.
@@ -1694,7 +1714,6 @@ const fn bounds(lo: fn() -> f64, hi: fn() -> f64) -> Expect {
     Expect::Bounds { lo, hi }
 }
 
-/// A point of the 1 mm chamfer's edge on the shelf's side, at 135° (the cone's seam ends on
 const fn split(
     id: &'static str,
     body: fn() -> Result<Brep, String>,
@@ -1741,6 +1760,7 @@ const RIM13706: &[[f64; 3]] = &[[-5.0, 0.0, 10.0]];
 const LOOP15276: &[[f64; 3]] = &[[20.0, 0.0, 10.0]];
 const BOSS15407: &[[f64; 3]] = &[[10.0, 10.0, 10.0], [20.0, 10.0, 5.0], [10.0, 20.0, 5.0]];
 
+/// A point of the 1 mm chamfer's edge on the shelf's side, at 135° (the cone's seam ends on
 /// the edge at 180°).
 const SHELF18424_EDGE: &[[f64; 3]] = &[[-8.485_281_374_238_57, 8.485_281_374_238_57, 1.0]];
 const ARM15641_CORNER: &[[f64; 3]] = &[[-36.0, -65.0, 2.5]];
@@ -1824,6 +1844,17 @@ pub(crate) const PART_1: &[Standin] = &[
             ledge12254,
             &[(LEDGE12254, Kind::Round, 1.0)],
             bounds(ledge12254_lo, ledge12254_hi),
+        ),
+    },
+    Standin {
+        issue: "#12254",
+        group: "F1",
+        what: "control: the ledge without its tower, the same edge alone rounded 1",
+        case: row(
+            "12254-control-round-on-a-ledge-edge-alone",
+            bare12254,
+            &[(LEDGE12254, Kind::Round, 1.0)],
+            volume(bare12254_round, 9),
         ),
     },
     Standin {
@@ -1964,11 +1995,11 @@ pub(crate) const PART_1: &[Standin] = &[
     Standin {
         issue: "#13706",
         group: "F1",
-        what: "every edge of an octahedron chamfered 1, four chamfers mitred at each vertex",
+        what: "every edge of an octahedron chamfered √6 (the issue's size), four chamfers mitred at each vertex",
         case: row(
             "13706-chamfer-every-edge-of-an-octahedron",
             octa13706,
-            &[(OCTA_EDGES, Kind::Chamfer, 1.0)],
+            &[(OCTA_EDGES, Kind::Chamfer, SQRT6)],
             volume(octa13706_chamfer, 20),
         ),
     },
@@ -2431,7 +2462,7 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "15276-round-a-top-loop-past-a-split-corner-cylinder*",
-        cause: "wrong: volume off by 0 (the truth to 1e-9, and the unsplit round's); 19 faces once healed, not 18: the round over the split corner cylinder is two torus faces of major radii 3.9999999999999982 and 4.000000000000002, not one surface by ==, so the heal keeps both",
+        cause: "wrong: volume off by 0 (the truth to 1e-9, and the unsplit round's); 19 faces once healed, not 18, at both r 1 and r 0.1: the round over the split corner cylinder is two torus faces of major radius 5 − r that differ in the last bits (3.9999999999999982 and 4.000000000000002 at r 1; about 4.9 at r 0.1, not measured to the bit), not one surface by ==, so the heal keeps both",
         row: "I/15276-round-a-top-loop-past-a-split-corner-cylinder",
     },
     Known {
