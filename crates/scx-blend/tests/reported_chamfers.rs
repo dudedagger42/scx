@@ -53,8 +53,8 @@
 //! no distance and angle), so `cases()` does not hold them; they run through the same judges
 //! here ([`angle_rows`]).
 //!
-//! Not written: #15082's reporter part (a sailing block's half, its edges given only as two
-//! pick points; our bar with a rounded end is the probe's reduction of it); core#3420's and
+//! Not written: #15082's own part (its edges given only as two pick points in the issue's
+//! text; our bar with a rounded end is the probe's reduction of it); core#3420's and
 //! core#3461's designs are private to their tickets, so their rows are generic: a slot's rim
 //! loop of lines and arcs, small chamfers on ordinary edges, a corner of three chamfers.
 //! #13203's time is SX-21's (speed); here only its geometry. core#3429 is closed (fixed by
