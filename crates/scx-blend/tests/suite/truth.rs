@@ -309,6 +309,29 @@ pub fn wedge_spandrel(r: f64, angle: f64) -> f64 {
     r * r * (1.0 / fmath::tan(angle / 2.0) - (PI - angle) / 2.0)
 }
 
+/// The suitcase corner (scx's row `BL13`): the cube of side `a` with rounds `r` on the two top
+/// edges at one corner and a round `big >= r` on the upright edge there, all running the
+/// edges' whole lengths. Below the top `r` each section across the upright is the square
+/// `a × a` with its corner rounded by `big`. In the top `r`, at `t` above the rounds' axis
+/// height with `h = √(r² − t²)`, each top round leaves the square `a − r + h` wide, and the
+/// corner is the torus about the upright's axis (major radius `big − r`, minor `r`), whose
+/// section there is a circle of radius `big − r + h` tangent to both sides: the square
+/// `(a − r + h)²` less the spandrel of that radius. The top `r` is integrated by [`integral`]
+/// under `t = r sin θ`, which makes the integrand smooth at `t = r`.
+pub fn suitcase(a: f64, r: f64, big: f64) -> f64 {
+    let below = (a - r) * (a * a - spandrel(big));
+    let top = integral(
+        |th| {
+            let h = r * fmath::cos(th);
+            let w = a - r + h;
+            (w * w - spandrel(big - r + h)) * r * fmath::cos(th)
+        },
+        0.0,
+        PI / 2.0,
+    );
+    below + top
+}
+
 /// `½ ∮ (x dy − y dx)` along the segment from `a` to `b`: a line's share of the area of a
 /// loop by Green's theorem.
 fn green_line(a: [f64; 2], b: [f64; 2]) -> f64 {
