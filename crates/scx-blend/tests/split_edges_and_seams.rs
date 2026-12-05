@@ -11,7 +11,7 @@
 //! Every unchanged reference has the closed form of plan 3.2; the placements gate on mutual
 //! equality and on closed-form bounds (plan 3.3). Synthetic; written for scx from the
 //! blend-track split suite (plan §3.3). `KNOWN` was measured at scx
-//! `59563c0e47a609df98ed7aafd9ad393138411985` (main, 2026-12-04), the suite's commit.
+//! `2b14edd0aa518ce52554b3fdd6845d3310245911` (main, 2026-12-05), the suite's commit.
 
 #![allow(
     clippy::unwrap_used,
@@ -905,10 +905,14 @@ pub(crate) fn cases() -> Vec<CaseN> {
 
 /// Cases that do not meet their expectation at the scx commit in the module doc.
 const KNOWN: &[Known] = &[
-    // first, so the corner's chamfer entry below does not cover it
     Known {
-        case: "corner3-picked-edge-cut-near-end-*",
-        cause: "defect: blend_corner_solve: the corner at the vertex does not close: a rail of the edge does not cross the corner (the cut 0.4 from the corner lies inside the corner's r 4)",
+        case: "corner3-picked-edge-cut-near-end-chamfer",
+        cause: "differs from unsplit: Refused blend_too_large (-), fits 0.3900000000000001: the size asked along the edge is too large; it builds up to 0.3900000000000001 mm (rows BL42, BL43); the reference builds",
+        row: "E/corner3-picked-edge-cut-near-end",
+    },
+    Known {
+        case: "corner3-picked-edge-cut-near-end-round",
+        cause: "differs from unsplit: Refused blend_too_large (-), fits 0.39: the size asked along the edge is too large; it builds up to 0.39 mm (rows BL42, BL43); the reference builds",
         row: "E/corner3-picked-edge-cut-near-end",
     },
     Known {
@@ -937,29 +941,29 @@ const KNOWN: &[Known] = &[
         row: "E/cyl-rim-cut",
     },
     Known {
-        case: "box-side-edge-cut-z18-*",
-        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99998: the vertex cut into the end face's edge at z 18, inside the band, caps the size at its distance 2 from the picked edge; unsplit builds at 4",
+        case: "box-side-edge-cut-z18-chamfer",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
         row: "E/side-edge-cut-z18",
     },
     Known {
-        case: "corner3-side-edge-cut-z18-*",
-        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99998: the vertex cut into the end face's edge at z 18, inside the band, caps the size at its distance 2 from the picked edge; unsplit builds at 4",
+        case: "box-side-edge-cut-z18-round",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
         row: "E/side-edge-cut-z18",
     },
     Known {
-        case: "box-joined-1strip-*",
-        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the face the round is off runs on smoothly across the edge; the top of the box built by a union, then split in the band, against the unsplit block that builds",
-        row: "E/box-joined-split",
+        case: "corner3-side-edge-cut-z18-chamfer",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "E/side-edge-cut-z18",
+    },
+    Known {
+        case: "corner3-side-edge-cut-z18-round",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "E/side-edge-cut-z18",
     },
     Known {
         case: "box-joined-slant-*",
         cause: "differs from unsplit: unsupported blend_unrolled (BL16): the face the round is off runs on smoothly across the edge; the top of the box built by a union, then split in the band, against the unsplit block that builds",
         row: "E/box-joined-split",
-    },
-    Known {
-        case: "lblock-joined-1strip-*",
-        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the chain is concave; the floor of the L-block built by a union, split in the band",
-        row: "E/lblock-joined-1strip",
     },
     Known {
         case: "lblock-joined-slant-*",

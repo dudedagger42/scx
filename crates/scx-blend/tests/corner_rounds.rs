@@ -16,7 +16,7 @@
 //! ask one piece of a smooth run on purpose, so they do not go through `suite::run::asks`
 //! (which adds the smooth run) and are judged one by one with the suite's judges.
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -935,13 +935,8 @@ const CAPPED: [Capped; 5] = [
 const KNOWN: &[Known] = &[
     Known {
         case: "end-line-into-arc",
-        cause: "unsupported: blend_corner (BL10): the round on the line alone, where the arc runs on tangentially, is a chain whose rail runs out of its reach (scx's capped End is between planes; here the front runs on into the arc's cylinder)",
+        cause: "wrong: volume 276.10897106495395, truth 276.3937979737193: volume off by -1.031e-3 relative",
         row: "C/end-line-into-arc",
-    },
-    Known {
-        case: "end-box-edge-strip-in-*",
-        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the strip's split line lies in the band, and scx takes the face the blend is off as running on smoothly across it; the reference builds",
-        row: "C/end-box-edge",
     },
     Known {
         case: "end-box-edge-through-vertex-chamfer",
@@ -954,12 +949,17 @@ const KNOWN: &[Known] = &[
         row: "C/end-box-edge",
     },
     Known {
-        case: "join-line-and-arc-strip-in-*",
+        case: "join-line-and-arc-strip-in-round",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "C/join-line-and-arc",
+    },
+    Known {
+        case: "join-line-and-arc-strip-in-chamfer",
         cause: "differs from unsplit: unsupported blend_unrolled (BL16): the strip's split line lies in the band, and scx takes the face the blend is off as running on smoothly across it; the reference builds",
         row: "C/join-line-and-arc",
     },
     Known {
-        case: "join-line-and-arc-strip-far-*",
+        case: "join-line-and-arc-strip-far-chamfer",
         cause: "differs from unsplit: 10 faces once healed against 8, the volume the same: the strip crosses the arc's band, and the blend faces there come in pieces the heal does not merge",
         row: "C/join-line-and-arc",
     },
@@ -974,12 +974,17 @@ const KNOWN: &[Known] = &[
         row: "C/join-line-and-arc",
     },
     Known {
-        case: "turn-square-mitre-strip-in-*",
+        case: "turn-square-mitre-strip-in-round",
+        cause: "defect: Defect blend_trim (-): the edge at the vertex cannot be trimmed back to a rail's end",
+        row: "C/turn-square-mitre",
+    },
+    Known {
+        case: "turn-square-mitre-strip-in-chamfer",
         cause: "differs from unsplit: unsupported blend_unrolled (BL16): the strip's split line lies in the band, and scx takes the face the blend is off as running on smoothly across it; the reference builds",
         row: "C/turn-square-mitre",
     },
     Known {
-        case: "turn-square-mitre-strip-far-*",
+        case: "turn-square-mitre-strip-far-chamfer",
         cause: "differs from unsplit: 9 faces once healed against 8, the volume the same: the strip ends on the other picked edge, and its blend face comes in two pieces the heal does not merge",
         row: "C/turn-square-mitre",
     },
@@ -1009,13 +1014,8 @@ const KNOWN: &[Known] = &[
         row: "C/ball-box-corner",
     },
     Known {
-        case: "ball-box-corner-strip-far-*",
+        case: "ball-box-corner-strip-far-chamfer",
         cause: "differs from unsplit: one face more once healed than the reference (11 against 10 round, 10 against 9 chamfer), the volume the same: the strip ends on the y edge, whose blend face comes in two pieces the heal does not merge",
-        row: "C/ball-box-corner",
-    },
-    Known {
-        case: "ball-box-corner-through-vertex-round",
-        cause: "differs from unsplit: unsupported blend_via_setback (BL14g): the vertex has more edges than the ball's closed form takes, a hole the fill does not take yet; the reference builds",
         row: "C/ball-box-corner",
     },
     Known {
@@ -1024,8 +1024,13 @@ const KNOWN: &[Known] = &[
         row: "C/ball-box-corner",
     },
     Known {
-        case: "ball-box-corner-arm-cut-near-*",
-        cause: "defect: blend_corner_solve: the corner does not close, a rail of the edge does not cross the corner (the picked edge cut 2 from the vertex, inside the size 4)",
+        case: "ball-box-corner-arm-cut-near-chamfer",
+        cause: "differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); the reference builds",
+        row: "C/ball-box-corner",
+    },
+    Known {
+        case: "ball-box-corner-arm-cut-near-round",
+        cause: "differs from unsplit: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); the reference builds",
         row: "C/ball-box-corner",
     },
     Known {

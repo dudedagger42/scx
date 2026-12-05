@@ -535,7 +535,7 @@ pub fn healed(body: &Brep) -> Result<Brep, String> {
 /// The size a sized refusal names, mm, and its edge.
 pub fn fits_of(e: &InsertError) -> Option<(EdgeId, f64)> {
     match e {
-        InsertError::TooLarge { edge, fits }
+        InsertError::TooLarge { edge, fits, .. }
         | InsertError::TooSmall { edge, fits }
         | InsertError::Plan(PlanError::IntoThePart { edge, fits, .. }) => Some((*edge, *fits)),
         _ => None,

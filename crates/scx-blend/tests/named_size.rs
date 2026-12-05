@@ -34,7 +34,7 @@
 //! - **Every sized refusal** ([`SWEEP`]): every case of the family tables listed there
 //!   whose outcome is a sized refusal is put through I4.
 //!
-//! **Measured at** scx `59563c0e47a609df98ed7aafd9ad393138411985` (main, 2026-12-04).
+//! **Measured at** scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (main, 2026-12-05).
 
 #![allow(
     clippy::unwrap_used,

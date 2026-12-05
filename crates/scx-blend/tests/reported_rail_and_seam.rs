@@ -35,7 +35,7 @@
 //! Not written: a chamfer on one straight piece of a tangent chain alone (#12127's
 //! `tangent_chain: false` row): the suite's picks always ask a pick's whole smooth run.
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -1513,29 +1513,14 @@ const KNOWN: &[Known] = &[
         row: "I/12127-chamfer-past-the-corner-radius",
     },
     Known {
-        case: "12127-round-just-under-the-corner-radius",
-        cause: "defect: the round builds with the truth's 18 faces, healed and sound, but scx_mass::volume refuses it: Defect(StepControl) at a corner's blend face (a quarter ring of tube-centre radius 0.01, built as a procedural blend surface)",
-        row: "I/12127-round-just-under-the-corner-radius",
-    },
-    Known {
         case: "16404-boss-foot-touches-the-base-rim",
-        cause: "unsupported: blend_corner (BL12): the corner at the vertex is a join of two rounds ending on a cliff, where the base's top face narrows to the point the foot circle touches the rim; the truth is a round that tapers to nothing there",
+        cause: "refused, buildable: Refused blend_face_closes_to_point (-): a face beside the blend's edge narrows to a point at the vertex, where the edge touches another edge of that face tangentially, so no blend of any size fits there",
         row: "I/16404-boss-foot-touches-the-base-rim",
     },
     Known {
         case: "17224-bored-sphere-rim-round-r6",
         cause: "unsupported: plan_trace: along the edge the station at t = π is not proved (residual 2.0); the truth is a refusal naming 5, the largest ball touching the bore and the sphere",
         row: "I/17224-bored-sphere-rim-round-r6",
-    },
-    Known {
-        case: "17224-bored-sphere-rim-round-*-split",
-        cause: "wrong: volume off by 0 (the truth's, as unsplit), but 4 faces once healed against 3: the round comes in two pieces, one per piece of the split rim, two tori that are not one surface by == (on the bore split their centres' heights differ in the last bits), so the heal does not merge them",
-        row: "I/17224-bored-sphere-rim-round-split",
-    },
-    Known {
-        case: "18376-rim-round-beside-a-notch-seam-*-out",
-        cause: "differs from unsplit: 7 faces once healed against 6, the volume the same: the short rim piece between the notch and the wall's seam vertex (2e-5 or 0.5 long) gets a torus of its own, not one surface by == with the long piece's, so the heal leaves two (the reference, its seam vertex far from the notch, heals to one)",
-        row: "I/18376-rim-round-beside-a-notch",
     },
 ];
 

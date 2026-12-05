@@ -24,7 +24,7 @@
 //! Recipes: synthetic, written for scx from the blend-track roll-over rows (plan 3.7) and
 //! scx's step prism; the truths are closed forms, never a kernel's output.
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -586,16 +586,6 @@ const KNOWN: &[Known] = &[
         case: "roll-edge-cut*",
         cause: "differs from unsplit: unsupported blend_unrolled (BL16): the overflow is not built, the chain is concave (`RollWhy::Concave`): with a support split in the band, the roll the unsplit body builds is refused by the crease trim, which does not take a concave chain yet; the reference builds",
         row: "R/roll-edge-cut",
-    },
-    Known {
-        case: "chain-short-piece-6",
-        cause: "differs from unsplit: 11 faces once healed against 10, the volume the same: the front round comes in two cylinder faces, one per piece of the cut edge, whose frames differ in the last bits of their origin, so the heal does not merge them",
-        row: "R/chain-short-piece",
-    },
-    Known {
-        case: "chain-short-piece-5.01",
-        cause: "differs from unsplit: 11 faces once healed against 10, the volume the same: the front round comes in two cylinder faces, one per piece of the cut edge, whose frames differ in the last bits of their origin, so the heal does not merge them",
-        row: "R/chain-short-piece",
     },
     Known {
         case: "chain-over-earlier-round-unchained",

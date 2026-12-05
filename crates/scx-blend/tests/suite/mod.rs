@@ -14,7 +14,11 @@
 //! - [`truth`]: the closed forms.
 //! - [`judge`]: the invariants, the verdict classes and the [`judge::Tally`].
 //!
-//! **Measured at** scx `59563c0e47a609df98ed7aafd9ad393138411985` (main, 2026-12-04).
+//! **Measured at** scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (main, 2026-12-05). The
+//! helpers were written against `59563c0e47a609df98ed7aafd9ad393138411985` (main, 2026-12-04),
+//! where each family first measured its `KNOWN`; SX-28 re-measured every `KNOWN` on the later
+//! commit. Counts written in a family's module doc are from its first measurement; its
+//! `KNOWN` list and the report (`suite_report`) are the current ones.
 //!
 //! **Known failures.** Each family keeps `const KNOWN: &[Known]`
 //! (`scx_testkit::relations::Known`, unchanged). A `cause` starts with the verdict class's

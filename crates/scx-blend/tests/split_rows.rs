@@ -365,21 +365,6 @@ pub(crate) fn cases() -> &'static [Case] {
 /// Rows that do not meet their expectation at the scx commit in `suite`'s module doc.
 const KNOWN: &[Known] = &[
     Known {
-        case: "box-before-rail-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
-        row: "S/box-before-rail",
-    },
-    Known {
-        case: "box-1strip-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
-        row: "S/box-1strip",
-    },
-    Known {
-        case: "box-1in-1out-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
-        row: "S/box-1in-1out",
-    },
-    Known {
         case: "box-2strips-*",
         cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
         row: "S/box-2strips",
@@ -410,39 +395,29 @@ const KNOWN: &[Known] = &[
         row: "S/cylrim-3strips-side",
     },
     Known {
-        case: "cylrim-chord-*",
+        case: "cylrim-chord-chamfer",
         cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
         row: "S/cylrim-chord",
     },
     Known {
-        case: "twoedges-in-one-band-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
-        row: "S/twoedges-in-one-band",
-    },
-    Known {
-        case: "corner3-corner-strip-top-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
+        case: "corner3-corner-strip-top-chamfer",
+        cause: "refused, buildable: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); unaltered built, volume 23328, 9 faces (Some(9) healed)",
         row: "S/corner3-corner-strip-top",
     },
     Known {
-        case: "corner3-corner-strip-front-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (a split line inside the band)",
+        case: "corner3-corner-strip-top-round",
+        cause: "refused, buildable: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); unaltered built, volume 23701.687229558305, 10 faces (Some(10) healed)",
+        row: "S/corner3-corner-strip-top",
+    },
+    Known {
+        case: "corner3-corner-strip-front-chamfer",
+        cause: "refused, buildable: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.9900000000000004: the size asked along the edge is too large; it builds up to 1.9900000000000004 mm (rows BL42, BL43); unaltered built, volume 23328, 9 faces (Some(9) healed)",
         row: "S/corner3-corner-strip-front",
     },
     Known {
-        case: "lblock-1strip-floor-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the band)",
-        row: "S/lblock-1strip-floor",
-    },
-    Known {
-        case: "lblock-1strip-wall-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the band)",
-        row: "S/lblock-1strip-wall",
-    },
-    Known {
-        case: "lblock-1in-1out-*",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the chain is concave (a split line inside the band)",
-        row: "S/lblock-1in-1out",
+        case: "corner3-corner-strip-front-round",
+        cause: "refused, buildable: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); differs from unsplit: Refused blend_too_large (-), fits 1.99: the size asked along the edge is too large; it builds up to 1.99 mm (rows BL42, BL43); unaltered built, volume 23701.687229558305, 10 faces (Some(10) healed)",
+        row: "S/corner3-corner-strip-front",
     },
     Known {
         case: "lblock-slant-floor-*",
@@ -538,11 +513,6 @@ const KNOWN: &[Known] = &[
         case: "cylrim-across-top-1pick-chamfer",
         cause: "wrong: volume off by 0 (within 1e-9); 7 faces once healed, not 4: the chamfer over the rim's pieces comes out as four cone faces of one cone whose radii differ by rounding (15, 15.000000000000002 twice, not side by side, and 15.000000000000004), so `Draft::heal`, which merges neighbouring faces on one surface by `==`, keeps all four; the top's two pieces do merge",
         row: "S/cylrim-across-top-1pick",
-    },
-    Known {
-        case: "corner3-corner-strip-far-round",
-        cause: "wrong: volume off by 0 (within 1e-9); 11 faces once healed, not 10: the two round cylinders over the split top edge's pieces are one cylinder whose frames' origins differ by rounding (y 0 against 4.4e-16), so `Draft::heal`, which merges faces on one surface by `==`, keeps both",
-        row: "S/corner3-corner-strip-far",
     },
     Known {
         case: "corner3-corner-strip-far-chamfer",
@@ -661,7 +631,7 @@ fn the_rows_known_for_extra_faces_still_give_the_closed_form_volume() {
                 .any(|k| k.cause.starts_with("wrong: volume off by 0 ") && k.covers(c.id))
         })
         .collect();
-    assert_eq!(rows.len(), 8);
+    assert_eq!(rows.len(), 7);
     for c in rows {
         let cause = KNOWN.iter().find(|k| k.covers(c.id)).unwrap().cause;
         // "...; <n> faces once healed, not <m>: ..."

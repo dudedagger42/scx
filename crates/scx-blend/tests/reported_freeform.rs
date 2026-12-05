@@ -59,7 +59,7 @@
 //! (#3779 #5535 #13253 #13515 #15326 #17015 #18294 #18859 #19187 #21547 core#3299 core#3303
 //! core#3373 core#3408).
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(

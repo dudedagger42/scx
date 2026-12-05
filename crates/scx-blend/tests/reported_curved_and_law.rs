@@ -47,7 +47,7 @@
 //! by closed-form volumes to `1e-9`, which a rail off its contact line by `T` would miss by
 //! far more).
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -1642,18 +1642,13 @@ const KNOWN: &[Known] = &[
     },
     Known {
         case: "12843-rod-ends-rounded-just-under-full",
-        cause: "unsupported: plan_trace: the march along the end circle stalls (its step shrinks to 2e-5 and the leg takes too many spans) when the torus's tube centres lie 0.01 from the axis",
+        cause: "wrong: volume 7945.837377056703, truth 7945.837709076361: volume off by -4.179e-8 relative",
         row: "I/12843-rod-ends-rounded-just-under-full",
     },
     Known {
         case: "13406-slot-all-edges-chamfer",
         cause: "unsupported: blend_corner (BL9): where a wall's sphere arc, a floor arc and a floor line meet, three or more blends meet at one vertex",
         row: "I/13406-slot-all-edges-chamfer",
-    },
-    Known {
-        case: "15133-off-centre-bore-rim-chamfer",
-        cause: "refused, buildable: plan_trace: the chain turns at the vertex, the one vertex of the off-centre hole's closed rim, which is smooth there",
-        row: "I/15133-off-centre-bore-rim-chamfer",
     },
     Known {
         case: "18506-arch-three-edges-round",

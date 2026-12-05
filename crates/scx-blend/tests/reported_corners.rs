@@ -47,7 +47,7 @@
 //! convex edge whose section is not a closed form: the round takes no more than the square
 //! of the stated reach of the size along the edge, and adds nothing.
 //!
-//! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
+//! `KNOWN` measured at scx `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on
 //! the fork's `blend-suite` branch).
 
 #![allow(
@@ -2461,11 +2461,6 @@ const KNOWN: &[Known] = &[
         row: "I/13648-two-setback-corners-on-one-short-edge",
     },
     Known {
-        case: "15276-round-a-top-loop-past-a-split-corner-cylinder*",
-        cause: "wrong: volume off by 0 (the truth to 1e-9, and the unsplit round's); 19 faces once healed, not 18, at both r 1 and r 0.1: the round over the split corner cylinder is two torus faces of major radius 5 − r that differ in the last bits (3.9999999999999982 and 4.000000000000002 at r 1; about 4.9 at r 0.1, not measured to the bit), not one surface by ==, so the heal keeps both",
-        row: "I/15276-round-a-top-loop-past-a-split-corner-cylinder",
-    },
-    Known {
         case: "15407-round-a-mixed-corner-at-a-block-s-foot",
         cause: "unsupported: blend_via_setback (BL14g): the vertex has more edges than the closed form takes, a hole the fill does not take yet",
         row: "I/15407-round-a-mixed-corner-at-a-block-s-foot",
@@ -2506,19 +2501,9 @@ const KNOWN: &[Known] = &[
         row: "I/core3314-bottom-round-under-a-notch-round-that-uses-up-the-wall",
     },
     Known {
-        case: "core3314-bottom-round-under-a-notch-round-that-leaves-1",
-        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the face the round is off runs on smoothly across the edge (the 1 mm of wall into the notch round)",
-        row: "I/core3314-bottom-round-under-a-notch-round-that-leaves-1",
-    },
-    Known {
         case: "core3374-second-bore-edge-after-the-first-r*",
         cause: "unsupported: plan_trace: the earlier round's face (or its boundary) is procedural: no enclosure certifies a crossing with it",
         row: "I/core3374-second-bore-edge-after-the-first",
-    },
-    Known {
-        case: "core3374-every-bore-edge-in-one-round",
-        cause: "unsupported: blend_via_setback (BL14g): the ball corner of equal rounds at a triple corner: a round is not between two planes along a line, a hole the fill does not take yet",
-        row: "I/core3374-every-bore-edge-in-one-round",
     },
 ];
 

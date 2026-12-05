@@ -62,7 +62,7 @@
 //!
 //! The table is piece SX-22 (#2692 #4101 #5141 #19966 #19967 #20162 #24507 core#3429 #13203
 //! #15082 core#3420 core#3461). `KNOWN` measured at scx
-//! `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on the fork's `blend-suite`
+//! `2b14edd0aa518ce52554b3fdd6845d3310245911` (the suite's base on the fork's `blend-suite`
 //! branch).
 
 #![allow(
@@ -1710,11 +1710,18 @@ fn angle_rows(rows: &[AngleRow], tally: &mut Tally) {
 }
 
 /// Cases scx does not meet at the commit in the module doc.
-const KNOWN: &[Known] = &[Known {
-    case: "19967-arc-chain-and-notch-edge-in-one-ask-0.5",
-    cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the corner at the vertex is no turn of two rounds or end face",
-    row: "I/19967-arc-chain-and-notch-edge-in-one-ask-0.5",
-}];
+const KNOWN: &[Known] = &[
+    Known {
+        case: "19967-arc-chain-and-notch-edge-in-one-ask-0.5",
+        cause: "unsupported: blend_unrolled (BL16): the overflow is not built: the corner at the vertex is no turn of two rounds or end face",
+        row: "I/19967-arc-chain-and-notch-edge-in-one-ask-0.5",
+    },
+    Known {
+        case: "19967-end-chamfers-tangent-to-the-neck-0.5",
+        cause: "defect: built, but check: 1 findings (Some(LoopNotNested { face: FaceId(2), inner: 1, within: None })), 0 undecided (None); BROKEN: as given: check: 1 findings (Some(LoopNotNested { face: FaceId(2), inner: 1, within: None })), 0 undecided (None)",
+        row: "I/19967-end-chamfers-tangent-to-the-neck-0.5",
+    },
+];
 
 // ---- the tests -------------------------------------------------------------------------------
 
