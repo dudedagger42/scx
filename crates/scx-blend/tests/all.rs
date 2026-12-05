@@ -69,6 +69,7 @@ mod reported_fit_size;
 mod reported_g2;
 mod reported_invalid_results;
 mod reported_rail_and_seam;
+mod reported_speed;
 mod rim_full_width;
 mod ring_end;
 mod roll_on;
