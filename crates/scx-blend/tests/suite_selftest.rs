@@ -27,8 +27,8 @@ use scx_testkit::relations::Known;
 use crate::suite::alter::{Alter, apply, cut_edge, split_by_plane, turn};
 use crate::suite::bodies::{Base, Build, base, block_at};
 use crate::suite::judge::{
-    Case, CaseN, Class, Expect, Invariant, Tally, Verdict, malformed, named_size, same, sound,
-    table, table_n,
+    Case, CaseN, Class, Expect, Invariant, Tally, Verdict, against_truth, malformed, named_size,
+    same, sound, table, table_n,
 };
 use crate::suite::run::{
     Kind, Outcome, asks, chain, edge_at, healed, run, try_edge_at, try_face_at, vol, with_cx,
@@ -602,6 +602,30 @@ fn the_judges_pass_a_right_body_and_see_a_wrong_truth() {
             _ => assert_eq!(held, checked, "{inv:?}: {report}"),
         }
     }
+}
+
+#[test]
+fn a_blend_that_makes_nothing_is_wrong_even_inside_its_bounds() {
+    let body = base(Base::Box, Build::Direct).unwrap();
+    let built = |made: usize| Outcome::Built {
+        body: body.clone(),
+        volume: 24000.0,
+        faces: 6,
+        healed_faces: Some(6),
+        made,
+        fills: 0,
+        work: 0,
+        sound: Ok(()),
+    };
+    let bounds = Expect::Bounds {
+        lo: box_less_prism,
+        hi: box_volume,
+    };
+    let v = against_truth(&built(0), &bounds);
+    assert_eq!(v.class, Class::Wrong, "{}", v.why);
+    // its text would make a well-formed `wrong:` entry
+    assert!(v.why.contains("volume off by"), "{}", v.why);
+    assert_eq!(against_truth(&built(1), &bounds).class, Class::Right);
 }
 
 fn wall() -> Result<scx_brep::Brep, String> {
