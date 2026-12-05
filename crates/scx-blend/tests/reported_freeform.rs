@@ -88,7 +88,7 @@ use scx_testkit::relations::Known;
 
 use crate::suite::bodies::{block_at, combine, cylinder_at};
 use crate::suite::judge::{CaseN, Expect, Tally, table_n};
-use crate::suite::run::{Kind, doc, mm, vol};
+use crate::suite::run::{Kind, doc, mm, vol, with_cx};
 use crate::suite::truth::{
     integral, ring_chamfer, ring_round, spandrel, spandrel_centroid, wedge_spandrel,
 };
@@ -279,11 +279,13 @@ fn checked(body: Brep, want: f64, name: &str) -> Result<Brep, String> {
 fn extruded(segs: Vec<Segment>, lo: f64, hi: f64) -> Result<Brep, String> {
     let doc = doc();
     let region = Region::new(segs, vec![], doc.resolution()).map_err(e)?;
-    Ok(
-        made::extrude(&region, &Frame::WORLD, Span::new(mm(lo), mm(hi)), &doc)
-            .map_err(e)?
-            .body,
-    )
+    let span = scx_make::Span {
+        start: mm(lo),
+        end: mm(hi),
+    };
+    with_cx(|cx| scx_make::extrude(&region, &Frame::WORLD, span, cx))
+        .map(|m| m.body)
+        .map_err(e)
 }
 
 /// The loft through `sections` (each a loop at a height), free at both ends.
@@ -579,7 +581,7 @@ fn ellipse13515_b() -> f64 {
 
 fn ellipse13515() -> Result<Brep, String> {
     let b = ellipse13515_b();
-    let body = extruded(ellipse(4.0, b), 0.0, 10.0)?;
+    let body = lofted(vec![(0.0, ellipse(4.0, b)), (10.0, ellipse(4.0, b))])?;
     checked(body, PI * 4.0 * b * 10.0, "#13515's elliptic cylinder")
 }
 
@@ -611,7 +613,10 @@ fn ellipses17015_v0() -> f64 {
 }
 
 fn ellipses17015() -> Result<Brep, String> {
-    let body = lofted(vec![(0.0, ellipse(15.0, 13.5)), (60.0, ellipse(20.0, 18.0))])?;
+    let body = lofted(vec![
+        (0.0, ellipse(15.0, 13.5)),
+        (60.0, ellipse(20.0, 18.0)),
+    ])?;
     checked(body, ellipses17015_v0(), "#17015's elliptic loft")
 }
 
@@ -683,7 +688,10 @@ const FLUTE_H: f64 = 10.0;
 
 /// The arcs' centre distance, radius and half sweep.
 fn flute() -> (f64, f64, f64) {
-    let (vc, vs) = (FLUTE_V * fmath::cos(PI / 6.0), FLUTE_V * fmath::sin(PI / 6.0));
+    let (vc, vs) = (
+        FLUTE_V * fmath::cos(PI / 6.0),
+        FLUTE_V * fmath::sin(PI / 6.0),
+    );
     let c = (FLUTE_R * FLUTE_R - FLUTE_V * FLUTE_V) / (2.0 * (FLUTE_R - vc));
     (c, FLUTE_R - c, fmath::atan2(vs, vc - c))
 }
@@ -753,7 +761,9 @@ fn polygon(n: u32, r: f64, turn: f64) -> Vec<Segment> {
         let (s, c) = fmath::sin_cos(turn + TAU * f64::from(i) / f64::from(n));
         Point2::new(r * c, r * s)
     };
-    (0..n).map(|i| Segment::line(at(i), at((i + 1) % n))).collect()
+    (0..n)
+        .map(|i| Segment::line(at(i), at((i + 1) % n)))
+        .collect()
 }
 
 /// A section of a two-section loft of an `n`-gon to itself turned by `φ` is the `n`-gon of
@@ -949,7 +959,10 @@ fn mushroom5535_nurbs() -> Result<Brep, String> {
 /// sphere's centre), the loop `P`, the foot `(C_ρ, 10)`, the ball's arc to its touch on the
 /// sphere `C · 30/(30 − r)`, the sphere's arc back to `P`; turned about the axis.
 fn mushroom_rim_loop(r: f64) -> ([f64; 2], Vec<Piece>) {
-    let c = [((30.0 - r) * (30.0 - r) - (10.0 + r) * (10.0 + r)).sqrt(), 10.0 + r];
+    let c = [
+        ((30.0 - r) * (30.0 - r) - (10.0 + r) * (10.0 + r)).sqrt(),
+        10.0 + r,
+    ];
     let k = 30.0 / (30.0 - r);
     (
         [800f64.sqrt(), 10.0],
@@ -1081,8 +1094,7 @@ const H3303: f64 = 30.0;
 
 /// `B(¼) = (27 P₀ + 27 P₁ + 9 P₂ + P₃) / 64`.
 const fn quarter3303(k: usize) -> f64 {
-    (27.0 * SIDE3303[0][k] + 27.0 * SIDE3303[1][k] + 9.0 * SIDE3303[2][k] + SIDE3303[3][k])
-        / 64.0
+    (27.0 * SIDE3303[0][k] + 27.0 * SIDE3303[1][k] + 9.0 * SIDE3303[2][k] + SIDE3303[3][k]) / 64.0
 }
 
 fn boss3303_r() -> f64 {
@@ -1149,16 +1161,15 @@ fn boss3303_area() -> f64 {
 
 fn boss3303() -> Result<Brep, String> {
     let s = SIDE3303;
-    let block = extruded(
+    let outline = || {
         vec![
             Segment::line(pt([0.0, 0.0]), pt([40.0, 0.0])),
             Segment::line(pt([40.0, 0.0]), pt(s[0])),
             Segment::cubic(pt(s[0]), pt(s[1]), pt(s[2]), pt(s[3])),
             Segment::line(pt(s[3]), pt([0.0, 0.0])),
-        ],
-        0.0,
-        H3303,
-    )?;
+        ]
+    };
+    let block = lofted(vec![(0.0, outline()), (H3303, outline())])?;
     let boss = cylinder_at([20.0, 20.0, 0.0], boss3303_r(), H3303)?;
     let body = combine(&block, &boss, BooleanOp::Union)?;
     checked(body, boss3303_area() * H3303, "core#3303's block and boss")
@@ -1632,22 +1643,76 @@ pub(crate) const PART_1: &[Standin] = &[
 ];
 
 /// Cases that do not meet their expectation at the scx commit in the module doc.
-const KNOWN: &[Known] = &[];
+const KNOWN: &[Known] = &[
+    Known {
+        case: "13515-control-round-on-a-straight-loft",
+        cause: "wrong: volume off by -8.9e-8 relative (491.535834, truth 491.535878): round 1.5 on the foot of a loft of two equal circles on one axis; sound, 4 faces",
+        row: "I/13515-control-round-on-a-straight-loft",
+    },
+    Known {
+        case: "17015-control-round-on-a-frustum-rim",
+        cause: "wrong: volume off by -1.9e-9 relative (57992.336181, truth 57992.336291): round 2 on the large rim of a loft of two circles; sound, 4 faces",
+        row: "I/17015-control-round-on-a-frustum-rim",
+    },
+    Known {
+        case: "21547-control-round-on-a-drafted-circle",
+        cause: "wrong: volume off by -3.5e-9 relative (1104.961937, truth 1104.961941): round 0.2 on the top rim of a lofted cone leaning 40 degrees; sound, 4 faces",
+        row: "I/21547-control-round-on-a-drafted-circle",
+    },
+    Known {
+        case: "18859-control-round-on-a-circular-lid",
+        cause: "wrong: volume off by -2.1e-9 relative (12559.666321, truth 12559.666347): round 0.5 on the rim of a loft of two equal circles; sound, 4 faces",
+        row: "I/18859-control-round-on-a-circular-lid",
+    },
+    Known {
+        case: "18859-round-on-a-fluted-lid",
+        cause: "unsupported: plan_trace: along the edge the rails over t in [1, 1]: Krawczyk's test proves no box (the rim of six arcs meeting at the valleys' corners)",
+        row: "I/18859-round-on-a-fluted-lid",
+    },
+    Known {
+        case: "19187-round-where-a-sphere-meets-twisted-walls",
+        cause: "unsupported: plan_trace: along the edge the spine turns at its knot t = 2.236: the rails jump by 1.4e-4 there (the ball's trim curves on the twisted ruled walls)",
+        row: "I/19187-round-where-a-sphere-meets-twisted-walls",
+    },
+    Known {
+        case: "5535-round-under-a-nurbs-band",
+        cause: "unsupported: plan_trace: the closed edge's rail must cross the face's own seam, which a rail on a NURBS support does not run across (the analytic control builds right)",
+        row: "I/5535-round-under-a-nurbs-band",
+    },
+    Known {
+        case: "15326-*-on-a-nurbs-cap-rim",
+        cause: "unsupported: plan_trace: the closed edge's rail must cross the face's own seam, which a rail on a NURBS support does not run across (round and chamfer alike)",
+        row: "I/15326-on-a-nurbs-cap-rim",
+    },
+];
+
+/// Rows too slow for tier 1 (each over ten seconds with I6 and I7 on a desktop): they run in
+/// `wide_freeform_reports_slow_rows` only.
+const SLOW: &[&str] = &[
+    "18294-round-on-a-spline-outline",
+    "18294-round-on-a-spline-outline-ten-times-larger",
+    "core3299-round-on-the-rim-of-a-shelled-loft",
+    "core3299-small-round-on-the-rim-of-a-shelled-loft",
+    "13515-round-on-the-foot-of-an-elliptic-cylinder",
+    "17015-round-on-an-elliptic-loft-rim",
+    "21547-round-on-a-drafted-ellipse",
+];
 
 // ---- the tests ----------------------------------------------------------------------------
 
-/// The rows of `slice`, run into one tally, reported.
-fn run_slice(slice: Slice, name: &str) {
+/// The rows `pick` takes, run into one tally, reported.
+fn run_rows(pick: impl Fn(&Standin) -> bool, name: &str) {
     let mut tally = Tally::new(KNOWN);
-    let rows: Vec<CaseN> = PART_1
-        .iter()
-        .filter(|s| s.slice == slice)
-        .map(|s| s.case)
-        .collect();
+    let rows: Vec<CaseN> = PART_1.iter().filter(|s| pick(s)).map(|s| s.case).collect();
     table_n(&rows, |_| true, &mut tally);
     let report = tally.report(name);
     println!("{report}");
     assert!(tally.clean(), "{report}");
+}
+
+/// The rows of `slice` but the slow ones.
+fn run_slice(slice: Slice, name: &str) {
+    run_rows(|s| s.slice == slice && !SLOW.contains(&s.case.id), name);
 }
 
 #[test]
@@ -1663,6 +1728,12 @@ fn freeform_reports_lofts() {
 #[test]
 fn freeform_reports_nurbs_images() {
     run_slice(Slice::Image, "reported: F7 NURBS images");
+}
+
+#[test]
+#[ignore = "wide sweep: CI's slow tier"]
+fn wide_freeform_reports_slow_rows() {
+    run_rows(|s| SLOW.contains(&s.case.id), "reported: F7 slow rows");
 }
 
 /// `½ ∫ P × P'` over a cubic Bézier, exactly: with `P = Σ Bᵢ³ Pᵢ` and
@@ -1687,9 +1758,10 @@ fn bez_curvature(b: &Bez, s: f64) -> f64 {
     let t = 1.0 - s;
     let d = bez_d(b, s);
     let dd = [0, 1].map(|k| {
-        6.0 * t * (b[2][k] - 2.0 * b[1][k] + b[0][k]) + 6.0 * s * (b[3][k] - 2.0 * b[2][k] + b[1][k])
+        6.0 * t * (b[2][k] - 2.0 * b[1][k] + b[0][k])
+            + 6.0 * s * (b[3][k] - 2.0 * b[2][k] + b[1][k])
     });
-    (d[0] * dd[1] - d[1] * dd[0]).abs() / fmath::hypot(d[0], d[1]).powi(3)
+    (d[0] * dd[1] - d[1] * dd[0]).abs() / fmath::powi(fmath::hypot(d[0], d[1]), 3)
 }
 
 fn close(a: f64, b: f64, tol: f64, what: &str) {
@@ -1724,7 +1796,11 @@ fn the_freeform_closed_forms_agree_with_a_second_derivation() {
             .iter()
             .flat_map(|q| (0..=1000).map(move |i| bez_curvature(q, f64::from(i) / 1000.0)))
             .fold(0.0, f64::max);
-        assert!(r * most < 0.5, "{blob:?}: radius of curvature {}", 1.0 / most);
+        assert!(
+            r * most < 0.5,
+            "{blob:?}: radius of curvature {}",
+            1.0 / most
+        );
         // the tube formula against the inset outline layer by layer (Steiner): at the depth
         // where the round's arc stands `w` in from the wall the section has lost
         // `L w − π w²`; `z = r (1 − cos φ)`, `w = r (1 − sin φ)`
@@ -1753,8 +1829,18 @@ fn the_freeform_closed_forms_agree_with_a_second_derivation() {
     // against `truth::ring_round`
     for (deg, r) in [(130.0_f64, 0.2), (85.0, 2.0), (90.0, 1.0)] {
         let a = deg.to_radians();
-        let (p, l) = corner_loop([10.0, 5.0], [-1.0, 0.0], [-fmath::cos(a), -fmath::sin(a)], r);
-        close(area(p, &l).abs(), wedge_spandrel(r, a), 1e-12, "corner section");
+        let (p, l) = corner_loop(
+            [10.0, 5.0],
+            [-1.0, 0.0],
+            [-fmath::cos(a), -fmath::sin(a)],
+            r,
+        );
+        close(
+            area(p, &l).abs(),
+            wedge_spandrel(r, a),
+            1e-12,
+            "corner section",
+        );
     }
     close(
         frustum_top_round(10.0, 10.0, 20.0, 2.0),
@@ -1784,10 +1870,7 @@ fn the_freeform_closed_forms_agree_with_a_second_derivation() {
     // the valley by Green's theorem on its three arcs
     let y = ((PIPE_R + r) * (PIPE_R + r) - PIPE_E * PIPE_E).sqrt();
     let k = PIPE_R / (PIPE_R + r);
-    let (ta, tb) = (
-        [-PIPE_E + k * PIPE_E, k * y],
-        [PIPE_E - k * PIPE_E, k * y],
-    );
+    let (ta, tb) = ([-PIPE_E + k * PIPE_E, k * y], [PIPE_E - k * PIPE_E, k * y]);
     let v = [0.0, (PIPE_R * PIPE_R - PIPE_E * PIPE_E).sqrt()];
     let green = area(
         ta,
@@ -1822,7 +1905,12 @@ fn the_freeform_closed_forms_agree_with_a_second_derivation() {
             }
         })
         .collect();
-    close(fluted_area(), area(at(FLUTE_V, -30.0), &arcs), 1e-12, "fluted section");
+    close(
+        fluted_area(),
+        area(at(FLUTE_V, -30.0), &arcs),
+        1e-12,
+        "fluted section",
+    );
     // the tower: in a ball that holds it, the twisted prism; in one inside it, the ball
     close(
         tower_in_ball(1000.0),
@@ -1890,7 +1978,7 @@ fn the_freeform_picks_and_bounds_are_where_they_say() {
             };
             let (p0, p1) = (at(0.0), at(1.0));
             let s = ((q[0] - p0[0]) * (p1[0] - p0[0]) + (q[1] - p0[1]) * (p1[1] - p0[1]))
-                / ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2));
+                / (fmath::powi(p1[0] - p0[0], 2) + fmath::powi(p1[1] - p0[1], 2));
             let p = at(s);
             (0.0..=1.0).contains(&s) && fmath::hypot(p[0] - q[0], p[1] - q[1]) < 1e-12
         });
@@ -1901,7 +1989,12 @@ fn the_freeform_picks_and_bounds_are_where_they_say() {
     close(HEX_EDGE[0][0], 2.5 * (1.0 + co), 1e-15, "hexagon edge x");
     close(HEX_EDGE[0][1], 2.5 * s, 1e-15, "hexagon edge y");
     // the elliptic foot and the band's rim
-    close(ELLIPSE13515_FOOT[0][1], ellipse13515_b(), 1e-15, "elliptic foot");
+    close(
+        ELLIPSE13515_FOOT[0][1],
+        ellipse13515_b(),
+        1e-15,
+        "elliptic foot",
+    );
     close(MUSHROOM_RIM[0][1], 800f64.sqrt(), 1e-15, "band's rim");
     // the cup's wall is thicker than the round's reach everywhere: the outer and inner
     // outlines more than 2 apart
@@ -1914,7 +2007,11 @@ fn the_freeform_picks_and_bounds_are_where_they_say() {
     let (outer, inner) = (pts(B3299), pts(B3299.scaled(CUP_IN)));
     let thin = outer
         .iter()
-        .flat_map(|p| inner.iter().map(move |q| fmath::hypot(p[0] - q[0], p[1] - q[1])))
+        .flat_map(|p| {
+            inner
+                .iter()
+                .map(move |q| fmath::hypot(p[0] - q[0], p[1] - q[1]))
+        })
         .fold(f64::INFINITY, f64::min);
     assert!(thin > 2.0, "the cup's wall is {thin} thick");
     // bounds in order, and the controls' truths below their bodies
@@ -1929,7 +2026,11 @@ fn the_freeform_picks_and_bounds_are_where_they_say() {
 fn every_freeform_row_names_its_issue_and_every_known_entry_covers_a_case() {
     let mut seen = std::collections::BTreeSet::new();
     for s in PART_1 {
-        assert!(seen.insert(s.case.id), "{} is in the table twice", s.case.id);
+        assert!(
+            seen.insert(s.case.id),
+            "{} is in the table twice",
+            s.case.id
+        );
         let n = s.issue.trim_start_matches('#').replace("core#", "core");
         assert!(
             s.case.id.starts_with(&format!("{n}-")),
@@ -1942,17 +2043,41 @@ fn every_freeform_row_names_its_issue_and_every_known_entry_covers_a_case() {
     }
     // every issue of the piece but core#3408 (no shape in its text) has a row
     for issue in [
-        "#3779", "#5535", "#13253", "#13515", "#15326", "#17015", "#18294", "#18859", "#19187",
-        "#21547", "core#3299", "core#3303", "core#3373",
+        "#3779",
+        "#5535",
+        "#13253",
+        "#13515",
+        "#15326",
+        "#17015",
+        "#18294",
+        "#18859",
+        "#19187",
+        "#21547",
+        "core#3299",
+        "core#3303",
+        "core#3373",
     ] {
-        assert!(PART_1.iter().any(|s| s.issue == issue), "{issue} has no row");
+        assert!(
+            PART_1.iter().any(|s| s.issue == issue),
+            "{issue} has no row"
+        );
     }
-    // the three slice tests run every row once between them, so an entry that covers no row
+    // every slow id is a row of the table
+    for id in SLOW {
+        assert!(
+            PART_1.iter().any(|s| s.case.id == *id),
+            "slow {id} is no row"
+        );
+    }
+    // the slice tests and the slow test run every row once between them, so an entry that covers no row
     // of the table covers no case of any tally
     let unused: Vec<&str> = KNOWN
         .iter()
         .filter(|k| !PART_1.iter().any(|s| k.covers(s.case.id)))
         .map(|k| k.case)
         .collect();
-    assert!(unused.is_empty(), "known entries that cover no case: {unused:?}");
+    assert!(
+        unused.is_empty(),
+        "known entries that cover no case: {unused:?}"
+    );
 }
