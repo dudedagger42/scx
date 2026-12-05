@@ -908,67 +908,67 @@ const KNOWN: &[Known] = &[
     // first, so the corner's chamfer entry below does not cover it
     Known {
         case: "corner3-picked-edge-cut-near-end-*",
-        cause: "defect: blend_corner_solve: the corner at the vertex does not close: a rail of                 the edge does not cross the corner (the cut 0.4 from the corner lies inside                 the corner's r 4)",
+        cause: "defect: blend_corner_solve: the corner at the vertex does not close: a rail of the edge does not cross the corner (the cut 0.4 from the corner lies inside the corner's r 4)",
         row: "E/corner3-picked-edge-cut-near-end",
     },
     Known {
         case: "box-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once healed per extra piece: the chamfer faces of the cut edge's pieces are not merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "lblock-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once healed per extra piece: the chamfer faces of the cut edge's pieces are not merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "twoedges-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once healed per extra piece: the chamfer faces of the cut edge's pieces are not merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "corner3-picked-edge-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, but one more face once                 healed per extra piece: the chamfer faces of the cut edge's pieces are not                 merged by `heal`, where the rounds' are",
+        cause: "differs from unsplit: built, the volume as unsplit, but one more face once healed per extra piece: the chamfer faces of the cut edge's pieces are not merged by `heal`, where the rounds' are",
         row: "E/picked-edge-cut",
     },
     Known {
         case: "cyl-rim-cut-*-chamfer",
-        cause: "differs from unsplit: built, the volume as unsplit, 5 faces once healed                 against 4: the chamfer faces of the cut rim's pieces are not merged by `heal`",
+        cause: "differs from unsplit: built, the volume as unsplit, 5 faces once healed against 4: the chamfer faces of the cut rim's pieces are not merged by `heal`",
         row: "E/cyl-rim-cut",
     },
     Known {
         case: "box-side-edge-cut-z18-*",
-        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99998: the vertex                 cut into the end face's edge at z 18, inside the band, caps the size at its                 distance 2 from the picked edge; unsplit builds at 4",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99998: the vertex cut into the end face's edge at z 18, inside the band, caps the size at its distance 2 from the picked edge; unsplit builds at 4",
         row: "E/side-edge-cut-z18",
     },
     Known {
         case: "corner3-side-edge-cut-z18-*",
-        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99998: the vertex                 cut into the end face's edge at z 18, inside the band, caps the size at its                 distance 2 from the picked edge; unsplit builds at 4",
+        cause: "differs from unsplit: blend_too_large (BL42, BL43), fits 1.99998: the vertex cut into the end face's edge at z 18, inside the band, caps the size at its distance 2 from the picked edge; unsplit builds at 4",
         row: "E/side-edge-cut-z18",
     },
     Known {
         case: "box-joined-1strip-*",
-        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the face the round is                 off runs on smoothly across the edge; the top of the box built by a union, then                 split in the band, against the unsplit block that builds",
+        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the face the round is off runs on smoothly across the edge; the top of the box built by a union, then split in the band, against the unsplit block that builds",
         row: "E/box-joined-split",
     },
     Known {
         case: "box-joined-slant-*",
-        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the face the round is                 off runs on smoothly across the edge; the top of the box built by a union, then                 split in the band, against the unsplit block that builds",
+        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the face the round is off runs on smoothly across the edge; the top of the box built by a union, then split in the band, against the unsplit block that builds",
         row: "E/box-joined-split",
     },
     Known {
         case: "lblock-joined-1strip-*",
-        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the chain is concave;                 the floor of the L-block built by a union, split in the band",
+        cause: "differs from unsplit: unsupported blend_unrolled (BL16): the chain is concave; the floor of the L-block built by a union, split in the band",
         row: "E/lblock-joined-1strip",
     },
     Known {
         case: "lblock-joined-slant-*",
-        cause: "differs from unsplit: unsupported geom_crossing: the end faces' shared edge                 does not cross the round along the edge at one point; the floor of the                 L-block built by a union, split slanted across the band",
+        cause: "differs from unsplit: unsupported geom_crossing: the end faces' shared edge does not cross the round along the edge at one point; the floor of the L-block built by a union, split slanted across the band",
         row: "E/lblock-joined-slant",
     },
     Known {
         case: "rim-notch-180",
-        cause: "differs from unsplit: built, the volume as the notch at 0°, but 9 faces once                 healed against 8 with the notch opposite the cylinder's seam (the notches at                 90° and 270° heal to 8)",
+        cause: "differs from unsplit: built, the volume as the notch at 0°, but 9 faces once healed against 8 with the notch opposite the cylinder's seam (the notches at 90° and 270° heal to 8)",
         row: "E/rim-notch",
     },
 ];
