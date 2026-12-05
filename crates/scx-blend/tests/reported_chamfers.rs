@@ -1718,6 +1718,15 @@ const KNOWN: &[Known] = &[Known {
 
 // ---- the tests -------------------------------------------------------------------------------
 
+/// Every row of the file judged into one tally against its `KNOWN`, as its tests judge them
+/// slice by slice: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(&cases(), |_| true, &mut tally);
+    angle_rows(ANGLE_ROWS, &mut tally);
+    vec![("reported: F11 F12 chamfers", tally)]
+}
+
 /// The rows of `table`, run into one tally, reported.
 fn run_part(table: &[&Standin], name: &str) {
     let mut tally = Tally::new(KNOWN);

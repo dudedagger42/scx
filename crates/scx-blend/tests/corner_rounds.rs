@@ -1217,6 +1217,17 @@ fn run_capped() -> Tally {
     tally
 }
 
+/// The table's rows judged into one tally, as the five group tests judge them, and the
+/// capped Ends: what the suite's report (`suite_report`) reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(&cases(), |_| true, &mut tally);
+    vec![
+        ("corner rounds", tally),
+        ("corner rounds, capped ends", run_capped()),
+    ]
+}
+
 #[test]
 fn a_round_on_part_of_an_edge_ends_on_a_cap_however_the_edge_was_cut() {
     let tally = run_capped();

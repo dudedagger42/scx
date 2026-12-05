@@ -388,6 +388,32 @@ fn rows(cases: &[Case], joined: &[CaseN], name: &str) -> Tally {
     tally
 }
 
+/// The family's rows of [`Case`]: what the suite's report (`suite_report`) and the
+/// sized-refusal sweep read, with [`joined_cases`].
+pub(crate) fn cases() -> Vec<Case> {
+    L_CASES.iter().chain(BOX_CASES).copied().collect()
+}
+
+/// The family's rows of [`CaseN`] (the L-block built as a union).
+pub(crate) fn joined_cases() -> Vec<CaseN> {
+    L_JOINED.to_vec()
+}
+
+/// Both tests' tallies, as they run them (each prints its report and asserts it clean and
+/// free of valid wrong bodies): what the suite's report reads.
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    vec![
+        (
+            "wrong body, l-block strips",
+            rows(L_CASES, L_JOINED, "wrong body, l-block strips"),
+        ),
+        (
+            "wrong body, slanted box corner",
+            rows(BOX_CASES, &[], "wrong body, slanted box corner"),
+        ),
+    ]
+}
+
 #[test]
 fn two_strips_in_an_l_block_floor_never_build_a_valid_wrong_body() {
     rows(L_CASES, L_JOINED, "wrong body, l-block strips");

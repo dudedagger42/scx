@@ -602,6 +602,14 @@ pub(crate) fn axes_table(tally: &Tally, ran: &[&str]) -> String {
     out
 }
 
+/// The whole grid judged into one tally, as the six slices' tests judge it: what the suite's
+/// report reads (with [`axes_table`] over [`cases`]).
+pub(crate) fn tallies() -> Vec<(&'static str, Tally)> {
+    let mut tally = Tally::new(KNOWN);
+    table_n(CELLS, |_| true, &mut tally);
+    vec![("axes grid", tally)]
+}
+
 /// Runs the rows whose id starts with `prefix`, prints the tally and its axes table, and
 /// fails on anything new.
 fn slice(prefix: &str, name: &str) {
