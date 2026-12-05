@@ -39,6 +39,7 @@ use core::f64::consts::TAU;
 use scx_curve::Curve;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
+use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, NurbsCurve};
@@ -161,6 +162,7 @@ pub(super) fn screw_cylinder(
             curve: Curve::Nurbs(curve.into()),
             span,
             contact: Contact::Transversal,
+            near: Length::ZERO,
         });
     }
     // Nothing inside the extents: the general intersector decides, as the pin's.

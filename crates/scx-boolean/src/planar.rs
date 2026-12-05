@@ -109,6 +109,8 @@ pub fn planar(
 struct Piece {
     face: FaceId,
     region: Region,
+    /// Each use's edge with the segment it reads as.
+    edges: Vec<(EdgeId, Segment)>,
 }
 
 /// The plane of the first face of `a`, else of `b`: the frame of the first plane found.
@@ -138,10 +140,11 @@ fn read(
 ) -> Result<Vec<Piece>, BooleanError> {
     let mut out = Vec::new();
     for face in body.faces() {
-        let region = face_region(face, side, frame, res)?;
+        let (region, edges) = face_region_edges(face, side, frame, res, Reads::LinesAndCircles)?;
         out.push(Piece {
             face: face.id(),
             region,
+            edges,
         });
     }
     Ok(out)
@@ -235,6 +238,17 @@ pub(crate) fn face_region_reading(
     res: Resolution,
     reads: Reads,
 ) -> Result<Region, BooleanError> {
+    face_region_edges(face, side, frame, res, reads).map(|(region, _)| region)
+}
+
+/// [`face_region_reading`], with each use's edge and the segment it reads as.
+fn face_region_edges(
+    face: scx_brep::Face<'_>,
+    side: Side,
+    frame: &Frame,
+    res: Resolution,
+    reads: Reads,
+) -> Result<(Region, Vec<(EdgeId, Segment)>), BooleanError> {
     let zone = res.zone().mm();
     let id = face.id();
     let off = |at| {
@@ -247,6 +261,7 @@ pub(crate) fn face_region_reading(
         return Err(off(id));
     }
     let mut loops: Vec<Vec<Segment>> = Vec::new();
+    let mut edges: Vec<(EdgeId, Segment)> = Vec::new();
     for lp in face.loops() {
         let mut segs = Vec::with_capacity(lp.len());
         for u in lp.uses() {
@@ -266,7 +281,7 @@ pub(crate) fn face_region_reading(
                 return Err(unsupported(edge.id()));
             };
             match curve {
-                Curve::Line(_) => segs.push(Segment::line(s, e)),
+                Curve::Line(_) => segs.push((edge.id(), Segment::line(s, e))),
                 Curve::Circle(c) => {
                     let f = c.frame();
                     let r = c.radius().mm();
@@ -287,11 +302,14 @@ pub(crate) fn face_region_reading(
                     let sense = if ccw { Sense::Forward } else { Sense::Reversed };
                     let [e0, e1] = edge.ends();
                     let whole = e0 == e1 && interval.max() - interval.min() > TAU - 1e-9;
-                    segs.push(if whole {
-                        Segment::circle(centre, r, sense)
-                    } else {
-                        Segment::arc(centre, s, e, sense)
-                    });
+                    segs.push((
+                        edge.id(),
+                        if whole {
+                            Segment::circle(centre, r, sense)
+                        } else {
+                            Segment::arc(centre, s, e, sense)
+                        },
+                    ));
                 }
                 Curve::Ellipse(el) if reads == Reads::WithEllipses => {
                     let f = el.frame();
@@ -320,27 +338,38 @@ pub(crate) fn face_region_reading(
                         if hm.abs() > zone {
                             return Err(off(id));
                         }
-                        segs.push(Segment::ellipse(centre, major, ratio, [s, m], sense));
-                        segs.push(Segment::ellipse(centre, major, ratio, [m, e], sense));
+                        segs.push((
+                            edge.id(),
+                            Segment::ellipse(centre, major, ratio, [s, m], sense),
+                        ));
+                        segs.push((
+                            edge.id(),
+                            Segment::ellipse(centre, major, ratio, [m, e], sense),
+                        ));
                     } else {
-                        segs.push(Segment::ellipse(centre, major, ratio, [s, e], sense));
+                        segs.push((
+                            edge.id(),
+                            Segment::ellipse(centre, major, ratio, [s, e], sense),
+                        ));
                     }
                 }
                 _ => return Err(unsupported(edge.id())),
             }
         }
-        loops.push(segs);
+        loops.push(segs.iter().map(|&(_, seg)| seg).collect());
+        edges.extend(segs);
     }
     let mut it = loops.into_iter();
     let Some(outer) = it.next() else {
         return Err(off(id));
     };
-    Region::new(outer, it.collect(), res).map_err(|_| {
+    let region = Region::new_collapsing(outer, it.collect(), res).map_err(|_| {
         BooleanError::Refused(BooleanRefusal::BadProfile {
             operand: side.operand(),
             face: id,
         })
-    })
+    })?;
+    Ok((region, edges))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -424,6 +453,7 @@ fn sheet(
     doc: Document,
 ) -> Result<(Brep, Changes), BooleanError> {
     let defect = || BooleanError::Defect(crate::error::BooleanDefect::Draft);
+    let zone = doc.resolution().zone().mm();
     let mut draft = Draft::new();
     let surface = Surface::Plane(Plane::new(*frame));
     let mut vertices: BTreeMap<(u64, u64), VertexId> = BTreeMap::new();
@@ -433,7 +463,11 @@ fn sheet(
         for l in loops {
             let mut uses = Vec::new();
             for s in l.segments() {
-                uses.push(edge(&mut draft, &mut vertices, frame, s).ok_or_else(defect)?);
+                let (e, sense) = edge(&mut draft, &mut vertices, frame, s).ok_or_else(defect)?;
+                for from in sources(s, sides, zone) {
+                    draft.derive(e, from).map_err(|_| defect())?;
+                }
+                uses.push((e, sense));
             }
             uses_of.push(uses);
         }
@@ -462,6 +496,93 @@ fn sheet(
     draft
         .finish(&doc)
         .map_err(|_| BooleanError::Defect(crate::error::BooleanDefect::Build))
+}
+
+/// The operands' edges a result segment `s` lies along over more than the zone: each
+/// stretch of a result's boundary is a stretch of the operands' boundaries, cut where they
+/// meet and joined where nothing else does, so its edge is a piece of each edge it runs
+/// along (the pin's 2-D edge history, `boolean::edge_history`, solidcraft#23414). Each
+/// operand edge once, in the operands' order.
+fn sources(s: &Segment, sides: &Pair<Vec<Piece>>, zone: f64) -> Vec<Origin> {
+    let mut out: Vec<Origin> = Vec::new();
+    for side in Side::BOTH {
+        for piece in sides.get(side) {
+            for &(e, ref seg) in &piece.edges {
+                let from = Origin::Operand(side.operand(), Entity::Edge(e));
+                if !out.contains(&from) && along(s, seg, zone) {
+                    out.push(from);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether segments `s` and `t` lie on one line or one circle (within `zone`) and share a
+/// stretch longer than `zone`.
+fn along(s: &Segment, t: &Segment, zone: f64) -> bool {
+    match (line_of(s), line_of(t)) {
+        (Some([p, q]), Some([a, b])) => {
+            let len = dist(a, b);
+            if len <= 0.0 {
+                return false;
+            }
+            let (dx, dy) = ((b.x - a.x) / len, (b.y - a.y) / len);
+            let off = |r: Point2| ((r.x - a.x) * dy - (r.y - a.y) * dx).abs();
+            let at = |r: Point2| (r.x - a.x) * dx + (r.y - a.y) * dy;
+            if off(p) > zone || off(q) > zone {
+                return false;
+            }
+            let (t0, t1) = (at(p).min(at(q)), at(p).max(at(q)));
+            t1.min(len) - t0.max(0.0) > zone
+        }
+        (None, None) => {
+            let (Some((c, r, a0, w0)), Some((d, rt, a1, w1))) = (arc_of(s), arc_of(t)) else {
+                return false;
+            };
+            if dist(c, d) > zone || (r - rt).abs() > zone {
+                return false;
+            }
+            // The overlap of the two counter-clockwise spans, either turned by a whole turn.
+            let shared: f64 = [-TAU, 0.0, TAU]
+                .into_iter()
+                .map(|k| ((a0 + w0).min(a1 + k + w1) - a0.max(a1 + k)).max(0.0))
+                .sum();
+            shared * r > zone
+        }
+        _ => false,
+    }
+}
+
+/// A line segment's ends.
+const fn line_of(s: &Segment) -> Option<[Point2; 2]> {
+    match *s {
+        Segment::Line { start, end } => Some([start, end]),
+        _ => None,
+    }
+}
+
+/// An arc's or a circle's centre, radius, and counter-clockwise span: where it starts and
+/// how far it turns.
+fn arc_of(s: &Segment) -> Option<(Point2, f64, f64, f64)> {
+    match *s {
+        Segment::Arc {
+            centre,
+            start,
+            end,
+            sense,
+        } => {
+            let (first, last) = if sense == Sense::Forward {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            let r = 0.5 * (dist(centre, first) + dist(centre, last));
+            Some((centre, r, angle(centre, first), turn(centre, first, last)))
+        }
+        Segment::Circle { centre, radius, .. } => Some((centre, radius, 0.0, TAU)),
+        _ => None,
+    }
 }
 
 /// The place of a plane point in space.

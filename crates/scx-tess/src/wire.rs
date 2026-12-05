@@ -5,7 +5,7 @@
 use scx_brep::{Brep, EdgeId, FaceId};
 use scx_num::budget::{Budget, Stop};
 
-use crate::edge::sample_edge_for;
+use crate::edge::{insert_parameters, sample_edge_for};
 use crate::error::{TessDefect, TessError, TessRefusal};
 use crate::grid::Grids;
 use crate::mesh::{EdgePolyline, Mesh};
@@ -43,17 +43,21 @@ pub(crate) fn wire(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<(Mesh, Vec<Vec<f64>>), TessError> {
-    wire_for(body, spec, |_| true, grids, None, budget, stop)
+    wire_for(body, spec, |_| true, grids, &[], None, budget, stop)
 }
 
 /// [`wire`] for the faces `meshed` keeps ([`sample_edge_for`]). With `refused`, an edge that
 /// cannot be sampled is left out (no polyline) and named there, so the rest is still
-/// sampled; running out of budget or being stopped still ends it.
+/// sampled; running out of budget or being stopped still ends it. `stations[e]`, for the
+/// edge of slot `e`, are parameters each made a sample of it ([`insert_parameters`]): display
+/// guides' stations on it (none for a slot past the list).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wire_for(
     body: &Brep,
     spec: &TessSpec,
     meshed: impl Fn(FaceId) -> bool + Copy,
     grids: &Grids,
+    stations: &[Vec<f64>],
     mut refused: Option<&mut Vec<RefusedEdge>>,
     budget: &mut Budget,
     stop: &Stop,
@@ -74,7 +78,10 @@ pub(crate) fn wire_for(
     for e in body.edges() {
         let id = e.id();
         let sampled =
-            sample_edge_for(e, spec, meshed, Some(grids), budget, stop).and_then(|samples| {
+            sample_edge_for(e, spec, meshed, Some(grids), budget, stop).and_then(|mut samples| {
+                if let Some(at) = stations.get(id.index()).filter(|s| !s.is_empty()) {
+                    insert_parameters(e, &mut samples, at)?;
+                }
                 let [start, end] = e.ends().map(|v| index.get(v.index()).copied().flatten());
                 let (Some(start), Some(end)) = (start, end) else {
                     return Err(TessError::Defect(TessDefect::Unindexed { edge: id }));

@@ -22,7 +22,7 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
 use scx_surface::blend::{Blend, Section, Side, Size as DefSize, Support};
 
-use super::{Run, Tracer, march_run, placeholder};
+use super::{Run, Tracer, Whole, first_station, march_run, placeholder};
 use crate::TraceError;
 use crate::chain::{Reading, read};
 
@@ -187,6 +187,7 @@ pub(super) fn on_neighbour(
             entry: tracer.entry,
             vanish: tracer.vanish,
             zeros: tracer.zeros,
+            runs_out: [false; 2],
             // the swapped rail is on its face; the other keeps its continued support
             past: {
                 let mut past = tracer.past;
@@ -196,26 +197,40 @@ pub(super) fn on_neighbour(
                 past
             },
             unrolled: tracer.unrolled,
+            swapped: tracer.swapped,
             sampled: tracer.sampled,
-            kept: tracer.kept,
         };
         let reading = Reading {
             faces,
             ..*start.reading
         };
-        match march_run(
+        let marched = first_station(
             &t,
             &reading,
             start.tm,
             seeds,
             None,
-            [start.lims, [start.reach, 0.0]],
-            start.joins,
-            start.size,
-            start.section,
+            &start.size,
+            &start.section,
             budget,
             stop,
-        ) {
+        )
+        .and_then(|first| {
+            march_run::<Whole>(
+                &t,
+                &reading,
+                start.tm,
+                first,
+                seeds,
+                [start.lims, [start.reach, 0.0]],
+                start.joins,
+                start.size,
+                start.section,
+                budget,
+                stop,
+            )
+        });
+        match marched {
             Ok(run) => return Ok(Some(run)),
             Err(e @ (TraceError::Exhausted(_) | TraceError::Stopped)) => return Err(e),
             Err(_) => {}

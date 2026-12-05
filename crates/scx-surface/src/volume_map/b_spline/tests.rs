@@ -207,3 +207,39 @@ fn refusals_are_named() {
         })
     );
 }
+
+/// The pin's pseudo box (`EvaluateBoundingBoxSimple`): on a lattice turned 30 degrees about
+/// z its axes are the lattice's U and V directions, so the box is the turned unit cube
+/// itself, volume 1, where the axis-aligned box is larger; a lattice flat in U (its U
+/// direction nothing) is boxed on the coordinate axes; a parameter box past the domain has
+/// none.
+#[test]
+fn pseudo_bound_lies_on_the_lattice_directions() {
+    let (s, c) = (0.5, 3.0_f64.sqrt() / 2.0);
+    let turn = |p: Point3| Point3::new(c * p.x - s * p.y, s * p.x + c * p.y, p.z);
+    let vol = lattice([knots(2, &[0.5]), knots(1, &[]), knots(1, &[])], turn);
+    let b = vol.pseudo_bound([(0.0, 1.0); 3]).unwrap();
+    let [x, y, _] = b.basis().vectors();
+    assert!((x + Vec3::new(c, s, 0.0)).length() < 1e-15, "{x:?}");
+    assert!((y + Vec3::new(-s, c, 0.0)).length() < 1e-15, "{y:?}");
+    assert!((b.volume() - 1.0).abs() < 1e-12, "{}", b.volume());
+    for corner in [0.0, 1.0].iter().flat_map(|&u| {
+        [0.0, 1.0]
+            .iter()
+            .flat_map(move |&v| [0.0, 1.0].map(|w| Point3::new(u, v, w)))
+    }) {
+        assert!(b.contains_point(turn(corner), 1e-12), "{corner:?}");
+    }
+    let aligned = vol.bound([(0.0, 1.0); 3]).unwrap();
+    let size = aligned.max() - aligned.min();
+    assert!(size.x * size.y * size.z > 1.3, "{size:?}");
+    let flat = lattice([knots(1, &[]), knots(1, &[]), knots(1, &[])], |p| {
+        Point3::new(0.0, p.y, p.z)
+    });
+    let f = flat.pseudo_bound([(0.0, 1.0); 3]).unwrap();
+    assert_eq!(f.basis().vectors(), [Vec3::X, Vec3::Y, Vec3::Z]);
+    assert!(
+        vol.pseudo_bound([(0.0, 1.5), (0.0, 1.0), (0.0, 1.0)])
+            .is_none()
+    );
+}

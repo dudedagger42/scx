@@ -31,6 +31,7 @@ use scx_num::interval::Ivl;
 use scx_num::vector3d::Vec3;
 use scx_surface::Surface;
 
+use super::axial::Axial;
 use super::net::{Net, scale_inexact, up};
 
 /// The canonical shape, in local coordinates.
@@ -54,6 +55,36 @@ pub struct Implicit {
     shape: Shape,
     /// `|M M^T - I|`, the largest entry, an upper bound.
     eta: f64,
+}
+
+impl Implicit {
+    /// The form as an [`Axial`]: a cylinder or cone about its frame's sensed z row, a sphere
+    /// about its origin; `None` for a plane or a torus.
+    #[must_use]
+    pub fn axial(&self) -> Option<Axial> {
+        let [ox, oy, oz] = self.origin;
+        let [zx, zy, zz] = self.rows[2];
+        let (origin, axis) = (Vec3::new(ox, oy, oz), Vec3::new(zx, zy, zz));
+        match self.shape {
+            Shape::Cylinder { r } => Some(Axial::Cone {
+                origin,
+                axis,
+                radius: r,
+                slope: 0.0,
+            }),
+            Shape::Cone { r, k } => Some(Axial::Cone {
+                origin,
+                axis,
+                radius: r,
+                slope: k,
+            }),
+            Shape::Sphere { r } => Some(Axial::Sphere {
+                centre: origin,
+                radius: r,
+            }),
+            Shape::Plane | Shape::Torus { .. } => None,
+        }
+    }
 }
 
 impl Implicit {
@@ -258,7 +289,17 @@ impl Implicit {
     /// side of the zero set, which lies within [`Self::shift`] of the kind's surface.
     #[must_use]
     pub fn value(&self, x: Vec3<Ivl>) -> Ivl {
-        let [y1, y2, y3] = self.local(x, 0.0);
+        self.local_value(self.local(x, 0.0))
+    }
+
+    /// The local coordinates `M (p - O)` of the point `p`, enclosed.
+    pub(crate) fn local_point(&self, p: [f64; 3]) -> [Ivl; 3] {
+        let [x, y, z] = p.map(Ivl::from);
+        self.local(Vec3::new(x, y, z), 0.0)
+    }
+
+    /// `f0` over the box `y` in local coordinates, enclosed ([`Self::value`] in space).
+    pub(crate) fn local_value(&self, [y1, y2, y3]: [Ivl; 3]) -> Ivl {
         let sq = |a: Ivl| {
             let m = a.mig();
             let p = a * a;

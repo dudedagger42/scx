@@ -485,3 +485,359 @@ fn a_procedural_top_is_unsupported_by_name() {
             if face == top
     ));
 }
+
+/// A lone 4 x 3 sheet in the plane z = 0, its corner at the origin.
+fn lone_sheet() -> (Brep, FaceId) {
+    use scx_num::vector2d::Point2;
+    use scx_planar::{Region, Segment};
+    let pts = [
+        Point2::new(0.0, 0.0),
+        Point2::new(4.0, 0.0),
+        Point2::new(4.0, 3.0),
+        Point2::new(0.0, 3.0),
+    ];
+    let segs = pts
+        .iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(&a, &b)| Segment::line(a, b))
+        .collect();
+    let doc = Document::default();
+    let region = Region::new(segs, vec![], doc.resolution()).unwrap();
+    let made =
+        scx_make::sheet(&[region], &frame_at(0.0, 1.0), &mut PlainCx::new().cx(&doc)).unwrap();
+    let face = *made.faces.faces.first().unwrap();
+    (made.body, face)
+}
+
+/// A lone sheet face given a plane parallel to its own, the same way round, moves onto it
+/// whole (the pin's `a_lone_lamina_face` and `moved_surface_on_own_frame`): each corner
+/// moved along the normal by the planes' distance, the area kept, nothing met again.
+#[test]
+fn a_lone_sheet_face_moves_onto_a_parallel_plane() {
+    for d in [2.5, -1.0] {
+        let (b, g) = lone_sheet();
+        let done = replace(&b, &[(g, plane(d, 1.0))]).unwrap();
+        assert_eq!(done.report.work, 0);
+        assert_eq!(done.body.faces().len(), 1);
+        assert_eq!(done.body.edges().len(), 4);
+        let mut corners: Vec<[f64; 3]> = done
+            .body
+            .vertices()
+            .map(|v| {
+                let p = v.point();
+                [p.x, p.y, p.z]
+            })
+            .collect();
+        corners.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        assert_eq!(
+            corners,
+            vec![[0.0, 0.0, d], [0.0, 3.0, d], [4.0, 0.0, d], [4.0, 3.0, d]]
+        );
+        let a = scx_mass::area(
+            &done.body,
+            RelAccuracy::new(1e-12).unwrap(),
+            &mut Scratch::new(),
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+        .unwrap()
+        .value;
+        close(a, 12.0);
+    }
+}
+
+/// A lone sheet face given a plane turned the other way, or tilted, is not a move along its
+/// normal: its open edges have no second face to meet the new plane with.
+#[test]
+fn a_lone_sheet_face_given_another_plane_is_refused() {
+    let (b, g) = lone_sheet();
+    let tilted = Surface::Plane(Plane::new(
+        Frame::new(
+            Point3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.6, 0.8),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap(),
+    ));
+    for s in [plane(1.0, -1.0), tilted] {
+        assert!(matches!(
+            replace(&b, &[(g, s)]).unwrap_err(),
+            LocalError::Unsupported(LocalCause::Replace(ReplaceUnsupported::NonManifold { .. }))
+        ));
+    }
+}
+
+/// A lone 4 x 3 sheet on a bilinear net in the plane z = 0, raised at its middle by `c`
+/// (flat when `c` is zero): its corner at the origin.
+fn lone_net_sheet(c: f64) -> (Brep, FaceId) {
+    let k = || KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let mut pts = Vec::new();
+    for i in 0..3_u8 {
+        for j in 0..3_u8 {
+            let z = if i == 1 && j == 1 { c } else { 0.0 };
+            pts.push([2.0 * f64::from(i), 1.5 * f64::from(j), z]);
+        }
+    }
+    let net = NurbsSurface::new(k(), k(), Net::new(3, 3, pts).unwrap(), None).unwrap();
+    let made = with_cx(|cx| scx_make::nurbs_sheet(net, None, cx)).unwrap();
+    (made.body, made.faces)
+}
+
+/// A lone sheet face on a flat net given a plane parallel to the net's, the same way round,
+/// moves onto it whole (the pin's `net_moved_translation`): its corners moved along the
+/// normal onto the plane, which the face now lies on, and its area kept.
+#[test]
+fn a_lone_sheet_face_on_a_flat_net_moves_onto_a_parallel_plane() {
+    for d in [2.5, -1.0] {
+        let (b, g) = lone_net_sheet(0.0);
+        let done = replace(&b, &[(g, plane(d, 1.0))]).unwrap();
+        assert_eq!(done.report.work, 0);
+        assert_eq!(done.body.faces().len(), 1);
+        let face = done.body.faces().next().unwrap();
+        assert!(matches!(face.surface(), Surface::Plane(_)));
+        let mut corners: Vec<[f64; 3]> = done
+            .body
+            .vertices()
+            .map(|v| {
+                let p = v.point();
+                [p.x, p.y, p.z]
+            })
+            .collect();
+        corners.sort_by(|p, q| p.partial_cmp(q).unwrap());
+        assert_eq!(
+            corners,
+            vec![[0.0, 0.0, d], [0.0, 3.0, d], [4.0, 0.0, d], [4.0, 3.0, d]]
+        );
+        let a = scx_mass::area(
+            &done.body,
+            RelAccuracy::new(1e-12).unwrap(),
+            &mut Scratch::new(),
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+        .unwrap()
+        .value;
+        close(a, 12.0);
+    }
+}
+
+/// A lone sheet face on a net that is not flat, or on a flat net given a plane turned the
+/// other way, is not a move along a normal: still refused at its open edges.
+#[test]
+fn a_lone_sheet_face_on_a_curved_or_turned_net_is_refused() {
+    for (c, up) in [(0.5, 1.0), (0.0, -1.0)] {
+        let (b, g) = lone_net_sheet(c);
+        assert!(matches!(
+            replace(&b, &[(g, plane(1.0, up))]).unwrap_err(),
+            LocalError::Unsupported(LocalCause::Replace(ReplaceUnsupported::NonManifold { .. }))
+        ));
+    }
+}
+
+/// The plane through (0, 0, `d`) whose normal leans from z toward y by `tilt` radians.
+fn leaning(d: f64, tilt: f64) -> Surface {
+    Surface::Plane(Plane::new(
+        Frame::new(
+            Point3::new(0.0, 0.0, d),
+            Vec3::new(0.0, scx_num::fmath::sin(tilt), scx_num::fmath::cos(tilt)),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap(),
+    ))
+}
+
+/// A lone sheet face, on a plane or a flat net, given a plane parallel to its own within the
+/// resolution over the face (its normal off by rounding) is carried onto it: each corner
+/// lies on the given plane within the resolution. Leaning by a thousandth over the 4 x 3
+/// face, the plane is not parallel and is refused at the open edges.
+#[test]
+fn a_lone_sheet_face_given_a_plane_parallel_within_rounding_moves_onto_it() {
+    let zone = Document::default().resolution().zone().mm();
+    for (b, g) in [lone_sheet(), lone_net_sheet(0.0)] {
+        let s = leaning(2.0, 1e-13);
+        let Surface::Plane(p) = &s else {
+            unreachable!()
+        };
+        let (o, n) = (p.frame().origin(), p.frame().z().as_vec());
+        let done = replace(&b, &[(g, s.clone())]).unwrap();
+        assert_eq!(done.body.faces().len(), 1);
+        assert_eq!(done.body.vertices().count(), 4);
+        for v in done.body.vertices() {
+            assert!((v.point() - o).dot(n).abs() <= zone, "{:?}", v.point());
+        }
+        assert!(matches!(
+            replace(&b, &[(g, leaning(2.0, 1e-3))]).unwrap_err(),
+            LocalError::Unsupported(LocalCause::Replace(ReplaceUnsupported::NonManifold { .. }))
+        ));
+    }
+}
+
+/// The square pyramid over `[-5, 5]^2` with its apex at `(0, 0, 10)`, its faces planes, or
+/// with `nets` each side a bilinear net with its far side collapsed onto the apex (a pole),
+/// as the pin's `bicubic_pyramid` makes its sides.
+fn pyramid(nets: bool) -> Brep {
+    use scx_make::loft::{Section, loft_hull_to_point};
+    use scx_num::vector2d::Point2;
+    use scx_planar::Segment;
+    let p = [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]];
+    let sq: Vec<Segment> = p
+        .iter()
+        .zip(p.iter().cycle().skip(1))
+        .map(|(a, b)| Segment::line(Point2::new(a[0], a[1]), Point2::new(b[0], b[1])))
+        .collect();
+    let apex = Point3::new(0.0, 0.0, 10.0);
+    let m = loft_hull_to_point(
+        &Section::new(frame_at(0.0, 1.0), sq),
+        apex,
+        &mut PlainCx::new().cx(&Document::default()),
+    )
+    .unwrap();
+    if !nets {
+        return m.body;
+    }
+    let doc = Document::default();
+    let (mut budget, stop) = (Budget::unlimited(), Stop::new());
+    let walls: Vec<FaceId> = m
+        .body
+        .faces()
+        .filter(|f| f.uses().any(|u| u.start().point() == apex))
+        .map(scx_brep::Face::id)
+        .collect();
+    let mut d = m.body.edit();
+    for &w in &walls {
+        let face = m.body.face(w).unwrap();
+        // the base edge, in the face's loop order
+        let base = face
+            .uses()
+            .find(|u| u.start().point() != apex && u.end().point() != apex)
+            .unwrap();
+        let (a, b) = (base.start().point(), base.end().point());
+        let k = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let pts = [a, apex, b, apex].map(|q| [q.x, q.y, q.z]).to_vec();
+        let net = Net::new(2, 2, pts).unwrap();
+        d.face_mut(w).unwrap().surface =
+            Surface::Nurbs(Arc::new(NurbsSurface::new(k(), k(), net, None).unwrap()));
+        d.write_pcurves_fitting(w, &doc, &mut budget, &stop)
+            .unwrap();
+    }
+    d.finish(&doc).map_err(|u| u.cause).unwrap().0
+}
+
+/// Row `LO15` (the pin's gen0091, `local_operation`'s
+/// `a_pyramid_side_moved_past_its_apex_splits_it_on_the_planes_beside`): a pyramid's side
+/// `2x + z = 10` moved `d` along its normal, to `2x + z = c` with `c = 10 + d sqrt(5)`.
+/// The four sides no longer meet in one point: the apex splits into two vertices and a new
+/// edge, on the two sides beside the moved one (`y = 0, z = 10`) moved out, on the moved
+/// side and the one across from it moved in. The body is the convex solid of the five
+/// planes, five faces, nine edges and six vertices, for the flat apex and for the net one,
+/// whose kept sides beside the split continue as their planes (`continued_planes`): its
+/// volume in closed form, the slice at
+/// height `z` is `((c + 10 - 2z) / 2) (10 - z)`, up to `z = 10` moved out and to
+/// `z = (c + 10) / 2` moved in, so with `a = c + 10` the volume is `25 a - 500 / 3` out and
+/// `5 a^2 / 4 - a^3 / 48` in. Its corners are the planes' meets.
+#[test]
+fn a_pyramid_side_moved_past_its_apex_splits_the_apex_with_a_ridge() {
+    for nets in [false, true] {
+        pyramid_side_moved(&pyramid(nets), nets);
+    }
+}
+
+fn pyramid_side_moved(b: &Brep, nets: bool) {
+    let n = Vec3::new(2.0, 0.0, 1.0) * (1.0 / 5.0_f64.sqrt());
+    let side = b
+        .faces()
+        .find(|f| {
+            f.uses().all(|u| {
+                (u.start().point() - Point3::new(5.0, 0.0, 0.0))
+                    .dot(n)
+                    .abs()
+                    <= 1e-12
+            })
+        })
+        .unwrap()
+        .id();
+    for d in [1.0, -1.0] {
+        let c = 10.0 + d * 5.0_f64.sqrt();
+        let frame = Frame::new(
+            Point3::new(5.0, 0.0, 0.0) + n * d,
+            n,
+            Vec3::new(0.0, 1.0, 0.0),
+        )
+        .unwrap();
+        let done = replace(b, &[(side, Surface::Plane(Plane::new(frame)))]).unwrap();
+        let out = &done.body;
+        assert_eq!(
+            (
+                out.faces().count(),
+                out.edges().count(),
+                out.vertices().count()
+            ),
+            (5, 9, 6),
+            "{nets} {d}"
+        );
+        assert_eq!(class(out), Class::Solid, "{nets} {d}");
+        let a = c + 10.0;
+        let want = if d > 0.0 {
+            25.0 * a - 500.0 / 3.0
+        } else {
+            1.25 * a * a - a * a * a / 48.0
+        };
+        close(vol(out), want);
+        // The top two corners: on the ridge `y = 0, z = 10` out, on `x = (c - 10) / 4,
+        // z = (c + 10) / 2` in.
+        let top: Vec<Point3> = if d > 0.0 {
+            vec![
+                Point3::new(0.0, 0.0, 10.0),
+                Point3::new((c - 10.0) / 2.0, 0.0, 10.0),
+            ]
+        } else {
+            let (x, z) = ((c - 10.0) / 4.0, a / 2.0);
+            vec![
+                Point3::new(x, -(10.0 - z) / 2.0, z),
+                Point3::new(x, (10.0 - z) / 2.0, z),
+            ]
+        };
+        for p in top {
+            assert!(
+                out.vertices().any(|v| v.point().distance(p) <= 1e-12),
+                "{nets} {d}: no corner at {p:?}"
+            );
+        }
+    }
+}
+
+/// The pin's gen0044 (`local_operation`'s
+/// `a_pyramid_side_given_the_plane_through_its_edges_stays_sound`): a net pyramid's side
+/// given the plane through its old edges moves nothing; its neighbours, nets with their
+/// pole at the apex, continue as their planes, and the body keeps its five faces, eight
+/// edges and five vertices and its volume, `1000 / 3`.
+#[test]
+fn a_net_pyramid_side_given_the_plane_through_its_edges_stays() {
+    let b = pyramid(true);
+    let n = Vec3::new(2.0, 0.0, 1.0) * (1.0 / 5.0_f64.sqrt());
+    let side = b
+        .faces()
+        .find(|f| {
+            f.uses().all(|u| {
+                (u.start().point() - Point3::new(5.0, 0.0, 0.0))
+                    .dot(n)
+                    .abs()
+                    <= 1e-12
+            })
+        })
+        .unwrap()
+        .id();
+    let frame = Frame::new(Point3::new(5.0, 0.0, 0.0), n, Vec3::new(0.0, 1.0, 0.0)).unwrap();
+    let done = replace(&b, &[(side, Surface::Plane(Plane::new(frame)))]).unwrap();
+    let out = &done.body;
+    assert_eq!(
+        (
+            out.faces().count(),
+            out.edges().count(),
+            out.vertices().count()
+        ),
+        (5, 8, 5)
+    );
+    assert_eq!(class(out), Class::Solid);
+    close(vol(out), 1000.0 / 3.0);
+}

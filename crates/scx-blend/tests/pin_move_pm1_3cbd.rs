@@ -226,7 +226,28 @@ fn crossing_fit() -> f64 {
 /// a valid solid at the closed form's volume (all four, two neighbours in either order, two
 /// opposite edges; opposite edges never cross, so also at 2).
 #[test]
-fn rounds_on_a_sphere_trimmed_blocks_top_edges_that_do_not_cross_meet_the_closed_form() {
+fn rounds_on_a_sphere_trimmed_blocks_all_four_top_edges_meet_the_closed_form() {
+    top_edges_below_the_crossing(0);
+}
+
+#[test]
+fn rounds_on_a_sphere_trimmed_blocks_top_edges_0_and_3_meet_the_closed_form() {
+    top_edges_below_the_crossing(1);
+}
+
+#[test]
+fn rounds_on_a_sphere_trimmed_blocks_top_edges_3_and_0_meet_the_closed_form() {
+    top_edges_below_the_crossing(2);
+}
+
+#[test]
+fn rounds_on_a_sphere_trimmed_blocks_top_edges_0_and_1_meet_the_closed_form() {
+    top_edges_below_the_crossing(3);
+}
+
+/// Case `which` of the four above (a test each since TB7; one test before), with the same setup
+/// checks: the crossing fit, and the block's volume before and after.
+fn top_edges_below_the_crossing(which: usize) {
     let fit = crossing_fit();
     assert!((fit - 1.850).abs() < 1e-3, "{fit}");
     let all = [true; 4];
@@ -251,33 +272,35 @@ fn rounds_on_a_sphere_trimmed_blocks_top_edges_that_do_not_cross_meet_the_closed
             &[1.0, fit - 0.01, fit + 0.01, 2.0],
         ),
     ];
-    for (edges, rounded, radii) in cases {
-        for &r in radii {
-            let case = format!("{edges:?} round {r}");
-            let b = blended(
-                &case,
-                &part,
-                edges.clone(),
-                &Size::Radius(mm(r)),
-                Section::Circle,
-            );
-            assert_eq!(class(&b), Class::Solid, "{case}");
-            let want = mitred_sphere_block_volume(r, rounded);
-            assert!(
-                rel(vol(&b), want) < 1e-9,
-                "{case}: {} against {want}",
-                vol(&b)
-            );
-        }
+    let (edges, rounded, radii) = cases.into_iter().nth(which).unwrap();
+    for &r in radii {
+        let case = format!("{edges:?} round {r}");
+        let b = blended(
+            &case,
+            &part,
+            edges.clone(),
+            &Size::Radius(mm(r)),
+            Section::Circle,
+        );
+        assert_eq!(class(&b), Class::Solid, "{case}");
+        let want = mitred_sphere_block_volume(r, rounded);
+        assert!(
+            rel(vol(&b), want) < 1e-9,
+            "{case}: {} against {want}",
+            vol(&b)
+        );
     }
 }
 
 /// solidcore #23105, past the crossing (`bug:crossing-rounds-mitred`): the pin builds two neighbouring rounds in turns and
 /// mitres them where their bands cross (volume [`mitred_sphere_block_volume`], 59677.6979 on
-/// all four at 2). scx refuses them as too large, naming the crossing as the fit. Built in
-/// turns by hand (`+x`, then `+y` on the result), scx builds at 1 (the closed form) but the
-/// second turn stops at 2 on `RibNeedsGeneral` across the first round (row `PT11`); the mitre
-/// is carried by row `PT8` (research 80 `PM1-3cbd as built`).
+/// all four at 2). scx refuses them where their rails cross, at `x = 30 - r`, `y = ±(20 - r)`
+/// on the top face: neighbours share a vertex, so the pin's band fit names none, and the
+/// crossing is refused as it is (coordinator 12-04; before, a search of trial builds named
+/// the crossing's radius as too large). Built in turns by hand (`+x`, then `+y` on the
+/// result), scx builds at 1 (the closed form) but the second turn stops at 2 on
+/// `RibNeedsGeneral` across the first round (row `PT11`); the mitre is carried by row `PT8`
+/// (research 80 `PM1-3cbd as built`).
 #[test]
 fn neighbouring_rounds_crossing_past_their_ends_are_refused_at_the_crossing() {
     let fit = crossing_fit();
@@ -291,11 +314,13 @@ fn neighbouring_rounds_crossing_past_their_ends_are_refused_at_the_crossing() {
                 section: Section::Circle,
             };
             match with_cx(|cx| blend(&part, &[ask], cx)) {
-                Err(InsertError::TooLarge { fits, .. }) => {
+                Err(InsertError::BandsCross { at, .. }) => {
+                    let (x, y) = (30.0 - r, 20.0 - r);
                     assert!(
-                        (fits - fit).abs() < 1e-4,
-                        "{edges:?} round {r}: fits {fits}, crossing {fit}"
+                        (at.x - x).abs() < 1e-6 && (at.y.abs() - y).abs() < 1e-6,
+                        "{edges:?} round {r}: crosses at {at:?}, not ({x}, ±{y})"
                     );
+                    assert!((at.z - 25.0).abs() < 1e-9, "{edges:?} round {r}: {at:?}");
                 }
                 other => panic!(
                     "{edges:?} round {r}: {:?}",
@@ -354,7 +379,7 @@ fn a_concave_and_two_convex_chamfers_mitre_at_the_point_their_planes_meet() {
         assert_eq!(vol(&again).to_bits(), got.to_bits(), "{sizes:?}");
     }
     match chamfered([0.5, 1.0, 2.0], &mitre) {
-        Err(InsertError::TooLarge { edge, fits }) => {
+        Err(InsertError::TooLarge { edge, fits, .. }) => {
             assert_eq!(edge, ey);
             assert!(fits < 1.5 && fits > 1.5 - 1e-4, "{fits}");
         }

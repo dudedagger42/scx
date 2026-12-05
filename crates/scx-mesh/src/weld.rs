@@ -60,6 +60,17 @@ pub enum Weld {
 /// [`MeshRefusal::NonManifoldVertex`]. An open mesh is accepted; [`TriMesh::check_closed`]
 /// tells it.
 pub fn weld(soup: &[[Point3; 3]], how: Weld, doc: &Document) -> Result<TriMesh, MeshError> {
+    let (positions, triangles) = indexed(soup, how, *doc)?;
+    TriMesh::checked(positions, triangles)
+}
+
+/// The vertices and triangles [`weld`] finds, before the manifold check: the work of `weld`
+/// that [`weld_without_repeats`](crate::weld_without_repeats) shares.
+pub(crate) fn indexed(
+    soup: &[[Point3; 3]],
+    how: Weld,
+    doc: Document,
+) -> Result<(Vec<Point3>, Vec<[VertexId; 3]>), MeshError> {
     let within = match how {
         Weld::Exact => None,
         Weld::Within(d) => {
@@ -156,7 +167,7 @@ pub fn weld(soup: &[[Point3; 3]], how: Weld, doc: &Document) -> Result<TriMesh, 
         }
         triangles.push(tri);
     }
-    TriMesh::checked(positions, triangles)
+    Ok((positions, triangles))
 }
 
 /// The class root of each point: points within `d` of each other joined, transitively.

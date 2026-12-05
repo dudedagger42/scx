@@ -302,7 +302,7 @@ const EXPECT: &[(&str, &str)] = &[
     ("tangent boolean intersect", "TRUTH"),
     ("tangent boolean subtract", "TRUTH"),
     ("tangent boolean union", "TRUTH"),
-    ("tangent blend chamfer", "REFUSED Corner"),
+    ("tangent blend chamfer", "REFUSED FaceClosesToPoint"),
     ("tangent shell", "TRUTH"),
     ("tangent offset", "TRUTH"),
     ("tangent sweep", "TRUTH"),
@@ -1511,8 +1511,8 @@ fn shaped_and_railed_sweeps_with_a_short_piece_are_named_or_true_across_the_band
     }
     // A piece's length, and the closed form of a built body: the profile's area times
     // `int k(a)^2 da` with `k(a) = 1 + (end_scale - 1) a / L` (`L (1 + k + k^2 / 3)`), less
-    // Pappus's term on an arc. Only the paths above build (a line along x, then an arc about
-    // z curving to +y): the profile's centroid starts 0.55 off the path along +y, the arc's
+    // Pappus's term on an arc. Only the paths above build (lines and arcs about z, each arc
+    // turning left): the profile's centroid starts 0.55 off the path along +y, the arc's
     // inside, and on the arc is `k(a)` times that turned by `twist a / L`.
     let length = |p: &Piece| match *p {
         Piece::Line { from, to } => from.distance(to),
@@ -1539,7 +1539,8 @@ fn shaped_and_railed_sweeps_with_a_short_piece_are_named_or_true_across_the_band
                 ..
             } = *p
             {
-                assert!(axis.as_vec().z == 1.0 && start.y < centre.y, "{p:?}");
+                // every arc turns left about +z, towards the profile's centroid
+                assert!(axis.as_vec().z == 1.0, "{p:?}");
                 let curvature = 1.0 / start.distance(centre);
                 let g = |a: f64| {
                     let s = 1.0 + k * a / l;
@@ -1578,13 +1579,19 @@ fn shaped_and_railed_sweeps_with_a_short_piece_are_named_or_true_across_the_band
                 shortest > zone,
                 "{frame:?} on {pieces:?}: built with a piece {shortest:e} long"
             );
-            let PathFrame::Shaped(Shape {
-                orientation: Orientation::Perpendicular,
-                twist,
-                end_scale,
-            }) = *frame
-            else {
-                panic!("{frame:?} on {pieces:?}: built")
+            // Kept upright about z along these paths in z = 0 is the perpendicular sweep
+            // (`upright_square`, the pin's `segments_square_to`): it builds too.
+            let (twist, end_scale) = match *frame {
+                PathFrame::Shaped(Shape {
+                    orientation,
+                    twist,
+                    end_scale,
+                }) if orientation == Orientation::Perpendicular
+                    || matches!(orientation, Orientation::Direction { along, .. } if along == UnitVec3::Z) =>
+                {
+                    (twist, end_scale)
+                }
+                _ => panic!("{frame:?} on {pieces:?}: built"),
             };
             assert!(valid(b), "{frame:?} on {pieces:?}: {}", verdict(b));
             let crossed = with_cx(|cx| scx_check::faces_cross(b, cx).unwrap());

@@ -51,6 +51,7 @@ use scx_brep::{Brep, Draft, EdgeShape, Entity, FaceId, Operand, Origin};
 use scx_curve::Curve;
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::Frame;
+use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::{Atom, CrossError, Which, crossings};
 use scx_ssi::analytic::Contact;
@@ -312,6 +313,7 @@ pub fn split_faces(
                 pcurves: [None, None],
                 sampled: None,
                 stated: None,
+                near: Length::ZERO,
             })
             .collect(),
         ..FaceFace::default()

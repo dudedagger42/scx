@@ -49,7 +49,8 @@
 use scx_brep::op::Cx;
 use std::sync::Arc;
 
-use scx_num::budget::Budget;
+use scx_curve::Curve;
+use scx_num::budget::{Budget, Stop};
 use scx_num::fmath;
 use scx_num::units::Accuracy;
 use scx_num::vector2d::Point2;
@@ -61,7 +62,8 @@ use super::build::{Loft, LoftFaces, Plan};
 use super::error::{LoftError, LoftRefusal};
 use super::free::{Free, GAUSS_8};
 use super::guide::{Guides, RailNode, Wire, WireAt, check_tolerance, guided};
-use super::section::{Piece, Placed, Section};
+use super::section::{Holds, Piece, Placed, Section};
+use super::space::nearest;
 use super::warp::{WARP_SPANS, point_at, points_of, refine, warp_station, with_points};
 use crate::Made;
 use crate::error::MakeError;
@@ -112,15 +114,19 @@ pub(super) fn loft_rails_within(
 ) -> Result<Made<LoftFaces>, MakeError> {
     let doc = cx.doc;
     let stop = cx.stop;
+    super::leave::plain_only(how.ends)?;
     if !(1..=MAX_RAILS).contains(&rails.len()) {
         return Err(LoftError::Refused(LoftRefusal::Rails { count: rails.len() }).into());
     }
     check_tolerance(tolerance, *doc)?;
-    let mut plan = Plan::new(sections, how, *doc, budget, stop)?;
+    let crossed = crossed(rails);
+    let mut plan = Plan::new(sections, how, &crossed, *doc, budget, stop)?;
     if rails.len() >= 3 {
         plan.curves = refine(&plan.curves, WARP_SPANS.max(rails.len()))?;
+        plan.plain = plan.skin(&plan.curves, &plan.v)?;
     }
-    let guides = Railed::new(&plan, rails, fit, doc.resolution().zone().mm())?;
+    let res = doc.resolution().zone().mm();
+    let guides = Railed::new(&plan, rails, crossed, fit, res, budget, stop)?;
     guided(&plan, &guides, tolerance, *doc, budget, stop)
 }
 
@@ -170,16 +176,76 @@ fn loft_rails_to_point_within(
         return Err(LoftError::Refused(LoftRefusal::Rails { count: rails.len() }).into());
     }
     check_tolerance(tolerance, *doc)?;
+    let crossed = crossed(rails);
     let plan = Plan::build(
         core::slice::from_ref(section),
         [super::build::LoftEnd::Free; 2],
-        Some(apex),
+        Holds {
+            apex: Some(apex),
+            rails: &crossed,
+            ..Holds::default()
+        },
         *doc,
         budget,
         stop,
     )?;
-    let guides = Railed::new(&plan, rails, fit, doc.resolution().zone().mm())?;
+    let res = doc.resolution().zone().mm();
+    let guides = Railed::new(&plan, rails, crossed, fit, res, budget, stop)?;
     guided(&plan, &guides, tolerance, *doc, budget, stop)
+}
+
+/// The rails as their crossings are found.
+pub(super) fn crossed(rails: &[NurbsCurve<3>]) -> Vec<Rail> {
+    let rail = |r: &NurbsCurve<3>| Rail::Nurbs(Arc::new(r.clone()));
+    rails.iter().map(rail).collect()
+}
+
+/// Where a rail crosses a section's plane: its parameter and the point.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Crossing {
+    t: f64,
+    pub(super) hit: Point3,
+}
+
+/// Where each of the `rails` crosses the plane of each section, by rail.
+pub(super) fn crossings(
+    placed: &[Placed],
+    rails: &[Rail],
+    res: f64,
+) -> Result<Vec<Vec<Crossing>>, LoftError> {
+    if rails.is_empty() {
+        return Ok(Vec::new());
+    }
+    let normals = normals(placed);
+    let on = |(rail, r): (usize, &Rail)| {
+        let sections = placed.iter().zip(&normals).enumerate();
+        sections
+            .map(|(section, (p, n))| {
+                let unit = n
+                    .normalized()
+                    .ok_or(LoftError::Refused(LoftRefusal::StepInPlane))?;
+                let (t, hit) = crossing_at(r, p.origin, unit, res).map_err(|fault| {
+                    LoftError::Refused(LoftRefusal::RailCrossing {
+                        rail,
+                        at: WireAt::Section(section),
+                        fault,
+                    })
+                })?;
+                Ok(Crossing { t, hit })
+            })
+            .collect()
+    };
+    rails.iter().enumerate().map(on).collect()
+}
+
+/// The sections' normals, each turned to the side of the one before.
+fn normals(placed: &[Placed]) -> Vec<Vec3> {
+    let mut normals: Vec<Vec3> = Vec::with_capacity(placed.len());
+    for p in placed {
+        let prev = normals.last().copied().unwrap_or(p.n);
+        normals.push(if p.n.dot(prev) < 0.0 { -p.n } else { p.n });
+    }
+    normals
 }
 
 /// Where a rail meets a section: its parameter, the guided `u`, the point there and the
@@ -241,35 +307,34 @@ impl<'a> Railed<'a> {
     fn new(
         plan: &Plan,
         rails: &'a [NurbsCurve<3>],
+        crossed: Vec<Rail>,
         fit: RailFit,
         res: f64,
+        budget: &mut Budget,
+        stop: &Stop,
     ) -> Result<Self, LoftError> {
-        let plain = plan.skin(&plan.curves, &plan.v)?.surface;
-        let mut normals: Vec<Vec3> = Vec::with_capacity(plan.placed.len());
-        for p in &plan.placed {
-            let prev = normals.last().copied().unwrap_or(p.n);
-            normals.push(if p.n.dot(prev) < 0.0 { -p.n } else { p.n });
-        }
-        let crossed: Vec<Rail> = rails
-            .iter()
-            .map(|r| Rail::Nurbs(Arc::new(r.clone())))
-            .collect();
+        // Sections in runs are met on their runs' curves, whose parameter is not their pieces'.
+        let runs: Vec<Curve> = if plan.runs {
+            let wires = 0..plan.placed.len();
+            wires
+                .filter_map(|k| plan.curves.curve(k))
+                .map(|c| Curve::Nurbs(Arc::new(c)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut normals = normals(&plan.placed);
         let mut anchors = Vec::with_capacity(rails.len());
-        for (rail, r) in crossed.iter().enumerate() {
+        for (rail, at) in plan.crossings.iter().enumerate() {
             let mut per = Vec::with_capacity(plan.placed.len());
-            for (section, (p, n)) in plan.placed.iter().zip(&normals).enumerate() {
-                let fault = |fault| {
-                    LoftError::Refused(LoftRefusal::RailCrossing {
-                        rail,
-                        at: WireAt::Section(section),
-                        fault,
-                    })
+            for (section, (p, &Crossing { t, hit })) in plan.placed.iter().zip(at).enumerate() {
+                let (u, on, d) = match runs.get(section) {
+                    Some(c) => {
+                        let foot = nearest(c, hit, budget, stop)?;
+                        (foot.at, foot.point, foot.distance)
+                    }
+                    None => on_section(p, hit),
                 };
-                let unit = n
-                    .normalized()
-                    .ok_or(LoftError::Refused(LoftRefusal::StepInPlane))?;
-                let (t, hit) = crossing_at(r, p.origin, unit, res).map_err(fault)?;
-                let (u, on, d) = on_section(p, hit);
                 if d.is_nan() || d > res {
                     return Err(LoftError::Refused(LoftRefusal::OffSection {
                         rail,
@@ -304,12 +369,12 @@ impl<'a> Railed<'a> {
             Parts {
                 rails,
                 crossed,
-                plain,
+                plain: plan.plain.surface.clone(),
                 v: plan.v.clone(),
                 normals,
                 anchors,
                 fit,
-                pieces: plan.pieces(),
+                pieces: plan.walls(),
                 closed: true,
                 sections: plan.placed.len(),
                 res,

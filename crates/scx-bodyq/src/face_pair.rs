@@ -14,15 +14,19 @@
 //! | a face's plane or cylinder handed over by the application | also read from the body: [`outward_plane`], [`cylinder_face`] |
 //! | `material_toward_axis`: a point on the axis refused by an absolute `EFF_ZERO_SQ` | refused within coincidence of the axis |
 //! | `round_directions`: "along the axis" within a billionth of the direction | within coincidence over the curve's length |
+//! | `drafted_planes`: `Ok(None)` past the half degree or for normals not pointing apart | [`Facing::Apart`] ([`Apart::Parallel`], [`Apart::SameWay`]); tilted past coincidence over the reach |
+//! | `drafted_thickness`, `drafted_thickness_gradient`, `drafted_contact_offset`: free functions re-reading the planes, `MAX_POINTS` 1,000,000, the draft in degrees | [`DraftedPlanes::thickness`], [`gradient`](DraftedPlanes::gradient), [`contact_offset`](DraftedPlanes::contact_offset) on the pair; one point per call, no cap; radians |
+//! | `inset`, `unit_normal` | [`OutwardPlane::inset`]; `unit3` scales any finite normal |
 
 use scx_brep::{Brep, FaceId, FaceSide};
+use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::Surface;
 
 use crate::error::{BodyqError, BodyqRefusal};
-use crate::reach::{Near, finite_point, positive, unit3};
+use crate::reach::{Near, finite, finite_point, positive, unit3};
 
 /// A planar face's plane: a point on it and the face's outward normal (any nonzero length).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +54,9 @@ pub enum Apart {
     Air,
     /// No farther apart than coincidence: nothing between them.
     Thin,
+    /// Planes that make one line over the reach: a wall [`facing_planes`] pairs, not a
+    /// drafted one ([`drafted_planes`]).
+    Parallel,
 }
 
 /// The answer of a pairing.
@@ -118,6 +125,150 @@ pub fn facing_planes(
         mid_point: a.point - ua * (thickness * 0.5),
         toward_first: ua,
         skew: Length::from_mm(ua.cross(ub).length() * near.reach().mm()),
+    }))
+}
+
+impl OutwardPlane {
+    /// The plane moved `by` behind itself, against its outward normal (a negative `by` moves
+    /// it in front): the face of a wall's material `by` in from this face. The normal comes
+    /// back unit.
+    ///
+    /// # Errors
+    ///
+    /// Refused for a point, normal or distance that is not finite, a normal of no length, or
+    /// a moved point past the representable range.
+    pub fn inset(&self, by: Length) -> Result<Self, BodyqError> {
+        finite_point(self.point)?;
+        let by = finite(by.mm())?;
+        let n = unit3(self.outward)?;
+        let point = finite_point(self.point - n * by)?;
+        Ok(Self { point, outward: n })
+    }
+}
+
+/// Two planes tilted apart, a drafted wall's sides (#23826): their bisector, the draft, and
+/// the wall's thickness read across the bisector.
+///
+/// With `da` and `db` how far a point stands in front of each plane (negative behind it), the
+/// bisector is `da = db`, the plane with normal `ua - ub` (the unit outward normals) through
+/// the line the planes meet in, and the wall's thickness at a point is the length of the
+/// bisector's normal line through it between the planes, `-(da + db) / cos(draft / 2)`:
+/// positive behind both (in the wall), zero on the line they meet in. Every quantity is a
+/// closed form of the two planes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DraftedPlanes {
+    /// The angle between the planes, in radians: above what [`facing_planes`] pairs as
+    /// parallel, under a right angle.
+    pub draft: f64,
+    /// The bisector, its unit normal `ua - ub` toward the first plane's side.
+    pub bisector: OutwardPlane,
+    /// A unit direction along the line the planes meet in.
+    pub x: Vec3,
+    /// The unit direction in the bisector square to `x`: `x` cross `y` is the bisector's
+    /// normal.
+    pub y: Vec3,
+    a: OutwardPlane,
+    b: OutwardPlane,
+    /// `cos(draft / 2)`: the bisector's normal against the first plane's.
+    half_cos: f64,
+}
+
+impl DraftedPlanes {
+    /// The wall's thickness at `point`: the length of the bisector's normal line through it
+    /// between the two planes, positive behind both (in the wall), negative in front of both,
+    /// zero on the line they meet in. A sheet's corners on the bisector give the wall's
+    /// thickness there.
+    ///
+    /// # Errors
+    ///
+    /// Refused for a point that is not finite, or a thickness past the representable range (a
+    /// point far from planes far from it).
+    pub fn thickness(&self, point: Point3) -> Result<Length, BodyqError> {
+        finite_point(point)?;
+        let (ua, ub) = (self.a.outward, self.b.outward);
+        let t = -(point.distance_along(self.a.point, ua) + point.distance_along(self.b.point, ub))
+            / self.half_cos;
+        Ok(Length::from_mm(finite(t)?))
+    }
+
+    /// How the thickness changes across the bisector (mm per mm): it lies in the bisector,
+    /// square to the line the planes meet in, pointing away from it, and is
+    /// `2 tan(draft / 2)` long. The thickness at a point `p` of the bisector is that at any
+    /// other, `q`, plus this vector's dot with `p - q`.
+    #[must_use]
+    pub fn gradient(&self) -> Vec3 {
+        // The thickness is -(p . ua + p . ub) / cos(draft / 2) plus a constant.
+        (self.a.outward + self.b.outward) * (-1.0 / self.half_cos)
+    }
+
+    /// How far apart this wall's region and a neighbour's can stand where they only touch,
+    /// as a mid-sheet reads them: its region is its faces seen along the bisector's normal,
+    /// which stands off a neighbour's by up to half its thickness times `tan(draft / 2)`.
+    /// The pin counts it generously as `thickest` times half the draft, more than that for
+    /// every draft under a right angle.
+    ///
+    /// # Errors
+    ///
+    /// Refused for a thickness that is not finite or is negative.
+    pub fn contact_offset(&self, thickest: Length) -> Result<Length, BodyqError> {
+        let t = finite(thickest.mm())?;
+        if t < 0.0 {
+            return Err(BodyqError::Refused(BodyqRefusal::NotPositive));
+        }
+        Ok(Length::from_mm(t * self.draft * 0.5))
+    }
+}
+
+/// The bisector of `a` and `b` when their outward normals point apart (the angle between the
+/// planes under a right angle) and they do not make one line over the reach: a drafted wall.
+/// Whether material lies between them where the faces overlap is read with
+/// [`DraftedPlanes::thickness`] at the overlap's points.
+///
+/// [`Apart::Parallel`] for planes [`facing_planes`] pairs instead, [`Apart::SameWay`] for
+/// normals that do not point apart.
+///
+/// # Errors
+///
+/// Refused for a point or normal that is not finite, a normal of no length, or a bisector
+/// point past the representable range.
+pub fn drafted_planes(
+    a: &OutwardPlane,
+    b: &OutwardPlane,
+    near: &Near,
+) -> Result<Facing<DraftedPlanes>, BodyqError> {
+    finite_point(a.point)?;
+    finite_point(b.point)?;
+    let (ua, ub) = (unit3(a.outward)?, unit3(b.outward)?);
+    if ua.dot(ub) >= 0.0 {
+        return Ok(Facing::Apart(Apart::SameWay));
+    }
+    if near.one_line(ua, ub) {
+        return Ok(Facing::Apart(Apart::Parallel));
+    }
+    let cross = ua.cross(ub);
+    // `ua - ub` is at least sqrt 2 long here (the normals point apart), so both are units.
+    let m = unit3(ua - ub)?;
+    let x = unit3(cross)?;
+    let y = m.cross(x);
+    // The bisector `da = db` is `p . (ua - ub) = pa . ua - pb . ub`. Its point nearest `pa`,
+    // `pa + t m`, has `t |ua - ub| = (pa - pb) . ub`: read from `pa`, so neither point's
+    // distance from the origin enters.
+    let along = a.point.distance_along(b.point, ub) / (ua - ub).length();
+    let point = finite_point(a.point + m * along)?;
+    Ok(Facing::Pair(DraftedPlanes {
+        draft: fmath::atan2(cross.length(), -ua.dot(ub)),
+        bisector: OutwardPlane { point, outward: m },
+        x,
+        y,
+        a: OutwardPlane {
+            point: a.point,
+            outward: ua,
+        },
+        b: OutwardPlane {
+            point: b.point,
+            outward: ub,
+        },
+        half_cos: m.dot(ua),
     }))
 }
 

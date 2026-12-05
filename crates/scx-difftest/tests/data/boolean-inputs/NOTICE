@@ -1,0 +1,14 @@
+Boolean test inputs, converted once with the pin
+
+Four bodies from the pinned solidcore's own Boolean tests (solidcraft#18166):
+`solidcore/tests/data/issue_18166_g2_round_rounded.smb`,
+`solidcore/tests/data/issue_18166_g2_round_carried.smb`,
+`solidcore-kernel/tests/data/curved_strip_join_body.smb` and
+`solidcore-kernel/tests/data/curved_strip_join_kept.smb` (under the pin's `crates`). They are
+copyright NVIDIA CORPORATION & AFFILIATES and licensed under the Apache License, Version 2.0, as
+the pin is. Each was read by the pinned solidcore (commit 08ddd4cd091612068ad3f0e72725bd553c849054)
+and written as the pin's B-rep record by `crates/scx-pin-record/examples/smb_to_record.rs
+--boolean`, as a one-off. `<name>.json.gz` holds `{"b0": record, "faces": [...]}`, where
+`faces[i]` is the record face of the pin's `i`th face. scx does not read the SMLib file format
+itself (Brett 12-04).
+These files are read by `t_boolean_inputs`. Do not edit.

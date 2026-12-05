@@ -18,7 +18,7 @@
 
 use std::sync::Arc;
 
-use scx_blend::{BlendAsk, Blended, Chamfer, InsertError, Size, blend};
+use scx_blend::{BlendAsk, Blended, Chamfer, InsertError, SetbackWhy, Size, blend};
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape, FaceId};
@@ -27,6 +27,7 @@ use scx_curve::Curve;
 use scx_mass::{RelAccuracy, area, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::frame::Frame;
+use scx_num::math::Affine;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::KnotVector;
@@ -208,6 +209,9 @@ fn sound(b: &Brep) {
         assert_eq!(report.class, Class::Solid, "{report:?}");
         scx_check::contract(b, cx, Contacts::Refused).unwrap();
     });
+    // certified: nothing recorded on the body owes a proof
+    let owed = scx_brep::op::sampled_warnings(b);
+    assert!(owed.is_empty(), "{owed:?}");
     let zone = b.resolution().zone().mm();
     for f in b.faces() {
         let ends: Vec<_> = (f.uses().map(|u| u.record().edge))
@@ -339,12 +343,6 @@ fn a_rim_between_nurbs_walls_is_blended_on_their_planes() {
     }
 }
 
-/// The faces, and how many more edges than vertices: an edge left in pieces on one line adds
-/// to both, a strip between two edges on one line does not.
-fn shape(b: &Brep) -> [usize; 2] {
-    [b.faces().count(), b.edges().count() - b.vertices().count()]
-}
-
 #[test]
 fn a_rim_between_nurbs_walls_turned_about_an_oblique_axis() {
     for case in CASES {
@@ -356,7 +354,7 @@ fn a_rim_between_nurbs_walls_turned_about_an_oblique_axis() {
             let body = relations::moved(&body, &map).unwrap();
             let got = run(&body, edges.clone(), case.2, case.3).unwrap();
             sound(&got.done.body);
-            assert_eq!(shape(&got.done.body), shape(&straight));
+            assert_eq!(counts(&got.done.body), counts(&straight));
             let (v, a) = measures(&got.done.body);
             assert!((v - case.4).abs() <= 1e-9 * case.4, "{v} != {}", case.4);
             assert!((a - case.5).abs() <= 1e-7 * case.5, "{a} != {}", case.5);
@@ -478,18 +476,20 @@ fn counts(b: &Brep) -> [usize; 3] {
 /// A chamfer whose rail comes within the zone of the slab's front edge ends on that edge,
 /// whichever side of it the rounding puts the rail: the front face reaches the chamfer, and
 /// no strip of the rim is left between them. A rim left wider than the zone is kept, and a
-/// rail a little more than the zone past the edge is trimmed or refused by name.
+/// rail 1.5 to 2 zones past the edge is trimmed there, as the pin builds it (row `PF983`).
+/// A rail exactly one zone past still fails: the crease and the front edge, a hair over
+/// the zone apart, join the same two points (row `PF990`).
 #[test]
 fn a_rail_resting_on_another_edge_ends_there() {
     let b = Basin::rim(1.0);
     let body = lofted(b, [0.0; 4]);
     let e = rim(&body, b, 0);
     let zone = body.resolution().zone().mm();
-    for (s, map, mirrored) in [
-        (1.0, None, false),
-        (0.31, Some(relations::scaled("scaled", 0.31)), false),
-        (1.0, Some(relations::turned()), false),
-        (1.0, Some(relations::mirrored()), true),
+    for (s, map) in [
+        (1.0, None),
+        (0.31, Some(relations::scaled("scaled", 0.31))),
+        (1.0, Some(relations::turned())),
+        (1.0, Some(relations::mirrored())),
     ] {
         let body = map.map_or_else(|| body.clone(), |m| relations::moved(&body, &m).unwrap());
         for (zones, want) in [
@@ -498,25 +498,18 @@ fn a_rail_resting_on_another_edge_ends_there() {
             (-0.99, [12, 28, 18]),
             (0.0, [12, 28, 18]),
             (0.99, [12, 28, 18]),
+            (1.0, [12, 28, 18]),
+            (1.5, [12, 28, 18]),
             (2.0, [12, 28, 18]),
         ] {
             let leg = s + zones * zone;
-            let out = match run(&body, vec![e], leg, Section::Chord) {
-                Ok(got) => got.done.body,
-                Err(InsertError::Crease { .. }) if zones > 1.0 => continue,
-                Err(e) => panic!("{s} {zones}: {e:?}"),
-            };
+            let got = run(&body, vec![e], leg, Section::Chord);
+            let out = got
+                .unwrap_or_else(|e| panic!("{s} {zones}: {e:?}"))
+                .done
+                .body;
             sound(&out);
-            if mirrored {
-                // two pairs of pieces on one line stay apart there (PF904)
-                assert_eq!(
-                    shape(&out),
-                    [want[0], want[1] - want[2]],
-                    "mirrored {zones}"
-                );
-            } else {
-                assert_eq!(counts(&out), want, "{s} {zones}");
-            }
+            assert_eq!(counts(&out), want, "{s} {zones}");
             // the front edge stays where it was, and the chamfer meets the front's plane off
             // it by at most this, along 60: what the faces' integral then lacks
             let gap = if zones > -1.0 {
@@ -562,29 +555,20 @@ fn a_rail_beside_an_edge_that_is_not_there_is_not_resting() {
     }
 }
 
-/// With a second rim edge the chamfer as wide as the rim is refused, by the same name whichever
-/// edge is asked first.
+/// A chamfer as wide as the rim with a second rim edge, beside it or across from it (row
+/// `PF837`; refused before).
 #[test]
-fn a_rail_resting_beside_a_second_blended_edge_is_refused_in_either_order() {
-    let b = Basin::rim(1.0);
-    let body = lofted(b, [0.0; 4]);
-    for (k, want) in [
-        (1, "blend_corner"),
-        (3, "blend_corner"),
-        (2, "blend_unrolled"),
-    ] {
-        for edges in [[0, k], [k, 0]] {
-            let asked = edges.map(|k| rim(&body, b, k)).to_vec();
-            let got = run(&body, asked, 1.0, Section::Chord);
-            assert_eq!(got.err().map(|e| e.name()), Some(want), "{edges:?}");
-        }
+fn a_rail_resting_with_a_second_blended_edge_is_built() {
+    for k in [1, 2, 3] {
+        blended_every_way(Basin::rim(1.0), &[0, k], 1.0, Section::Chord);
     }
 }
 
 /// The inside bend of an L-bracket rounded as wide as its two inside faces uses both up (the
 /// pin's case `every-l-bracket-inside-bend-r35-uses-both-faces`, its volume by hand): that is
-/// no rail resting on an edge. With two zones of each face left over it is refused by name,
-/// with or without the reading of resting rails.
+/// no rail resting on an edge. With two zones of each face left over it builds the same: the
+/// pin names no fit there, and the faces narrower than the reach are consumed, the vertices
+/// at their ends recording the certified gap to the rails they join.
 #[test]
 fn a_round_that_uses_both_faces_up_takes_them_whole() {
     let foot = prismatoid(
@@ -610,8 +594,16 @@ fn a_round_that_uses_both_faces_up_takes_them_whole() {
         let v = measures(&out).0;
         assert!((v - vol).abs() <= 1e-9 * vol, "{zones}: {v} != {vol}");
     }
-    let got = run(&body, vec![bend], 35.0 - 2.0 * zone, Section::Circle);
-    assert_eq!(got.err().map(|e| e.name()), Some("blend_too_large"));
+    let r = 35.0 - 2.0 * zone;
+    let out = run(&body, vec![bend], r, Section::Circle)
+        .unwrap()
+        .done
+        .body;
+    sound(&out);
+    let vol = 7500.0 + 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    assert_eq!(counts(&out), [7, 15, 10]);
+    let v = measures(&out).0;
+    assert!((v - vol).abs() <= 1e-9 * vol, "{v} != {vol}");
 }
 
 /// A face whose vertices all lie between the edge and the rail is not used up where an arc
@@ -654,4 +646,588 @@ fn edge_at(body: &Brep, at: Point3) -> EdgeId {
             if (curve.point(interval.mid()) - at).length() < 1e-9)
     });
     found.unwrap().id()
+}
+
+/// How far the blend of size `s` on a wall of lean `m` (run over depth) opens the basin
+/// outwards at the depth `w`, from the rim's edge; the wall itself is at `-m w`. The depth
+/// it ends at on the wall.
+fn opened(m: f64, s: f64, section: Section, w: f64) -> (f64, f64) {
+    let l = scx_num::fmath::hypot(m, 1.0);
+    // the foot's distance from the edge on both faces: a round's is r / tan(phi / 2), phi the
+    // material's angle, cos phi = -m / l
+    let foot = match section {
+        Section::Chord => s,
+        _ => s * ((1.0 - m / l) / (1.0 + m / l)).sqrt(),
+    };
+    let end = foot / l;
+    let u = if w >= end {
+        -m * w
+    } else if section == Section::Chord {
+        foot - (foot + foot * m / l) * w / end
+    } else {
+        foot - (s * s - (s - w) * (s - w)).sqrt()
+    };
+    (u, end)
+}
+
+/// The volume of `b` with the rim edges `on` blended (front, right, back, left): at each
+/// height the opening is a rectangle, each side moved out by its own blend and kept on the
+/// slab, so the blends of two sides end on their crossing whatever the walls' leans. Its area
+/// is integrated over the pieces between the depths where a side changes its form, each in
+/// the square root of the depth into it (a round starts tangent to the top).
+fn opened_volume(b: Basin, on: [bool; 4], s: f64, section: Section) -> f64 {
+    let lean = [
+        (b.floor[2] - b.top[2]) / 20.0,
+        (b.top[1] - b.floor[1]) / 20.0,
+        (b.top[3] - b.floor[3]) / 20.0,
+        (b.floor[0] - b.top[0]) / 20.0,
+    ];
+    let out = |k: usize, w: f64| {
+        if on[k] {
+            opened(lean[k], s, section, w).0
+        } else {
+            -lean[k] * w
+        }
+    };
+    let area = |w: f64| {
+        let x = (b.top[1] + out(1, w)).min(100.0) - (b.top[0] - out(3, w)).max(0.0);
+        let y = (b.top[3] + out(2, w)).min(60.0) - (b.top[2] - out(0, w)).max(0.0);
+        x * y
+    };
+    let mut cuts = vec![0.0, 20.0];
+    for k in 0..4 {
+        if on[k] {
+            cuts.push(opened(lean[k], s, section, 0.0).1);
+        }
+    }
+    // where the front blend comes back onto the slab
+    if on[0] && out(0, 0.0) > b.top[2] {
+        let (mut lo, mut hi) = (0.0, opened(lean[0], s, section, 0.0).1);
+        for _ in 0..80 {
+            let mid = f64::midpoint(lo, hi);
+            if out(0, mid) > b.top[2] {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        cuts.push(lo);
+    }
+    cuts.sort_by(f64::total_cmp);
+    let n = 2000;
+    let mut v = 180_000.0;
+    for c in cuts.windows(2) {
+        let (a, h) = (c[0], c[1] - c[0]);
+        let f = |i: i32| {
+            let t = f64::from(i) / f64::from(n);
+            2.0 * t * h * area(a + h * t * t)
+        };
+        let sum: f64 = (0..=n)
+            .map(|i| match i {
+                i if i == 0 || i == n => f(i),
+                i if i % 2 == 1 => 4.0 * f(i),
+                _ => 2.0 * f(i),
+            })
+            .sum();
+        v -= sum / (3.0 * f64::from(n));
+    }
+    v
+}
+
+/// The rim edges `walls` of `b` blended, each body of `lofted` and `basin`, as it stands and
+/// turned and mirrored, in both edge orders: sound, the closed-form volume, and the same
+/// area and counts every time. The area and the face, edge and vertex counts.
+fn blended_every_way(b: Basin, walls: &[usize], s: f64, sec: Section) -> (f64, [usize; 3]) {
+    let want = opened_volume(b, core::array::from_fn(|k| walls.contains(&k)), s, sec);
+    let mut first: Option<(f64, [usize; 3])> = None;
+    for body in [basin(b), lofted(b, [0.0; 4])] {
+        let edges: Vec<EdgeId> = walls.iter().map(|&k| rim(&body, b, k)).collect();
+        let back: Vec<EdgeId> = edges.iter().rev().copied().collect();
+        for at in [
+            body.clone(),
+            relations::moved(&body, &relations::turned()).unwrap(),
+            relations::moved(&body, &relations::mirrored()).unwrap(),
+        ] {
+            for edges in [&edges, &back] {
+                let got = run(&at, edges.clone(), s, sec).unwrap().done.body;
+                sound(&got);
+                let (v, a) = measures(&got);
+                assert!(
+                    (v - want).abs() <= 1e-9 * want,
+                    "{walls:?} {s}: {v} != {want}"
+                );
+                let n = counts(&got);
+                let (a0, n0) = *first.get_or_insert((a, n));
+                assert!((a - a0).abs() <= 1e-8 * a0, "{walls:?} {s}: {a} != {a0}");
+                assert_eq!(n, n0, "{walls:?} {s}");
+            }
+        }
+    }
+    first.unwrap()
+}
+
+/// The equal-slope basin of the pin's corpus.
+const EQUAL: Basin = Basin {
+    top: [20.0, 80.0, 1.0, 50.0],
+    floor: [30.0, 70.0, 11.0, 40.0],
+};
+
+/// Blends wider than the 1 mm front rim around the whole loop, each side sharing a corner
+/// with two others and proved apart from the one across: the pin's corpus cases
+/// `1080-chamfer-equal-slope-basin-1-mm-rim-loop-2` and `1080-fillet-...-loop-4`, whose area
+/// and counts are the pin's (row `PF836`).
+#[test]
+fn rounds_wider_than_the_rim_meet_at_mirrored_corners() {
+    for (s, sec, vol, area) in [
+        (
+            2.0,
+            Section::Chord,
+            139_957.660_264_330,
+            23_625.998_571_234_6,
+        ),
+        (
+            4.0,
+            Section::Circle,
+            140_114.735_145_088,
+            23_671.171_793_138_6,
+        ),
+    ] {
+        let want = opened_volume(EQUAL, [true; 4], s, sec);
+        assert!((want - vol).abs() <= 1e-10 * vol, "{want} != {vol}");
+        let (a, n) = blended_every_way(EQUAL, &[0, 1, 2, 3], s, sec);
+        assert!((a - area).abs() <= 1e-7 * area, "{a} != {area}");
+        assert_eq!(n, [15, 35, 22]);
+    }
+}
+
+/// The R4 rounds of the equal-slope basin meet their faces tangentially along the contact
+/// lines, the front one only its wall (its contact on the top would be past the slab's front,
+/// which cuts it in a crease), and each other in four creases: the pin's
+/// `equal_slope_basin_loop` (#2947), its points the case's `expected.continuity`.
+#[test]
+fn rounds_mitred_around_a_rim_are_tangent_along_their_contact_lines() {
+    tangent_seams(
+        EQUAL,
+        &[0, 1, 2, 3],
+        4,
+        &[
+            p(50.0, 2.105_573, 27.788_854),
+            p(82.472_136, 27.0, 30.0),
+            p(78.894_427, 27.0, 27.788_854),
+            p(50.0, 52.472_136, 30.0),
+            p(50.0, 48.894_427, 27.788_854),
+            p(17.527_864, 27.0, 30.0),
+            p(21.105_573, 27.0, 27.788_854),
+        ],
+    );
+}
+
+/// The pin's `sloped_basin_two_edges` and `sloped_basin_four_edges` (#2947): the walls lean
+/// differently, and the crease at a corner is in the gap past the walls (row `PF837`).
+#[test]
+fn rounds_that_fill_an_uneven_corner_are_tangent_along_their_contact_lines() {
+    let seams = [
+        p(50.0, 2.182_752, 28.754_998),
+        p(82.472_136, 27.0, 30.0),
+        p(78.894_427, 27.0, 27.788_854),
+        p(50.0, 52.472_136, 30.0),
+        p(50.0, 48.894_427, 27.788_854),
+        p(17.527_864, 27.0, 30.0),
+        p(21.105_573, 27.0, 27.788_854),
+    ];
+    tangent_seams(Basin::rim(1.0), &[0, 1], 1, &seams[..3]);
+    tangent_seams(Basin::rim(1.0), &[0, 1, 2, 3], 4, &seams);
+}
+
+/// The rim edges `walls` of `b` rounded 4: a tangent edge at each of `points` and no other, and
+/// `corners` creases between two rounds.
+fn tangent_seams(b: Basin, walls: &[usize], corners: usize, points: &[Point3]) {
+    let body = lofted(b, [0.0; 4]);
+    let edges = walls.iter().map(|&k| rim(&body, b, k)).collect();
+    let got = run(&body, edges, 4.0, Section::Circle).unwrap().done.body;
+    // the unit normal at `q` of a round or a flat face, up to its sign
+    let normal = |f: FaceId, q: Point3| match got.face(f).unwrap().surface() {
+        Surface::Plane(p) => (p.frame().z().as_vec(), false),
+        Surface::Cylinder(c) => {
+            let (d, z) = (q - c.frame().origin(), c.frame().z().as_vec());
+            let out = d - z * d.dot(z);
+            (out * (1.0 / out.length()), true)
+        }
+        s => panic!("{s:?}"),
+    };
+    let (mut seams, mut creases) = (Vec::new(), 0);
+    for e in got.edges() {
+        let EdgeShape::Curve { curve, interval } = e.shape() else {
+            panic!("a collapsed edge");
+        };
+        let q = curve.point(0.5 * (interval.min() + interval.max()));
+        let faces: Vec<FaceId> = e.fins().map(|f| f.face).collect();
+        let [(n, a), (m, b)] = [normal(faces[0], q), normal(faces[1], q)];
+        let sin = n.cross(m).length();
+        if a && b {
+            assert!(sin > 1e-2, "the crease at {q:?} turns {sin}");
+            creases += 1;
+        } else if (a || b) && sin < 1e-7 {
+            seams.push(e.id());
+        }
+    }
+    assert_eq!((seams.len(), creases), (points.len(), corners));
+    for &q in points {
+        let off = |e: &EdgeId| {
+            let e = got.edge(*e).unwrap();
+            let (a, b) = (e.start().point(), e.end().point());
+            (q - a).cross(b - a).length() / (b - a).length()
+        };
+        let on = seams.iter().filter(|e| off(e) < 1e-5).count();
+        assert_eq!(on, 1, "{q:?}");
+    }
+}
+
+/// An L-shaped block 5 high, its arm 1.5 wide: a blend of 2 on the arm's inner edge is off the
+/// top face, whose far edge, 6.5 away, has one too. The two regions are proved apart and each
+/// is taken away alone; the arm's is cut off at the arm's outer side.
+#[test]
+fn rounds_across_a_wide_face_are_proved_apart() {
+    let block = |x: [f64; 2], y: [f64; 2]| prismatoid(rect(x, y, 0.0), rect(x, y, 5.0));
+    let (arm, wide) = (
+        block([0.0, 10.0], [0.0, 1.5]),
+        block([0.0, 4.0], [0.0, 8.0]),
+    );
+    let body = cx_run(|cx| boolean(&arm, &wide, BooleanOp::Union, cx).unwrap().body);
+    let edges: Vec<EdgeId> = [p(7.0, 1.5, 5.0), p(2.0, 8.0, 5.0)]
+        .into_iter()
+        .map(|q| {
+            body.edges()
+                .find(|e| (e.start().point().midpoint(e.end().point()) - q).length() < 1e-9)
+                .unwrap()
+                .id()
+        })
+        .collect();
+    let back: Vec<EdgeId> = edges.iter().rev().copied().collect();
+    let pi = core::f64::consts::PI;
+    // the section, and its last 0.5 past the arm's outer side
+    let tail = 1.0 - (0.25 * 3.75_f64.sqrt() + 2.0 * scx_num::fmath::asin(0.25));
+    for (sec, section, past) in [
+        (Section::Chord, 2.0, 0.125),
+        (Section::Circle, 4.0 - pi, tail),
+    ] {
+        let want = 5.0 * (15.0 + 26.0) - 6.0 * (section - past) - 4.0 * section;
+        for at in [
+            body.clone(),
+            relations::moved(&body, &relations::turned()).unwrap(),
+            relations::moved(&body, &relations::mirrored()).unwrap(),
+        ] {
+            for edges in [&edges, &back] {
+                let got = run(&at, edges.clone(), 2.0, sec).unwrap().done.body;
+                sound(&got);
+                let v = measures(&got).0;
+                assert!((v - want).abs() <= 1e-9 * want, "{v} != {want}");
+            }
+        }
+    }
+}
+
+/// A 10 x 1.5 x 5 block, its four top edges blended at 2: the long sides' rounds mirror the
+/// short sides' at every corner, and overlap each other over the top. The four take the
+/// top whole, so the refusal names its depth, 0.75 less the fit margin (the pin's #2401
+/// `polygon_fit`, decided before the corners).
+#[test]
+fn rounds_mirrored_at_their_corners_that_overlap_across_are_refused() {
+    let ring = |z| rect([0.0, 10.0], [0.0, 1.5], z);
+    let body = prismatoid(ring(0.0), ring(5.0));
+    let top = |q: Point3| {
+        body.edges()
+            .find(|e| (e.start().point().midpoint(e.end().point()) - q).length() < 1e-9)
+            .unwrap()
+            .id()
+    };
+    let edges = vec![
+        top(p(5.0, 0.0, 5.0)),
+        top(p(10.0, 0.75, 5.0)),
+        top(p(5.0, 1.5, 5.0)),
+        top(p(0.0, 0.75, 5.0)),
+    ];
+    for sec in [Section::Chord, Section::Circle] {
+        let err = run(&body, edges.clone(), 2.0, sec).unwrap_err();
+        let InsertError::TooLarge { fits, .. } = err else {
+            panic!("{err:?}");
+        };
+        let margin = 1000.0 * body.resolution().zone().mm();
+        assert!((fits - (0.75 - margin)).abs() <= 1e-9, "{fits}");
+    }
+}
+
+/// Far from the origin a rounding puts a net's own side off the plane beside it, and the two
+/// cross partway along it: traced there, the line between them ended short of its end, and the
+/// rim was refused (row PF838). It is kept, so the rim is blended as it is in place.
+#[test]
+fn a_rim_between_nurbs_walls_is_blended_far_from_the_origin() {
+    let b = Basin::rim(1.0);
+    for (s, sec, want) in [
+        (1.0, Section::Chord, [12, 28, 18]),
+        (3.0, Section::Chord, [12, 30, 20]),
+        (4.0, Section::Circle, [12, 30, 20]),
+    ] {
+        let volume = opened_volume(b, [true, false, false, false], s, sec);
+        for body in [basin(b), lofted(b, [0.0; 4])] {
+            let e = rim(&body, b, 0);
+            for d in [1e4, 1e5, 1e6] {
+                let mut m = relations::turned();
+                m.affine = Affine::translation(Vec3::new(d, -d, d)) * m.affine;
+                let at = relations::moved(&body, &m).unwrap();
+                let g = run(&at, vec![e], s, sec)
+                    .unwrap_or_else(|e| panic!("{s} {sec:?} at {d:e}: {e:?}"))
+                    .done
+                    .body;
+                sound(&g);
+                assert_eq!(counts(&g), want, "{s} {sec:?} at {d:e}");
+                let got = measures(&g).0;
+                assert!(
+                    (got - volume).abs() <= 1e-9 * volume,
+                    "{s} {sec:?} at {d:e}: {got} against {volume}"
+                );
+            }
+        }
+    }
+}
+
+/// Walls that lean differently at the corners (row `PF837`): the pin's corpus cases
+/// `1080-fillet-sloped-basin-1-mm-rim-r4-2-edges`, `...-4-edges` and
+/// `5835-chamfer-sloped-basin-1-mm-rim-2-two-edges`, whose area and counts are the pin's.
+#[test]
+fn rounds_wider_than_the_rim_fill_the_gap_at_uneven_corners() {
+    for (walls, s, sec, vol, area, n) in [
+        (
+            &[0, 1][..],
+            2.0,
+            Section::Chord,
+            144_372.054_184_239,
+            23_423.253_564_064_4,
+            [13, 33, 22],
+        ),
+        (
+            &[0, 1],
+            4.0,
+            Section::Circle,
+            144_461.196_347_891,
+            23_461.035_875_239_5,
+            [13, 33, 22],
+        ),
+        (
+            &[0, 1, 2, 3],
+            4.0,
+            Section::Circle,
+            144_347.325_817_682,
+            23_405.938_729_244_6,
+            [15, 37, 24],
+        ),
+    ] {
+        let b = Basin::rim(1.0);
+        let want = opened_volume(b, core::array::from_fn(|k| walls.contains(&k)), s, sec);
+        assert!((want - vol).abs() <= 1e-10 * vol, "{want} != {vol}");
+        let (a, got) = blended_every_way(b, walls, s, sec);
+        assert!((a - area).abs() <= 1e-7 * area, "{a} != {area}");
+        assert_eq!(got, n);
+    }
+}
+
+/// Rounds that fit the rim at unequal corners (`1080-fillet-sloped-basin-1-mm-rim-r0-5-4-edges`)
+/// are blended a million millimetres out as in place (row `PF837`): their rails leave past the
+/// planar end face, so they run out there (row `BL23`) and the crease trim does not fill the
+/// gap, in place or far (row `PF985`).
+#[test]
+fn rounds_that_fit_the_rim_at_uneven_corners_hold_far_from_the_origin() {
+    let b = Basin::rim(1.0);
+    let volume = opened_volume(b, [true; 4], 0.5, Section::Circle);
+    for body in [basin(b), lofted(b, [0.0; 4])] {
+        let es: Vec<_> = (0..4).map(|k| rim(&body, b, k)).collect();
+        for d in [0.0, 1e6] {
+            let mut m = relations::turned();
+            m.affine = Affine::translation(Vec3::new(d, -d, d)) * m.affine;
+            let at = relations::moved(&body, &m).unwrap();
+            let g = run(&at, es.clone(), 0.5, Section::Circle)
+                .unwrap_or_else(|e| panic!("at {d:e}: {e:?}"))
+                .done
+                .body;
+            sound(&g);
+            assert_eq!(counts(&g), [15, 34, 22], "at {d:e}");
+            let got = measures(&g).0;
+            assert!(
+                (got - volume).abs() <= 1e-9 * volume,
+                "at {d:e}: {got} against {volume}"
+            );
+        }
+    }
+}
+
+/// The opening of a skewed basin: its corners at the top, counter-clockwise from the front
+/// left, and each wall's lean inwards (front, right, back, left).
+const SKEWED: ([[f64; 2]; 4], [f64; 4]) = (
+    [[30.0, 1.0], [90.0, 1.0], [66.2, 21.0], [13.2, 21.0]],
+    [0.6, 0.3, 0.4, 0.5],
+);
+
+/// The depth of the skewed basin.
+const DEEP: f64 = 8.0;
+
+/// The skewed basin's opening with each side moved outwards by `out`, kept on the slab.
+fn skewed(out: [f64; 4]) -> Vec<[f64; 2]> {
+    let mut poly = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 60.0], [0.0, 60.0]];
+    for k in 0..4 {
+        let (a, b) = (SKEWED.0[k], SKEWED.0[(k + 1) % 4]);
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l = scx_num::fmath::hypot(dx, dy);
+        let inside = |q: [f64; 2]| ((q[1] - a[1]) * dx - (q[0] - a[0]) * dy) / l + out[k];
+        let mut next = Vec::new();
+        for i in 0..poly.len() {
+            let (q, r) = (poly[i], poly[(i + 1) % poly.len()]);
+            let (u, w) = (inside(q), inside(r));
+            if u >= 0.0 {
+                next.push(q);
+            }
+            if (u >= 0.0) != (w >= 0.0) {
+                let t = u / (u - w);
+                next.push([q[0] + (r[0] - q[0]) * t, q[1] + (r[1] - q[1]) * t]);
+            }
+        }
+        poly = next;
+    }
+    poly
+}
+
+/// Corners of 40 and 130 degrees, the walls leaning differently at both: the rounds' prisms
+/// meet farther from an acute corner than from a square one. The volume is the slab's less the
+/// area of the opening integrated over the depth, each side moved out by its own blend.
+#[test]
+fn rounds_fill_the_gap_at_acute_and_obtuse_uneven_corners() {
+    let ring = |w: f64| -> [Point3; 4] {
+        let poly = skewed(SKEWED.1.map(|m| -m * w));
+        // the corner nearest each of the top's
+        SKEWED.0.map(|c| {
+            let far = |q: &[f64; 2]| scx_num::fmath::hypot(q[0] - c[0], q[1] - c[1]);
+            let q = poly
+                .iter()
+                .min_by(|a, b| far(a).total_cmp(&far(b)))
+                .unwrap();
+            p(q[0], q[1], 30.0 - w)
+        })
+    };
+    let slab = prismatoid(
+        rect([0.0, 100.0], [0.0, 60.0], 0.0),
+        rect([0.0, 100.0], [0.0, 60.0], 30.0),
+    );
+    let tool = prismatoid(ring(DEEP), ring(-0.5));
+    let body = cx_run(|cx| boolean(&slab, &tool, BooleanOp::Subtract, cx).unwrap().body);
+    let edge = |k: usize| {
+        let (a, b) = (SKEWED.0[k], SKEWED.0[(k + 1) % 4]);
+        edge_at(&body, p(0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 30.0))
+    };
+    for (walls, s, sec) in [
+        (&[0, 1][..], 2.0, Section::Chord),
+        (&[0, 1], 3.0, Section::Circle),
+        (&[0, 3], 2.0, Section::Chord),
+        (&[0, 3], 3.0, Section::Circle),
+        (&[0, 1, 3], 2.0, Section::Chord),
+        (&[0, 1, 3], 3.0, Section::Circle),
+    ] {
+        let out = |w: f64| -> [f64; 4] {
+            core::array::from_fn(|k| {
+                let m = SKEWED.1[k];
+                if walls.contains(&k) {
+                    opened(m, s, sec, w).0
+                } else {
+                    -m * w
+                }
+            })
+        };
+        let area = |w: f64| {
+            let q = skewed(out(w));
+            let n = q.len();
+            let twice = |i: usize| q[i][0] * q[(i + 1) % n][1] - q[(i + 1) % n][0] * q[i][1];
+            0.5 * (0..n).map(twice).sum::<f64>()
+        };
+        let mut cuts = vec![0.0, DEEP];
+        cuts.extend(walls.iter().map(|&k| opened(SKEWED.1[k], s, sec, 0.0).1));
+        // where the front blend comes back onto the slab
+        let (mut lo, mut hi) = (0.0, opened(SKEWED.1[0], s, sec, 0.0).1);
+        for _ in 0..80 {
+            let mid = f64::midpoint(lo, hi);
+            if out(mid)[0] > 1.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        cuts.push(lo);
+        cuts.sort_by(f64::total_cmp);
+        let n = 4000;
+        let mut want = 180_000.0;
+        for c in cuts.windows(2) {
+            let (a, h) = (c[0], c[1] - c[0]);
+            // in the square root of the depth: a round starts tangent to the top
+            let f = |i: i32| {
+                let t = f64::from(i) / f64::from(n);
+                2.0 * t * h * area(a + h * t * t)
+            };
+            let w = |i: i32| match i {
+                i if i == 0 || i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            want -= (0..=n).map(|i| w(i) * f(i)).sum::<f64>() / (3.0 * f64::from(n));
+        }
+        let edges: Vec<EdgeId> = walls.iter().map(|&k| edge(k)).collect();
+        let back: Vec<EdgeId> = edges.iter().rev().copied().collect();
+        for at in [
+            body.clone(),
+            relations::moved(&body, &relations::turned()).unwrap(),
+            relations::moved(&body, &relations::mirrored()).unwrap(),
+        ] {
+            for edges in [&edges, &back] {
+                let got = run(&at, edges.clone(), s, sec)
+                    .unwrap_or_else(|e| panic!("{walls:?} {s} {sec:?}: {e:?}"))
+                    .done
+                    .body;
+                sound(&got);
+                let v = measures(&got).0;
+                assert!(
+                    (v - want).abs() <= 1e-8 * want,
+                    "{walls:?} {s} {sec:?}: {v} against {want}"
+                );
+            }
+        }
+    }
+}
+
+/// At a corner of unequal walls the crossing of two rounds of unequal radii, or of a round and
+/// a chamfer, is in no plane: refused, in either order. Unequal radii at a turn are no longer
+/// refused for their sizes (row `PF933`: the pin mitres a turn whatever the radii), so the
+/// rounds stop at the walls written as NURBS, not proved planes along the corner.
+#[test]
+fn unlike_blends_at_an_uneven_corner_are_refused() {
+    let b = Basin::rim(1.0);
+    let body = lofted(b, [0.0; 4]);
+    let mm = Length::from_mm;
+    let round = |k: usize, r: f64| BlendAsk {
+        edges: vec![rim(&body, b, k)],
+        size: Size::Radius(mm(r)),
+        section: Section::Circle,
+    };
+    let chamfer = |k: usize, d: f64| BlendAsk {
+        edges: vec![rim(&body, b, k)],
+        size: Size::Chamfer(Chamfer::Equal(mm(d))),
+        section: Section::Chord,
+    };
+    for (asks, want) in [
+        ([round(0, 4.0), round(1, 3.0)], SetbackWhy::NotPlanar),
+        ([round(1, 3.0), round(0, 4.0)], SetbackWhy::NotPlanar),
+        ([round(0, 4.0), chamfer(1, 2.0)], SetbackWhy::Section),
+        ([chamfer(1, 2.0), round(0, 4.0)], SetbackWhy::Section),
+    ] {
+        let got = cx_run(|cx| blend(&body, &asks, cx)).map(|_| ());
+        let Err(InsertError::ViaSetback { why, .. }) = got else {
+            panic!("{got:?}");
+        };
+        assert_eq!(why, want);
+    }
 }

@@ -405,9 +405,11 @@ fn isolate(
     {
         events.rotate_left(i + 1);
     }
+    // A line against a plane: `g` is linear in `t` ([`classify`]).
+    let linear = matches!(c, Curve::Line(_)) && matches!(target.shape, Shape::Plane);
     let mut hits = Vec::new();
     for run in events.split(|e| !e.near) {
-        if let Some((t, contact)) = classify(run) {
+        if let Some((t, contact)) = classify(run, linear) {
             let point = c.point(t);
             if let Some(uv) = target.uv_near(point, se, tol) {
                 hits.push(CurveSurfaceHit::Point {
@@ -437,7 +439,16 @@ fn isolate(
 /// the one root as a crossing (the middle one, should rounding leave more), else a lone
 /// end as a crossing. One root is placed at the run's end of the curve if it holds one,
 /// a turn where that end is no farther off the surface than the turn.
-fn classify(run: &[Event]) -> Option<(f64, Contact)> {
+///
+/// The end is preferred because a curved `g` can bend away inside a run: an arc that starts
+/// a hair inside a plane's circle meets it at its start, and its root or turn a little on is
+/// an artefact of the bend. Where `linear` (a line against a plane), `g` is linear in `t`,
+/// so it cannot bend: its one root is the exact crossing, and the run is only the stretch
+/// where the line stays within the tolerance, `tol / sin(angle)` long either side of it. The
+/// end at the run's edge is then that far from the crossing, not a better place for it (a
+/// box edge turned 6e-6 rad from a face's plane crosses it 1.19 mm from its end, PF942),
+/// so the root stands. The end itself, within the tolerance, is the vertex tests' to place.
+fn classify(run: &[Event], linear: bool) -> Option<(f64, Contact)> {
     // The curve is within the tolerance over the whole run (its events are all near, and
     // between two `g` is monotone), so a run holding the curve's end may touch at that end:
     // an arc that starts on a plane a hair inside its circle touches it at its start, not
@@ -460,6 +471,7 @@ fn classify(run: &[Event]) -> Option<(f64, Contact)> {
             .iter()
             .find(|e| e.kind == Kind::End)
             .map(|e| (e.t, Contact::Crossing)),
+        1 if linear => roots.first().map(|e| (e.t, Contact::Crossing)),
         1 => end
             .or_else(|| roots.first().copied())
             .map(|e| (e.t, Contact::Crossing)),

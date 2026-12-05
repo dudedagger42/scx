@@ -870,6 +870,132 @@ pub fn parallelogram_point(corner: Point3, u: Vec3, v: Vec3, s: f64, t: f64) -> 
     corner + u * s + v * t
 }
 
+/// Not upstream: the opposite corner of an axis-aligned rectangle, from its anchor and cursor
+/// (the pin's, #22070). Width and height are full side lengths, including when the anchor is
+/// the centre (`centered`). A square uses the larger cursor extent, or the single supplied
+/// size; two supplied sizes take priority over `square`. A cursor coordinate equal to the
+/// anchor's chooses the positive direction. A rectangle that is not a square may have a
+/// collapsed extent while the cursor is still being placed. `None` for a number not finite, a
+/// size not positive, overflow or a collapsed square.
+#[must_use]
+pub fn rectangle_corner(
+    anchor: Point2,
+    cursor: Point2,
+    centered: bool,
+    square: bool,
+    width: Option<f64>,
+    height: Option<f64>,
+) -> Option<Point2> {
+    let (ax, ay, hx, hy) = (anchor.x, anchor.y, cursor.x, cursor.y);
+    if ![ax, ay, hx, hy].iter().all(|v| v.is_finite())
+        || !width
+            .into_iter()
+            .chain(height)
+            .all(|v| v.is_finite() && v > 0.0)
+    {
+        return None;
+    }
+    let (dx, dy) = (hx - ax, hy - ay);
+    if !(dx.is_finite() && dy.is_finite()) {
+        return None;
+    }
+    let scale = if centered { 0.5 } else { 1.0 };
+    let (mut x, mut y) = (
+        width.map_or_else(|| dx.abs(), |w| w * scale),
+        height.map_or_else(|| dy.abs(), |h| h * scale),
+    );
+    if square && !(width.is_some() && height.is_some()) {
+        let side = width.or(height).map_or_else(|| x.max(y), |s| s * scale);
+        (x, y) = (side, side);
+    }
+    let (cx, cy) = (
+        ax + if dx < 0.0 { -x } else { x },
+        ay + if dy < 0.0 { -y } else { y },
+    );
+    (cx.is_finite() && cy.is_finite() && (!square || (cx != ax && cy != ay)))
+        .then_some(Point2::new(cx, cy))
+}
+
+/// A three-point rectangle's base `b - a`, cursor offset `h - a`, the base's unit left
+/// normal, its length and the cursor's signed height along that normal.
+struct RectangleFrame {
+    edge: Vec2,
+    cursor: Vec2,
+    normal: Vec2,
+    length: f64,
+    height: f64,
+}
+
+fn rectangle_frame(a: Point2, b: Point2, h: Point2) -> Option<RectangleFrame> {
+    if ![a, b, h].iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let (edge, cursor) = (b - a, h - a);
+    let length = crate::fmath::hypot(edge.x, edge.y);
+    if !(length.is_finite() && length > 0.0 && cursor.x.is_finite() && cursor.y.is_finite()) {
+        return None;
+    }
+    let normal = Vec2::new(-edge.y / length, edge.x / length);
+    let height = normal.x * cursor.x + normal.y * cursor.y;
+    height.is_finite().then_some(RectangleFrame {
+        edge,
+        cursor,
+        normal,
+        length,
+        height,
+    })
+}
+
+/// Not upstream: a three-point rectangle's base length and the cursor's signed height square
+/// to it (the pin's, #22070). A cursor on the base has zero height. Callers compare these
+/// lengths with their own minimum sizes. `None` for a zero base, a number not finite or
+/// overflowing arithmetic.
+#[must_use]
+pub fn rectangle_three_point_dimensions(a: Point2, b: Point2, h: Point2) -> Option<(f64, f64)> {
+    rectangle_frame(a, b, h).map(|frame| (frame.length, frame.height))
+}
+
+/// Not upstream: the rectangle on the edge from `a` to `b`, with the cursor `h` choosing its
+/// height square to the edge (the pin's, #22070). A square keeps the edge and uses its quarter
+/// turn as the other side; otherwise the height is the cursor's projection onto the edge's
+/// unit normal. The cursor chooses the side of the edge; a cursor on the edge chooses its
+/// left for a square. Which side is decided by the exact sign of the edge and cursor's cross
+/// product ([`Expansion`](crate::expansion::Expansion)), so normalising the edge cannot flip
+/// the square at a collinear cursor, and products need not fit in a double. Returns the
+/// corners `[a, b, far_from_b, far_from_a]`; `None` for geometry not finite, overflowing or
+/// collapsed. No unit-dependent tolerance is imposed here.
+#[must_use]
+pub fn rectangle_three_point(a: Point2, b: Point2, h: Point2, square: bool) -> Option<[Point2; 4]> {
+    use crate::expansion::Expansion;
+    let RectangleFrame {
+        edge,
+        cursor,
+        normal,
+        height,
+        ..
+    } = rectangle_frame(a, b, h)?;
+    // For a square the unnormalised quarter turn is exact when the base coordinates are.
+    let off = if square {
+        let cross = Expansion::of(edge.x)
+            .mul(&Expansion::of(cursor.y))
+            .sub(&Expansion::of(edge.y).mul(&Expansion::of(cursor.x)));
+        let sign = if cross.sign() < 0 { -1.0 } else { 1.0 };
+        Vec2::new(-edge.y * sign, edge.x * sign)
+    } else {
+        if height == 0.0 {
+            return None;
+        }
+        Vec2::new(normal.x * height, normal.y * height)
+    };
+    let (far_b, far_a) = (b + off, a + off);
+    let corners = [a, b, far_b, far_a];
+    (corners.iter().all(|p| p.x.is_finite() && p.y.is_finite())
+        && far_b != b
+        && far_a != a
+        && far_b != far_a)
+        .then_some(corners)
+}
+
 /// Why [`box_extent_along`], [`axis_along_own_axes`] and [`plane_offset_square_to`] refuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AxisRefusal {
@@ -2301,6 +2427,133 @@ fn step_down(x: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    fn q(x: f64, y: f64) -> Point2 {
+        Point2::new(x, y)
+    }
+
+    #[test]
+    fn square_rectangle_corners_keep_the_cursor_quadrant_and_the_larger_extent() {
+        for (cursor, corner) in [
+            (q(4.0, 2.0), q(4.0, 4.0)),
+            (q(-4.0, 2.0), q(-4.0, 4.0)),
+            (q(-4.0, -2.0), q(-4.0, -4.0)),
+            (q(4.0, -2.0), q(4.0, -4.0)),
+            (q(0.0, -2.0), q(2.0, -2.0)),
+        ] {
+            assert_eq!(
+                rectangle_corner(Point2::ORIGIN, cursor, false, true, None, None),
+                Some(corner)
+            );
+        }
+        assert_eq!(
+            rectangle_corner(q(10.0, 20.0), q(14.0, 22.0), false, false, None, None),
+            Some(q(14.0, 22.0))
+        );
+    }
+
+    #[test]
+    fn one_typed_side_defines_the_square_and_two_sizes_take_priority() {
+        let o = Point2::ORIGIN;
+        let (a, h) = (q(10.0, 20.0), q(14.0, 18.0));
+        assert_eq!(
+            rectangle_corner(o, q(20.0, 0.0), false, false, Some(10.0), None),
+            Some(q(10.0, 0.0))
+        );
+        assert_eq!(
+            rectangle_corner(o, q(20.0, 0.0), true, false, Some(10.0), None),
+            Some(q(5.0, 0.0))
+        );
+        assert_eq!(
+            rectangle_corner(o, q(0.0, 20.0), false, false, None, Some(10.0)),
+            Some(q(0.0, 10.0))
+        );
+        assert_eq!(
+            rectangle_corner(a, h, false, true, Some(6.0), None),
+            Some(q(16.0, 14.0))
+        );
+        assert_eq!(
+            rectangle_corner(a, h, true, true, None, Some(6.0)),
+            Some(q(13.0, 17.0))
+        );
+        assert_eq!(
+            rectangle_corner(a, h, false, true, Some(6.0), Some(8.0)),
+            Some(q(16.0, 12.0))
+        );
+        assert_eq!(
+            rectangle_corner(a, h, true, true, Some(6.0), Some(8.0)),
+            Some(q(13.0, 16.0))
+        );
+    }
+
+    #[test]
+    fn three_point_squares_keep_the_base_and_choose_the_cursors_side() {
+        // A (3,4) base has length 5; its left quarter turn is (-4,3), also length 5.
+        let (a, b) = (Point2::ORIGIN, q(3.0, 4.0));
+        let left = Some([a, b, q(-1.0, 7.0), q(-4.0, 3.0)]);
+        assert_eq!(rectangle_three_point(a, b, q(-8.0, 6.0), true), left);
+        assert_eq!(
+            rectangle_three_point(a, b, q(8.0, -6.0), true),
+            Some([a, b, q(7.0, 1.0), q(4.0, -3.0)])
+        );
+        assert_eq!(rectangle_three_point(a, b, a, true), left);
+        assert_eq!(rectangle_three_point(a, b, b, true), left);
+        // The cursor is 10 from a horizontal base; its along-edge component is discarded.
+        assert_eq!(
+            rectangle_three_point(q(2.0, 3.0), q(7.0, 3.0), q(20.0, -7.0), false),
+            Some([q(2.0, 3.0), q(7.0, 3.0), q(7.0, -7.0), q(2.0, -7.0)])
+        );
+    }
+
+    #[test]
+    fn three_point_squares_keep_the_cursors_side_across_product_ranges() {
+        let (o, one) = (Point2::ORIGIN, q(1.0, 1.0));
+        // (1,1) crossed with (tiny,1) is positive: the left quarter turn is (-1,1).
+        for tiny in [1e-300, f64::from_bits(1)] {
+            assert_eq!(
+                rectangle_three_point(o, one, q(tiny, 1.0), true),
+                Some([o, one, q(0.0, 2.0), q(-1.0, 1.0)])
+            );
+            assert_eq!(
+                rectangle_three_point(o, one, q(1.0, tiny), true),
+                Some([o, one, q(2.0, 0.0), q(1.0, -1.0)])
+            );
+        }
+        // The cross product overflows, but the square's represented corners stay finite.
+        assert_eq!(
+            rectangle_three_point(o, q(1e150, 1e150), q(1e200, 0.0), true),
+            Some([o, q(1e150, 1e150), q(2e150, 0.0), q(1e150, -1e150)])
+        );
+        // The products round to the same double, but (1+e)(1-e)-1 is exactly -e^2.
+        let e = f64::EPSILON;
+        assert_eq!(
+            rectangle_three_point(o, q(1.0 + e, 1.0), q(1.0, 1.0 - e), true),
+            Some([o, q(1.0 + e, 1.0), q(2.0 + e, -e), q(1.0, -1.0 - e)])
+        );
+    }
+
+    #[test]
+    fn three_point_rectangle_dimensions_keep_the_signed_cursor_height() {
+        let o = Point2::ORIGIN;
+        // The 3-4-5 base has unit left normal (-4/5,3/5): dot((-4/5,3/5),(-8,6))=10.
+        assert_eq!(
+            rectangle_three_point_dimensions(o, q(3.0, 4.0), q(-8.0, 6.0)),
+            Some((5.0, 10.0))
+        );
+        assert_eq!(
+            rectangle_three_point_dimensions(o, q(3.0, 4.0), q(8.0, -6.0)),
+            Some((5.0, -10.0))
+        );
+        assert_eq!(
+            rectangle_three_point_dimensions(o, q(5.0, 0.0), q(3.0, 0.0)),
+            Some((5.0, 0.0))
+        );
+        assert_eq!(rectangle_three_point_dimensions(o, o, q(3.0, 0.0)), None);
+        assert_eq!(
+            rectangle_three_point_dimensions(o, q(5.0, 0.0), q(f64::NAN, 0.0)),
+            None
+        );
+    }
+
     #[test]
     fn det3_is_the_integer_determinant() {
         // Small integer entries: every product and sum is exact, so `det3` must equal the

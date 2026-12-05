@@ -7,8 +7,8 @@
 //! edge), each body passes the check as a solid, and a repeat run gives the same record
 //! bytes.
 //!
-//! A corner the cap does not take is refused by name with its row: a chamfer's cap and an end
-//! that runs out stay `BL10`'s.
+//! A chamfer ends on the same cap, its section's line the rib (row `PF939`). An end that runs
+//! out stays `BL10`'s.
 
 #![allow(
     clippy::unwrap_used,
@@ -20,10 +20,10 @@
 use core::f64::consts::FRAC_PI_4;
 
 use scx_blend::{
-    BlendAsk, Blended, CornerEvent, CornerKind, CornerRoute, EndKind, InsertError, Size, blend,
-    classify, plan,
+    BlendAsk, Blended, Chamfer, CornerEvent, CornerKind, CornerRoute, EdgeLaw, EndKind,
+    InsertError, Size, blend, classify, plan,
 };
-use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
+use scx_brep::op::{Cx, NoTrace, Scratch, Settings, sampled_warnings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape};
 use scx_check::{Class, Contacts, Scope};
 use scx_mass::{RelAccuracy, volume};
@@ -33,8 +33,9 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::Surface;
-use scx_surface::blend::Section;
+use scx_surface::blend::{LawRound, Measure, Section};
 use scx_testkit::bodies::made::{self, Region, Segment, Span};
+use scx_testkit::relations::{self as rel, Map};
 
 fn mm(x: f64) -> Length {
     Length::from_mm(x)
@@ -197,9 +198,12 @@ fn a_round_on_the_middle_of_a_split_edge_is_capped_at_both_ends() {
     }
 }
 
+/// A chamfer was refused here under row `BL10`, whose cap was built and tested for rounds only.
+/// The cap needs nothing of the arc: the section at the vertex lies in the plane square to the
+/// edge whatever its shape, a chamfer's as a line. The pin builds both (9/20/13).
 #[test]
-fn a_smooth_end_routes_to_the_cap_and_a_chamfer_s_stays_bl10_s() {
-    let body = prism(
+fn a_smooth_end_routes_to_the_cap_for_a_round_and_a_chamfer() {
+    let split = prism(
         &[
             [0.0, 0.0],
             [6.0, 0.0],
@@ -209,35 +213,134 @@ fn a_smooth_end_routes_to_the_cap_and_a_chamfer_s_stays_bl10_s() {
         ],
         10.0,
     );
-    let part = edge_at(&body, p(3.0, 0.0, 10.0));
-    for (section, built) in [(Section::Circle, true), (Section::Chord, false)] {
-        let asks = [ask(vec![part], 1.0, section)];
-        let pl = plan(
-            &body,
-            &asks,
-            Document::default().resolution().approx(),
-            &mut Budget::unlimited(),
-            &Stop::new(),
-        )
-        .unwrap();
-        let c = pl
-            .corners()
-            .iter()
-            .find(|c| matches!(c.kind(), CornerKind::End(EndKind::AtSmooth { .. })))
+    for m in [Map::IDENTITY, rel::mirrored(), rel::turned()] {
+        let body = rel::moved(&split, &m).unwrap();
+        let part = edge_at(&body, m.point(p(3.0, 0.0, 10.0)));
+        for (kind, r) in [Section::Circle, Section::Chord]
+            .into_iter()
+            .flat_map(|k| [0.5, 1.0, 2.0].map(|r| (k, r)))
+        {
+            let asks = [ask(vec![part], r, kind)];
+            let pl = plan(
+                &body,
+                &asks,
+                Document::default().resolution().approx(),
+                &mut Budget::unlimited(),
+                &Stop::new(),
+            )
             .unwrap();
-        let route = classify(&body, &pl, &asks, c, &scx_blend::BlendOptions::default());
-        if built {
+            let c = pl
+                .corners()
+                .iter()
+                .find(|c| matches!(c.kind(), CornerKind::End(EndKind::AtSmooth { .. })))
+                .unwrap();
+            let route = classify(&body, &pl, &asks, c, &scx_blend::BlendOptions::default());
             assert!(matches!(
                 route,
                 CornerRoute::Built(CornerEvent::End(EndKind::AtSmooth { .. }))
             ));
-        } else {
-            assert!(matches!(
-                route,
-                CornerRoute::Unsupported { row: "BL10", .. }
-            ));
-            let err = run(&body, &asks).unwrap_err();
-            assert_eq!(err.row(), Some("BL10"), "{err:?}");
+            let out = twice(&body, &asks);
+            let area = match kind {
+                Section::Circle => section(r),
+                _ => 0.5 * r * r,
+            };
+            close(vol(&out), 1000.0 - area * 6.0);
+            assert!(sampled_warnings(&out).is_empty());
+            let counts = (
+                out.faces().count(),
+                out.edges().count(),
+                out.vertices().count(),
+            );
+            assert_eq!(counts, (9, 20, 13), "{} {kind:?} {r}", m.name);
+        }
+    }
+}
+
+/// The two outer parts of an edge split in three, chamfered in either order: a cap each.
+#[test]
+fn two_parts_of_a_split_edge_are_chamfered_in_either_order() {
+    let split = prism(
+        &[
+            [0.0, 0.0],
+            [3.0, 0.0],
+            [7.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ],
+        10.0,
+    );
+    for m in [Map::IDENTITY, rel::mirrored(), rel::turned()] {
+        let body = rel::moved(&split, &m).unwrap();
+        let [a, b] = [1.5, 8.5].map(|x| edge_at(&body, m.point(p(x, 0.0, 10.0))));
+        for order in [vec![a, b], vec![b, a]] {
+            let out = twice(&body, &[ask(order, 1.0, Section::Chord)]);
+            close(vol(&out), 1000.0 - 0.5 * 6.0);
+        }
+    }
+}
+
+/// The cap takes every section and size along the part ending at the split: a law from either
+/// end, a chamfer of two distances either way round and a chord width, each against its closed
+/// form. The section's area integrated along the part: `d` running from 1 to 2 over its 6
+/// gives `d²` a mean of 7/3.
+#[test]
+fn a_cap_ends_laws_distances_and_widths() {
+    let split = prism(
+        &[
+            [0.0, 0.0],
+            [6.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+        ],
+        10.0,
+    );
+    let mean = 7.0 / 3.0;
+    for m in [Map::IDENTITY, rel::mirrored(), rel::turned()] {
+        let body = rel::moved(&split, &m).unwrap();
+        let part = edge_at(&body, m.point(p(3.0, 0.0, 10.0)));
+        let edge = body.edge(part).unwrap();
+        let faces: Vec<_> = edge.fins().map(|f| f.face).collect();
+        let law = |from| {
+            let law = EdgeLaw::new(
+                Measure::Radius,
+                LawRound::CrossSection,
+                &[mm(1.0), mm(2.0)],
+                from,
+            );
+            Size::law(law.unwrap())
+        };
+        let mut sizes = vec![];
+        for from in [edge.start().id(), edge.end().id()] {
+            sizes.push((law(from), Section::Circle, (1.0 - FRAC_PI_4) * mean * 6.0));
+            sizes.push((law(from), Section::Chord, 0.5 * mean * 6.0));
+        }
+        for &along in &faces {
+            let (first, second) = (mm(1.0), mm(2.0));
+            let size = Size::Chamfer(Chamfer::Distances {
+                first,
+                second,
+                along,
+            });
+            sizes.push((size, Section::Chord, 6.0));
+        }
+        let width = Size::ChordWidth(mm(1.0));
+        sizes.push((
+            width.clone(),
+            Section::Circle,
+            section(0.5_f64.sqrt()) * 6.0,
+        ));
+        sizes.push((width, Section::Chord, 0.25 * 6.0));
+        for (size, section, off) in sizes {
+            let asks = [BlendAsk {
+                edges: vec![part],
+                size,
+                section,
+            }];
+            let out = twice(&body, &asks);
+            close(vol(&out), 1000.0 - off);
+            assert!(sampled_warnings(&out).is_empty());
         }
     }
 }

@@ -364,6 +364,56 @@ pub fn pcurve_of(
     pcurve_standing(curve, surface, over, res).map(|(pc, _)| pc)
 }
 
+/// The exact pcurve over `over` of a circle that is the iso curve of the NURBS `surface`
+/// through `at`, as [`pcurve_of`]'s of one at a side of the domain: the caller has a point of
+/// the circle's, and no other is sought. `None` where the circle is no such iso curve within
+/// `res.approx()`, and for another curve or surface.
+///
+/// The iso may run over several quadratic spans (row `PF995`: a round's B-spline image over a
+/// face box a fitted end curve widens by a sliver past the quarter, a sliver span at each
+/// side): the span of the iso that holds `at` is read as the one arc, and the circle's
+/// interval must lie on that span's arc.
+#[must_use]
+pub fn pcurve_through(
+    curve: &Curve,
+    surface: &Surface,
+    at: Point2,
+    over: Extent1d,
+    res: Resolution,
+) -> Option<Curve2> {
+    let (Curve::Circle(c), Surface::Nurbs(s)) = (curve, surface) else {
+        return None;
+    };
+    let tol = res.approx().mm();
+    let ts = samples(over);
+    let points = ts.map(|t| curve.point(t));
+    [(ParamAxis::U, at.x, at.y), (ParamAxis::V, at.y, at.x)]
+        .into_iter()
+        .filter(|&(axis, _, _)| s.knot_vector(other(axis)).degree() == 2)
+        .find_map(|(axis, f, along)| {
+            let iso = span_at(&s.iso(axis, f).ok()?, along)?;
+            let (&[p0, p1, p2], &[w0, w1, w2]) = (iso.points(), iso.weights()?) else {
+                return None;
+            };
+            let net = (&[p0, p1, p2], &[w0, w1, w2]);
+            let pc = arc_pcurve(c, net, iso.knot_vector(), (axis, f), over, tol)?;
+            lifted(&pc, curve, surface, &ts, &points, tol).ok()?;
+            Some(pc)
+        })
+}
+
+/// The span of `iso` that holds the parameter `at`, on the same parameter
+/// ([`NurbsCurve::trimmed`] to its breakpoints, which inserts nothing where they are full
+/// knots): the last span for `at` at or past the domain's end, the first before its start.
+fn span_at(iso: &NurbsCurve<3>, at: f64) -> Option<NurbsCurve<3>> {
+    let breaks: Vec<f64> = iso.knot_vector().breakpoints().map(|(k, _)| k).collect();
+    let i = breaks
+        .partition_point(|&k| k <= at)
+        .clamp(1, breaks.len().checked_sub(1)?);
+    let (&lo, &hi) = (breaks.get(i - 1)?, breaks.get(i)?);
+    iso.trimmed(Extent1d::new(lo, hi)?).ok()
+}
+
 /// How a pcurve [`pcurve_standing`] gives stands to its curve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Standing {
@@ -458,6 +508,52 @@ fn lifted(
     } else {
         Standing::Near
     })
+}
+
+/// Whether `pc` is `curve`'s own projection onto `plane`, bit for bit as [`pcurve_of`] makes it.
+#[must_use]
+pub fn is_projection(curve: &Curve, pc: &Curve2, plane: &Plane) -> bool {
+    on_plane(curve, plane).as_ref() == Some(pc)
+}
+
+/// How far a spline `curve` stands from `pc`'s image on `plane` over `over`, at most, where
+/// `pc` is the curve's own projection as [`pcurve_of`] makes it; `None` for any other pcurve,
+/// or a curve that is no spline with positive weights. The gap is then the curve's height
+/// over the plane, and each span lies in the hull of its own control points.
+#[must_use]
+pub fn spline_off_plane(
+    curve: &Curve,
+    pc: &Curve2,
+    plane: &Plane,
+    over: Extent1d,
+) -> Option<Length> {
+    let Curve::Nurbs(c) = curve else {
+        return None;
+    };
+    if !is_projection(curve, pc, plane) || c.weights().is_some_and(|w| !w.iter().all(|w| *w > 0.0))
+    {
+        return None;
+    }
+    let (o, z) = (plane.frame().origin(), *plane.frame().z());
+    let (knots, p) = (c.knots(), c.degree());
+    let (mut far, mut size) = (0.0_f64, o.x.abs().max(o.y.abs()).max(o.z.abs()));
+    let mut seen = false;
+    for (k, w) in knots.windows(2).enumerate() {
+        let &[a, b] = w else {
+            continue;
+        };
+        if !(a < b && b > over.min() && a < over.max()) {
+            continue;
+        }
+        for q in c.points().get(k.checked_sub(p)?..=k)? {
+            seen = true;
+            far = far.max((Point3::new(q[0], q[1], q[2]) - o).dot(z).abs());
+            size = q.iter().fold(size, |m, x| m.max(x.abs()));
+        }
+    }
+    // The height's own rounding and that of the plane's axes.
+    let upper = far + gamma(64) * size;
+    (seen && upper.is_finite()).then(|| Length::from_mm(upper))
 }
 
 /// How a pcurve its caller already holds stands to `curve` over `over`, by the samples
@@ -815,15 +911,9 @@ fn conic_iso(
     over: Extent1d,
     tol: f64,
 ) -> Option<Curve2> {
-    // The directions the iso runs along (the other's parameter is fixed): one rational
-    // quadratic span, three control points.
-    let runs = |axis: ParamAxis| {
-        let kv = surface.knot_vector(other(axis));
-        kv.degree() == 2 && kv.point_count() == 3
-    };
     let axes: Vec<ParamAxis> = [ParamAxis::U, ParamAxis::V]
         .into_iter()
-        .filter(|&a| runs(a))
+        .filter(|&a| one_arc(surface, a))
         .collect();
     if axes.is_empty() {
         return None;
@@ -862,11 +952,18 @@ fn conic_iso(
     }
     // Only a side of the domain, where the iso is a row of the net: an inner iso would
     // need the inversion of a point, which every circle on every other quadratic net would
-    // pay to be refused.
+    // pay to be refused; [`pcurve_through`] takes one from a caller who has it.
     None
 }
 
-/// [`conic_iso`] for the side iso curve of the control row `(points, weights)` on the knots
+/// Whether the iso curves at a fixed parameter along `axis` are one rational quadratic span
+/// each, of three control points.
+fn one_arc(surface: &NurbsSurface<3>, axis: ParamAxis) -> bool {
+    let kv = surface.knot_vector(other(axis));
+    kv.degree() == 2 && kv.point_count() == 3
+}
+
+/// [`conic_iso`] for the iso curve of the control row `(points, weights)` on the knots
 /// `kv`, at `f` along `axis`.
 fn arc_pcurve(
     circle: &Circle,

@@ -6,7 +6,7 @@
 //! that would tear a blend refused by name; and the refusals of the call.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
-mod common;
+use crate::common;
 
 use core::f64::consts::PI;
 use scx_brep::op::PlainCx;
@@ -17,7 +17,7 @@ use scx_brep::{Brep, FaceId};
 use scx_check::Class;
 use scx_local::{
     LocalCause, LocalError, LocalRefusal, Motion, MoveRefusal, MoveUnsupported, Moved,
-    ReplaceRefusal, ReplaceUnsupported, move_faces, remove_faces, replace_faces,
+    ReplaceRefusal, move_faces, remove_faces, replace_faces,
 };
 use scx_make::Span;
 use scx_mass::{RelAccuracy, volume};
@@ -459,11 +459,22 @@ fn a_sheet_has_no_outward_normal_to_offset_along() {
         refused(mv(&sheet.done.body, &[side], Motion::Offset(mm(1.0)))),
         MoveRefusal::NoMaterialSide { face: side }
     );
-    // A rigid move needs no side; the open edge is the core's (LO3) to refuse.
-    assert!(matches!(
-        mv(&sheet.done.body, &[side], t(0.0, -1.0, 0.0)).unwrap_err(),
-        LocalError::Unsupported(LocalCause::Replace(ReplaceUnsupported::NonManifold { .. }))
-    ));
+    // A rigid move needs no side: the side's open edge is carried with it, and its
+    // neighbours' open edges run on to it. The open box is one deeper: its bottom and the
+    // two sides beside the moved one grow by a tenth, so the area grows by 30.
+    let done = mv(&sheet.done.body, &[side], t(0.0, -1.0, 0.0)).unwrap();
+    let area = scx_mass::area(
+        &done.body,
+        RelAccuracy::new(1e-12).unwrap(),
+        &mut scx_brep::op::Scratch::new(),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap()
+    .value;
+    close(area, 530.0);
+    let low = done.body.vertices().filter(|v| v.point().y == -1.0).count();
+    assert_eq!(low, 4);
 }
 
 #[test]

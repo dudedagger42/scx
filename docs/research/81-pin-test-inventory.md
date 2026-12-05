@@ -6335,6 +6335,7 @@ All `sc-tests` after: G 237 (338 before), P 205, C-truth 69, D 333, N 1459.
    0.6 up (the pin's carved top, which its chord-length skin overshot by 0.24) are lofted by `scx_make::loft`; the first wall,
    at (u, v) = (0, 0.025), is at height -3.7e-3, below the first plane by 0.037% of the height. The pin's fix (parameters from
    the planes' distances where the control points leave the slab) has no counterpart.
+   (2026-12-04: built as the pin does it, `scx_make::loft::slab`; 88 PF949.)
 3. **A Boolean union of that loft with a slab under its first section is refused** (`::a_loft_united_with_a_slab_under_its_first_section_sums_their_volumes`,
    `#[ignore]`d): `Unsupported(SsiPair { Plane, Nurbs, Unresolved at z = 2.1 })`; possibly bug 2's overshoot (the wall crosses the
    slab's top plane), not separated.
@@ -7250,6 +7251,7 @@ to 1e-12.
   - Fix: sections on parallel planes (normals within a sine of 1e-12) that rise in order are skinned at their heights
     over the whole rise (`loft::build::heights`). The data is then linear, the interpolant reproduces it exactly, and
     each wall's height is linear in `v` between the end planes. Other lofts keep chord length.
+  - Since PF949 the heights are used only where the chord-length skin leaves the slab (88 "PF949 as built").
   - `a_loft_through_parallel_sections_stays_between_its_end_planes` is un-ignored, with the same bytes twice. All 55
     loft, pair, rails and tp_kernel_d tests of scx-make pass.
 - (b) The union's `Unsupported(SsiPair Plane/Nurbs Unresolved)` was (a): the slab's top plane cut the dipping wall
@@ -7291,6 +7293,8 @@ to 1e-12.
     per section against chords over every column).
   - Against: it changes the shape of every parallel-section loft from the pin's chord-length skin. Square ends add a
     normal derivative that the linear data does not match, so a square-ended loft is not covered by the proof.
+  - **Wrong, replaced by PF949 (12-04).** It gave wrong solids: a waist near its first section went through its own axis.
+    The heights are now taken only where the chord-length skin leaves the slab, and reach out less (88 "PF949 as built").
 
 **Work counts** (throwaway print counters, not committed; scx-boolean `ops_cases`, `tp_kernel_contact` and the `tangent`,
 `nonmanifold` and `contact` unit tests; before = this branch's tests on the old trace):

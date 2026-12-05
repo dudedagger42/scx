@@ -22,14 +22,20 @@
 //!
 //! The new points are rounded once per de Boor level, as any evaluation is; the arguments
 //! lie past the span, so each level extrapolates and the rounding grows with the length of
-//! the extension against the end span's knots. Nothing here bounds it: a caller that needs
-//! the extension within a distance of the end piece measures it.
+//! the extension against the end span's knots. [`CompatibleCurves::extended_bounded`] carries
+//! a running bound of it: at a level whose coefficients are `alpha` and `1 - alpha` (computed
+//! as `a` and `b`), each input coordinate's error is multiplied by at most `A = |a| + |b|`, and
+//! the level adds the rounding of `alpha`, of `1 - alpha` and of the combination,
+//! `gamma_12 (A + 1)` of the level's largest input coordinate, the bound itself rounded up by
+//! `gamma_4` a level. The bound is in the coordinates as stored (homogeneous on a rational
+//! curve, its weights counted as coordinates).
 //!
 //! At the pin, the Natural mode of `Surface::extended_by_distance` (`surface/extend.rs`) keeps
 //! the source's net and knots bit for bit and appends spans after the end knot at
-//! multiplicity `p`, as here; its distance solve and its Tangent, Curvature and Ruled modes
-//! are not ported.
+//! multiplicity `p`, as here. Its Tangent, Curvature and Ruled modes are
+//! `scx_nurbs_surface::SideRows`; its distance solve is not here.
 
+use scx_num::certified::gamma;
 use scx_num::extent1d::Extent1d;
 
 use crate::curve::split_weights;
@@ -74,14 +80,17 @@ impl<'a> Continuation<'a> {
         KnotVector::new(p, knots)
     }
 
-    /// The continued polygon: `span + 1 + p` points.
-    fn polygon<P: Control>(&self, old: &[P]) -> Option<Vec<P>> {
+    /// The continued polygon (`span + 1 + p` points) and a bound on how far each of its
+    /// coordinates is from the exact continuation's of a polygon whose coordinates are each
+    /// within `err` of `old`'s (module docs).
+    fn polygon<P: Control>(&self, old: &[P], err: f64) -> Option<(Vec<P>, f64)> {
         let (p, k) = (self.degree, self.span);
         let base = old.get(k.checked_sub(p)?..=k)?;
         let mut out = Vec::with_capacity(k + 1 + p);
         out.extend_from_slice(old.get(..=k - p)?);
         let mut args = Vec::with_capacity(p);
         let mut scratch = Vec::with_capacity(p + 1);
+        let mut bound = err;
         // The points whose window `U[i+1..=i+p]` reaches past `span`: kept where the old
         // window past `span` is `high` already (clamped end knots), else the blossom.
         for i in k - p + 1..=k {
@@ -92,35 +101,52 @@ impl<'a> Continuation<'a> {
                 args.clear();
                 args.extend_from_slice(self.knots.get(i + 1..=k)?);
                 args.extend(core::iter::repeat_n(self.high, i + p - k));
-                out.push(self.blossom(base, &args, &mut scratch)?);
+                let (x, e) = self.blossom(base, &args, err, &mut scratch)?;
+                out.push(x);
+                bound = bound.max(e);
             }
         }
         for j in 1..=p {
             args.clear();
             args.extend(core::iter::repeat_n(self.high, p - j));
             args.extend(core::iter::repeat_n(self.end, j));
-            out.push(self.blossom(base, &args, &mut scratch)?);
+            let (x, e) = self.blossom(base, &args, err, &mut scratch)?;
+            out.push(x);
+            bound = bound.max(e);
         }
-        Some(out)
+        Some((out, bound))
     }
 
     /// The blossom of the last span's polynomial at `args` (`p` values): de Boor's
-    /// recurrence on `base = P[span-p..=span]` with argument `args[r - 1]` at level `r`.
-    fn blossom<P: Control>(&self, base: &[P], args: &[f64], d: &mut Vec<P>) -> Option<P> {
+    /// recurrence on `base = P[span-p..=span]` with argument `args[r - 1]` at level `r`; and
+    /// the running bound of its coordinates' error from `err` on `base`'s (module docs).
+    fn blossom<P: Control>(
+        &self,
+        base: &[P],
+        args: &[f64],
+        err: f64,
+        d: &mut Vec<P>,
+    ) -> Option<(P, f64)> {
         let (p, k, u) = (self.degree, self.span, self.knots);
         d.clear();
         d.extend_from_slice(base);
+        let mut e = err;
         for (r, &t) in (1..=p).zip(args) {
+            let size = d.get(r - 1..)?.iter().fold(0.0_f64, |m, x| m.max(x.size()));
+            let mut gain = 0.0_f64;
             for j in (r..=p).rev() {
                 let i = k - p + j;
                 let (lo, hi) = (*u.get(i)?, *u.get(i + p + 1 - r)?);
                 // `hi >= U[span + 1] > U[span] >= lo`: the span's own knots bracket it.
                 let alpha = (t - lo) / (hi - lo);
+                gain = gain.max(alpha.abs() + (1.0 - alpha).abs());
                 let (a, b) = (*d.get(j)?, *d.get(j - 1)?);
                 *d.get_mut(j)? = P::affine(alpha, a, b);
             }
+            let grown = gain * (1.0 + gamma(4));
+            e = (grown * e + gamma(12) * (grown + 1.0) * size) * (1.0 + gamma(4));
         }
-        d.get(p).copied()
+        Some((*d.get(p)?, e))
     }
 }
 
@@ -183,14 +209,18 @@ impl<const D: usize> NurbsCurve<D> {
         let plan = Continuation::new(self.knot_vector(), end);
         let knots = plan.knots()?;
         match self.weights().zip(self.weighted_points()) {
-            None => Self::new(knots, plan.polygon(self.points()).ok_or(SHORT)?, None),
+            None => Self::new(
+                knots,
+                plan.polygon(self.points(), 0.0).ok_or(SHORT)?.0,
+                None,
+            ),
             Some((w, wp)) => {
                 let h: Vec<Weighted<D>> = wp
                     .iter()
                     .zip(w)
                     .map(|(&point, &weight)| Weighted { point, weight })
                     .collect();
-                let points = plan.polygon(&h).ok_or(SHORT)?;
+                let (points, _) = plan.polygon(&h, 0.0).ok_or(SHORT)?;
                 check_positive(&points, points.len())?;
                 let (weighted, weights) = split_weights(points);
                 Self::from_homogeneous(knots, weighted, weights)
@@ -204,57 +234,76 @@ impl<const D: usize> CompatibleCurves<D> {
     /// each, bit for bit, with the same conditions and errors (a weight's index is within its
     /// curve).
     pub fn extended(&self, to: Extent1d) -> Result<Self> {
-        let (high, low) = ends(self.knot_vector().domain(), to);
-        let mut curves = match high {
-            Some(e) => self.continued(e)?,
-            None => self.clone(),
-        };
-        if let Some(e) = low {
-            curves = curves.reversed().continued(e)?.reversed();
-        }
-        Ok(curves)
+        Ok(self.extended_bounded(to, 0.0)?.0)
     }
 
-    /// Every curve continued past the high end to `end`.
-    fn continued(&self, end: f64) -> Result<Self> {
+    /// [`Self::extended`], and a certified bound on how far each control coordinate of the
+    /// result (homogeneous on rational curves, the weights counted) is from the exact
+    /// continuation's of curves whose coordinates are each within `err` of these (module
+    /// docs): `err` where nothing is continued.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::extended`].
+    pub fn extended_bounded(&self, to: Extent1d, err: f64) -> Result<(Self, f64)> {
+        let (high, low) = ends(self.knot_vector().domain(), to);
+        let (mut curves, mut bound) = match high {
+            Some(e) => self.continued(e, err)?,
+            None => (self.clone(), err),
+        };
+        if let Some(e) = low {
+            let (c, b) = curves.reversed().continued(e, bound)?;
+            (curves, bound) = (c.reversed(), b);
+        }
+        Ok((curves, bound))
+    }
+
+    /// Every curve continued past the high end to `end`, with the bound from `err`.
+    fn continued(&self, end: f64, err: f64) -> Result<(Self, f64)> {
         let plan = Continuation::new(self.knot_vector(), end);
         let knots = plan.knots()?;
         let n = self.knot_vector().point_count();
         let m = knots.point_count();
         match self.weights().zip(self.weighted_points()) {
-            None => Self::new(
-                knots,
-                self.count(),
-                continue_each(&plan, self.points(), n, m)?,
-                None,
-            ),
+            None => {
+                let (points, bound) = continue_each(&plan, self.points(), n, m, err)?;
+                Ok((Self::new(knots, self.count(), points, None)?, bound))
+            }
             Some((w, wp)) => {
                 let h: Vec<Weighted<D>> = wp
                     .iter()
                     .zip(w)
                     .map(|(&point, &weight)| Weighted { point, weight })
                     .collect();
-                let points = continue_each(&plan, &h, n, m)?;
+                let (points, bound) = continue_each(&plan, &h, n, m, err)?;
                 check_positive(&points, m)?;
                 let (weighted, weights) = split_weights(points);
-                Self::from_homogeneous(knots, self.count(), weighted, weights)
+                Ok((
+                    Self::from_homogeneous(knots, self.count(), weighted, weights)?,
+                    bound,
+                ))
             }
         }
     }
 }
 
-/// The continuation of each run of `n` points, `m` points each, one after another.
+/// The continuation of each run of `n` points, `m` points each, one after another, and the
+/// largest bound.
 fn continue_each<P: Control>(
     plan: &Continuation<'_>,
     polygons: &[P],
     n: usize,
     m: usize,
-) -> Result<Vec<P>> {
+    err: f64,
+) -> Result<(Vec<P>, f64)> {
     let mut out = Vec::with_capacity(polygons.len() / n.max(1) * m);
+    let mut bound = err;
     for polygon in polygons.chunks_exact(n.max(1)) {
-        out.extend(plan.polygon(polygon).ok_or(SHORT)?);
+        let (points, b) = plan.polygon(polygon, err).ok_or(SHORT)?;
+        out.extend(points);
+        bound = bound.max(b);
     }
-    Ok(out)
+    Ok((out, bound))
 }
 
 #[cfg(test)]
@@ -441,5 +490,43 @@ mod tests {
             assert_eq!(one, vec![a.extended(to).unwrap(), b.extended(to).unwrap()]);
             assert_eq!(all.extended(ext(0.0, 1.0)).unwrap(), all);
         }
+    }
+    /// The parabola `(t, t^2)` on `[0, 0.3]` (a Bezier of `(0, 0)`, `(0.15, 0)`, `(0.3,
+    /// 0.09)`) continued to `1` and then back to `-2`: its new points are the blossom's
+    /// closed forms, `((t1 + t2) / 2, t1 t2)`, within the running bound, which grows with
+    /// the extrapolation and starts from the error given.
+    #[test]
+    fn the_bound_holds_the_closed_form_blossom() {
+        let c = NurbsCurve::new(
+            KnotVector::new(2, vec![0.0, 0.0, 0.0, 0.3, 0.3, 0.3]).unwrap(),
+            vec![[0.0, 0.0], [0.15, 0.0], [0.3, 0.09]],
+            None,
+        )
+        .unwrap();
+        let curves = CompatibleCurves::from_curves(&[c]).unwrap();
+        let (x, bound) = curves.extended_bounded(ext(-2.0, 1.0), 0.0).unwrap();
+        assert!(bound > 0.0 && bound < 1e-10, "{bound}");
+        let blossom = |a: f64, b: f64| [f64::midpoint(a, b), a * b];
+        let want = [
+            blossom(-2.0, -2.0),
+            blossom(-2.0, 0.0),
+            blossom(0.0, 0.0),
+            blossom(0.0, 0.3),
+            blossom(0.3, 0.3),
+            blossom(0.3, 1.0),
+            blossom(1.0, 1.0),
+        ];
+        assert_eq!(x.points().len(), want.len());
+        // the data's own decimals: within an ulp or two of the closed form
+        let slack = 4.0 * f64::EPSILON;
+        for (p, w) in x.points().iter().zip(want) {
+            for (a, b) in p.iter().zip(w) {
+                assert!((a - b).abs() <= bound + slack, "{p:?} {w:?} {bound}");
+            }
+        }
+        let (_, from) = curves.extended_bounded(ext(-2.0, 1.0), 1e-9).unwrap();
+        assert!(from >= 1e-9 && from > bound);
+        let (_, none) = curves.extended_bounded(ext(0.0, 0.3), 1e-9).unwrap();
+        assert_eq!(none, 1e-9);
     }
 }

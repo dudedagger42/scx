@@ -23,6 +23,7 @@
 //! | `emboss_impl`: the wall's choice, its bounds, the depth and pick checks, the profiles' clearance | private `chosen_wall`, `place` (whole) |
 //! | `emboss_impl`: the record edit (`Wrap::wrapped_loop`, `OnForm`, the cap's form, `swept`, `reversed`, the patches) | the bend of an extruded prism ([`scx_deform::deform`]) and one Boolean |
 //! | `complete_wall`, `rectangular_wall`, `face_axial_bounds`, `wall_angles` | private `complete_wall`, `rectangular_wall`, the module's `axial_bounds`, `wall_angles` |
+//! | `wall_outline`, `WallEdge`, `WallLoop`, `on_face`, `holds` (PF114, #24713: a wall a slanted flat, a slot or a notch bounds) | private `outline`: the boundary read exactly (lines, circles, and a plane's cut as its cosine), each profile segment clear of every edge, each profile on the face |
 //! | `wall_sector` and `meets` (the broad check, then each profile's `swept` solid) | one check of the bent tools on a partial wall (`meets`) |
 //! | `on_wall`, `seg_box`, `clear_within`, `profile_interval_overlaps` | private `Laid` and `reach` (a segment's exact extent along a direction) |
 //! | `crossings`, `bernstein_roots`, `derivative_bounds`, `across_bounds`, `polynomial_bounds`, `fit_spans`, `param_rate`, `newell`, `split_single`, `segs_meet` | not needed: the bend's fits (FE5b) replace the pin's fitted edges, and the extrude takes a loop of one circle |
@@ -46,9 +47,13 @@ use scx_planar::{Region, Segment};
 use scx_surface::{Bend, Surface, VolumeMap};
 
 use super::{EmbossCause, EmbossError, MAX_COORD, axial_bounds, fail, finite, wall_angles};
+
+mod outline;
+
 use crate::error::Feature;
 use crate::error::Stage;
 use crate::exit::{Featured, exit_since};
+use outline::WallLoop;
 
 /// The most profiles one wrap takes (the pin's).
 pub const MAX_WRAP_PROFILES: usize = 64;
@@ -351,11 +356,20 @@ fn touching(body: &Brep, face: FaceId, plane: &Frame, near: &scx_bodyq::Near) ->
     };
     let radial = wf.radial;
     let round = axis.cross(radial);
-    let angles = wall_angles(body, face, o, axis, radial, round)?;
     let tol = near.coincidence().mm();
-    if angles.0 >= -tol / r || angles.1 <= tol / r {
-        return None;
-    }
+    let angles = if rectangular_wall(body, face, axis) {
+        let angles = wall_angles(body, face, o, axis, radial, round)?;
+        if angles.0 >= -tol / r || angles.1 <= tol / r {
+            return None;
+        }
+        angles
+    } else {
+        // Any other partial wall's extent is its boundary's, read when it is chosen
+        // (`outline`): the line of contact need not cross it, and its angles here are the
+        // whole turn either side.
+        wall_angles(body, face, o, axis, radial, round)?;
+        (-PI, PI)
+    };
     Some(Wall {
         face,
         o,
@@ -370,8 +384,9 @@ fn touching(body: &Brep, face: FaceId, plane: &Frame, near: &scx_bodyq::Near) ->
 
 /// Why a cylinder emboss cannot go on, or what its search found.
 enum Found {
-    /// The wall, the profiles' heights (the wall's or the sleeve's ends) and the sleeve.
-    Wall(Wall, (f64, f64), Option<Whole>),
+    /// The wall, the profiles' heights (the wall's or the sleeve's ends), the sleeve, and a
+    /// partial wall's boundary when it is not a rectangle in angle and height.
+    Wall(Box<Wall>, (f64, f64), Option<Whole>, Option<Vec<WallLoop>>),
     /// No wall the profiles reach (the qualifying search's `None`).
     NoMatch,
 }
@@ -424,16 +439,39 @@ fn chosen_wall(
         return Ok(Found::NoMatch);
     }
     let whole = complete_wall(body, &w, tol);
-    let (lo, hi) = if let Some(s) = whole {
-        (s.lo, s.hi)
+    let shape = || fail(Stage::Params, EmbossCause::WallShape);
+    let (lo, hi, read) = if let Some(s) = whole {
+        (s.lo, s.hi, None)
+    } else if rectangular_wall(body, w.face, w.axis) {
+        let (lo, hi) = axial_bounds(body, w.face, w.o, w.axis).ok_or_else(shape)?;
+        (lo, hi, None)
     } else {
-        if !rectangular_wall(body, w.face, w.axis) {
-            return Err(fail(Stage::Params, EmbossCause::WallShape));
-        }
-        axial_bounds(body, w.face, w.o, w.axis)
-            .ok_or_else(|| fail(Stage::Params, EmbossCause::WallShape))?
+        // Any other partial wall (a slanted flat, a slot or a notch across it): its boundary
+        // read exactly, on the turn of the wall the first profile's points lie on.
+        let loops = outline::read(body, w.face, &w, near).ok_or_else(shape)?;
+        let laid = Laid::new(&e.plane, w.o, w.round, w.axis);
+        let probes = e
+            .regions
+            .first()
+            .map_or(&[][..], |r| r.outer().segments())
+            .iter()
+            .flat_map(|s| [s.start(), s.point_at(0.5)]);
+        let Some(placed) = probes
+            .map(|p| laid.point(p))
+            .find_map(|p| outline::placed(&loops, p, w.r))
+        else {
+            if qualify {
+                return Ok(Found::NoMatch);
+            }
+            return Err(fail(
+                Stage::Params,
+                EmbossCause::NotFitting { profiles: vec![1] },
+            ));
+        };
+        let (_, (lo, hi)) = outline::extent(&placed);
+        (lo, hi, Some(placed))
     };
-    Ok(Found::Wall(w, (lo, hi), whole))
+    Ok(Found::Wall(Box::new(w), (lo, hi), whole, read))
 }
 
 /// The wall, its heights and the raised radius, checked against the depth and the pick, and
@@ -452,6 +490,7 @@ fn place(
     w: Wall,
     (lo, hi): (f64, f64),
     whole: Option<Whole>,
+    read: Option<&[WallLoop]>,
     tol: f64,
 ) -> Result<Placed, EmbossError> {
     let past = || fail(Stage::Params, EmbossCause::DepthPastRadius);
@@ -489,6 +528,7 @@ fn place(
     let (xlo, xhi) = (w.angles.0 * w.r + tol, w.angles.1 * w.r - tol);
     let mut span = (f64::INFINITY, f64::NEG_INFINITY);
     let mut count = 0_usize;
+    let mut off = Vec::new();
     for (i, reg) in e.regions.iter().enumerate() {
         for s in segments(reg) {
             count = count.saturating_add(1);
@@ -497,8 +537,13 @@ fn place(
             }
             let (s0, s1) = laid.extent(s, 0);
             let (z0, z1) = laid.extent(s, 1);
-            // The whole curve, not only its ends, stays clear of the seam and the ends.
-            if s0 <= xlo || s1 >= xhi || z0 <= lo + tol || z1 >= hi - tol {
+            // The whole curve, not only its ends, stays clear of the seam and the ends, or
+            // of every edge of a partial wall's boundary (a cut's as well).
+            let crosses = match read {
+                Some(loops) => !outline::clear(loops, s, &laid, tol),
+                None => s0 <= xlo || s1 >= xhi || z0 <= lo + tol || z1 >= hi - tol,
+            };
+            if crosses {
                 return Err(fail(
                     Stage::Params,
                     EmbossCause::CrossesEdge { profile: i + 1 },
@@ -506,6 +551,19 @@ fn place(
             }
             span = (span.0.min(s0), span.1.max(s1));
         }
+        // Clear of every edge, a profile is on the face or off it as a whole.
+        if let Some(loops) = read
+            && let Some(first) = reg.outer().segments().first()
+            && !outline::holds(loops, laid.point(first.start()))
+        {
+            off.push(i + 1);
+        }
+    }
+    if !off.is_empty() {
+        return Err(fail(
+            Stage::Params,
+            EmbossCause::NotFitting { profiles: off },
+        ));
     }
     Ok(Placed {
         wall: w,
@@ -605,7 +663,8 @@ fn bent_prism(
 /// [`FeatureError::Op`](crate::FeatureError::Op) with an [`EmbossCause`]: the parameters
 /// ([`EmbossCause::Params`], [`EmbossCause::Frame`]); no wall the plane touches clear of its
 /// seam ([`EmbossCause::NoWall`]), several ([`EmbossCause::AmbiguousWall`]), a partial wall
-/// that is not a rectangle in angle and height ([`EmbossCause::WallShape`]); a depth through
+/// whose boundary is not read ([`EmbossCause::WallShape`]: an edge neither along the axis,
+/// round it, nor a plane's cut across it); a depth through
 /// the axis or the sleeve's other wall ([`EmbossCause::DepthPastRadius`]); a pick off the
 /// wall ([`EmbossCause::Pick`]); a profile past the wall's seam or ends
 /// ([`EmbossCause::CrossesEdge`]); on a partial wall, raised material that runs into the
@@ -618,10 +677,11 @@ pub fn emboss_cylinder(
 ) -> Result<Featured<NoItems>, EmbossError> {
     check_params(e)?;
     let (tol, near) = tolerance(body, cx)?;
-    let Found::Wall(w, bounds, whole) = chosen_wall(body, e, tol, &near, false)? else {
+    let Found::Wall(w, bounds, whole, read) = chosen_wall(body, e, tol, &near, false)? else {
         return Err(fail(Stage::Params, EmbossCause::NoWall));
     };
-    let p = place(e, w, bounds, whole, tol)?;
+    let w = *w;
+    let p = place(e, w, bounds, whole, read.as_deref(), tol)?;
     let raised = e.depth > 0.0;
     let exact = (w.r, p.rr);
     let mut tool: Option<Brep> = None;
@@ -721,11 +781,12 @@ pub fn infer_cylinder_emboss(
     {
         return Ok(None);
     }
-    let (w, bounds, whole) = match chosen_wall(body, e, tol, &near, true)? {
-        Found::Wall(w, b, s) => (w, b, s),
+    let (w, bounds, whole, read) = match chosen_wall(body, e, tol, &near, true)? {
+        Found::Wall(w, b, s, o) => (w, b, s, o),
         Found::NoMatch => return Ok(None),
     };
-    let p = place(e, w, bounds, whole, tol)?;
+    let w = *w;
+    let p = place(e, w, bounds, whole, read.as_deref(), tol)?;
     let first = e
         .regions
         .first()

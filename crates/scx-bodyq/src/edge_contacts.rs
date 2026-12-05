@@ -1,4 +1,5 @@
-// Written for solidcorex. Apache-2.0. Ported from solidcore's `query/edge_contacts.rs` (#23816).
+// Written for solidcorex. Apache-2.0. Ported from solidcore's `query/edge_contacts.rs` (#23816,
+// #24184 and its follow-up on #24198).
 //! Where one body's straight edges meet another body, read-only: an edge lying on the other's
 //! planar face in an open inside corner ([`edges_on_faces`]), and edges of the two lying side
 //! by side with the faces beside them flush ([`flush_edges`]). For an application that offers
@@ -8,6 +9,10 @@
 //! Each body is read on its own: [`side_edges`] reads one body's straight edges with the
 //! planes and inward directions of their faces, and [`edges_on_faces`] tests them against the
 //! other body's faces, so neither body is copied and every id stays the body's own.
+//!
+//! Each contact carries the direction off its run into the open space beside it (`air`), and
+//! [`open_stretches`] tells where a third body takes that space, so the caller can cut a run
+//! where another part stands on it.
 //!
 //! Planar faces and straight edges only. Any other face or edge, a seam, a sheet's border and
 //! an edge of three faces is no candidate and is passed over; a query that fails is the
@@ -22,19 +27,25 @@
 //! | the crossings of a face's edges with the plane square to the stretch, by the kernel's curve/plane solve | `scx_surface::intersect_curve` of each boundary edge's curve with that plane |
 //! | `edge_inward` | [`edge_inward`] (PF14) |
 //! | `flush_edges` | [`flush_edges`], the same arithmetic, on [`SideEdge`]s |
+//! | `open_stretches(k, b, run, gap, air, tol)`: cuts at `face_hits` along the run, each piece's middle by `BrepClassifier` at the zone tolerance, `region_material` | [`open_stretches`]: cuts at [`pick`]'s face hits (aperture 0: the body's coincidence), each piece's middle by [`classify_point`], a region's material by [`Region::is_solid`]; the step along `air` is twice the body's coincidence |
+//! | `SolidError::InvalidInput` for a bad `tol`, gap, run or `air` | [`BodyqRefusal::Tolerance`], [`BodyqRefusal::NotFinite`], [`BodyqRefusal::NoDirection`] |
 
 use scx_brep::op::Cx;
-use scx_brep::{Brep, EdgeId, EdgeShape, FaceId};
+use scx_brep::{Brep, EdgeId, EdgeShape, EntityKind, FaceId, Region};
 use scx_curve::Curve;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::{Point3, UnitVec3};
+use scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use scx_surface::{CurveSurfaceHit, Plane, Surface, intersect_curve};
 
+use crate::classify::{PointClass, classify_point};
 use crate::error::{BodyqDefect, BodyqError, BodyqRefusal};
+use crate::geom::coincidence;
+use crate::pick::pick;
+use crate::reach::{finite_point, unit3};
 use crate::reads::{face_contains, outward_normal};
 use crate::straight::edge_inward;
 
@@ -89,6 +100,9 @@ pub struct EdgeOnFace {
     /// The distance from `face`'s plane at the run's ends, along its outward normal; negative
     /// where the edge lies inside the faces' body.
     pub gap: [f64; 2],
+    /// The unit direction off the run into the open corner between `face` and `rising`:
+    /// halfway between the way along `face` away from the edge and the way up `rising`.
+    pub air: UnitVec3,
 }
 
 /// An edge of each body side by side: a face beside each facing the other, the other faces
@@ -103,6 +117,20 @@ pub struct FlushEdges {
     pub run: [Point3; 2],
     /// The gap across the facing faces at the run's ends, from the first body's facing face;
     /// negative where the bodies overlap.
+    pub gap: [f64; 2],
+    /// The unit direction off the run into the open space over the joint: the first body's
+    /// flush face's outward normal.
+    pub air: UnitVec3,
+}
+
+/// A stretch of a run that a body leaves open ([`open_stretches`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenStretch {
+    /// Where it starts and ends along the run, from 0 at `run[0]` to 1 at `run[1]`.
+    pub t: [f64; 2],
+    /// Its two ends on the run.
+    pub run: [Point3; 2],
+    /// The gap at its two ends, taken along the run from the run's own.
     pub gap: [f64; 2],
 }
 
@@ -266,6 +294,9 @@ pub fn edges_on_faces(
                 let Some(away) = (*into_against - *n * into_against.dot(*n)).normalized() else {
                     continue;
                 };
+                let Some(air) = (*rise - *away).normalized() else {
+                    continue;
+                };
                 let mid = plane.foot(lerp(run[0], run[1], 0.5));
                 // The step must clear what the body reads as on the face: its coincidence (at
                 // most the resolution's zone) as well as the pin's ten tolerances.
@@ -282,6 +313,7 @@ pub fn edges_on_faces(
                     face: f,
                     run,
                     gap,
+                    air,
                 });
             }
         }
@@ -311,18 +343,13 @@ pub fn flush_edges(
         for sb in b {
             for i in 0..2 {
                 for j in 0..2 {
-                    let (Some((run, gap, flush)), Some(_)) = (
+                    let (Some(here), Some(_)) = (
                         side_by_side(sa, sb, [i, j], reach, tol),
                         side_by_side(sb, sa, [j, i], reach, tol),
                     ) else {
                         continue;
                     };
-                    out.push(FlushEdges {
-                        edges: [sa.edge, sb.edge],
-                        flush,
-                        run,
-                        gap,
-                    });
+                    out.push(here);
                 }
             }
         }
@@ -333,15 +360,15 @@ pub fn flush_edges(
 /// Measured from `sa`: the stretch of `sa` that `sb` shares, both edges within `reach` of each
 /// other at its ends, `sa`'s face `facing[0]` and `sb`'s face `facing[1]` facing each other with
 /// `sb`'s edge within `reach` of the first's plane, and the other faces flush (`sb`'s edge
-/// within `tol` of `sa`'s other face's plane). The run's ends on `sa` and the gap from its
-/// facing face.
+/// within `tol` of `sa`'s other face's plane). The pair measured from `sa`: the run's ends on
+/// `sa`, the gap from its facing face, the flush faces and `sa`'s flush face's normal.
 fn side_by_side(
     sa: &SideEdge,
     sb: &SideEdge,
     facing: [usize; 2],
     reach: f64,
     tol: f64,
-) -> Option<([Point3; 2], [f64; 2], [FaceId; 2])> {
+) -> Option<FlushEdges> {
     let [p0, p1] = sa.ends;
     let along = p1 - p0;
     let length = along.length();
@@ -369,6 +396,11 @@ fn side_by_side(
     if fa.normal.dot(*fb.normal) >= 0.0 || ta.normal.dot(*tb.normal) <= 0.0 {
         return None;
     }
+    // Flush faces lie in one plane: parallel within the kernel's angle (pin #23935), and the
+    // other edge on this one's plane within `tol`.
+    if ta.normal.dot(*tb.normal) < scx_num::fmath::cos(scx_num::consts::PARALLEL_ANGLE_RAD) {
+        return None;
+    }
     if [lo, hi].iter().any(|&s| ta.height(on_b(s)).abs() > tol) {
         return None;
     }
@@ -376,7 +408,114 @@ fn side_by_side(
     if gap.iter().any(|g| g.abs() > reach) {
         return None;
     }
-    Some(([on_a(lo), on_a(hi)], gap, [flush_a, flush_b]))
+    Some(FlushEdges {
+        edges: [sa.edge, sb.edge],
+        flush: [flush_a, flush_b],
+        run: [on_a(lo), on_a(hi)],
+        gap,
+        air: ta.normal,
+    })
+}
+
+/// The stretches of the run from `run[0]` to `run[1]`, with their parameters in [0, 1] and
+/// the gap at their ends (`gap`, the run's at its two ends, taken along it: a contact's gap is
+/// linear along its straight run), where `body` leaves the space beside the run open.
+///
+/// Decided at the run itself, not at a standoff: the run is cut where it meets `body`'s faces
+/// ([`pick`] along it at aperture 0, so within the body's coincidence), and each piece, however
+/// short, is tested at its middle ([`classify_point`]), so a point that close to a face is on
+/// it and a piece's middle speaks for all of it. A piece is taken where its middle is in
+/// `body`'s material, or on its boundary with `body` on the `air` side (the middle moved twice
+/// the coincidence along `air` made unit is in its material or on its boundary): a part
+/// standing in the corner or lying over the joint, however thin, takes the stretch it stands
+/// on. Open pieces next to each other are joined; an open stretch no longer than `tol` is
+/// dropped. All of the run when `body` keeps clear. `t` and `gap` are the given run's, so a
+/// stretch can be cut again by another body.
+///
+/// # Errors
+///
+/// [`BodyqRefusal::Tolerance`] for a `tol` that is not finite and above 0;
+/// [`BodyqRefusal::NotFinite`] for a run end, gap or `air` that is not finite;
+/// [`BodyqRefusal::NoDirection`] for a run of no length or an `air` of no length; the errors of
+/// [`pick`] and [`classify_point`].
+pub fn open_stretches(
+    body: &Brep,
+    run: [Point3; 2],
+    gap: [f64; 2],
+    air: Vec3,
+    tol: Length,
+    cx: &mut Cx<'_>,
+) -> Result<Vec<OpenStretch>, BodyqError> {
+    let (tol, _) = usable(tol, None)?;
+    if !gap.iter().all(|g| g.is_finite()) {
+        return Err(refused(BodyqRefusal::NotFinite));
+    }
+    let [p0, p1] = run;
+    finite_point(p0)?;
+    finite_point(p1)?;
+    // Made unit, so an air direction of any finite size counts for its way only.
+    let air = unit3(air)?;
+    let along = p1 - p0;
+    let length = along.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Err(refused(BodyqRefusal::NoDirection));
+    }
+    let mut cuts = vec![0.0, 1.0];
+    let mut budget = cx.budget();
+    for hit in pick(
+        body,
+        p0,
+        along,
+        EntityKind::Face,
+        Length::from_mm(0.0),
+        &mut budget,
+        cx.stop,
+    )? {
+        let t = hit.depth / length;
+        if t > 0.0 && t < 1.0 {
+            cuts.push(t);
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let step = 2.0 * coincidence(body, None);
+    // Some(material) inside a region; None on the boundary.
+    let mut taken = |p: Point3| -> Result<Option<bool>, BodyqError> {
+        Ok(match classify_point(body, p, &mut budget, cx.stop)? {
+            PointClass::In(r) => Some(body.region(r).is_some_and(Region::is_solid)),
+            PointClass::On(_) => None,
+        })
+    };
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut joined = false;
+    for w in cuts.windows(2) {
+        let &[t0, t1] = w else { continue };
+        let mid = lerp(p0, p1, 0.5 * (t0 + t1));
+        let open = match taken(mid)? {
+            Some(material) => !material,
+            // On the boundary: the air side decides.
+            None => taken(mid + air * step)? == Some(false),
+        };
+        if !open {
+            joined = false;
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if joined => last[1] = t1,
+            _ => out.push([t0, t1]),
+        }
+        joined = true;
+    }
+    out.retain(|[t0, t1]| (t1 - t0) * length > tol);
+    let at = |t: f64| gap[0] + (gap[1] - gap[0]) * t;
+    Ok(out
+        .into_iter()
+        .map(|t| OpenStretch {
+            t,
+            run: t.map(|t| lerp(p0, p1, t)),
+            gap: t.map(at),
+        })
+        .collect())
 }
 
 /// The intervals of `t` in [0, 1] where the foot of `p0 + t (p1 - p0)` on `plane` lies on face

@@ -60,6 +60,7 @@ mod report;
 mod skeleton;
 pub mod tessellated;
 pub mod units;
+pub mod validation;
 pub mod write;
 
 pub use build::{build, build_closing_gaps, import};

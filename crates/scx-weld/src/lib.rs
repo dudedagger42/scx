@@ -22,7 +22,11 @@
 //!
 //! [`beads`] takes typed [`BeadJoint`]s on several parts (row `LP3-A`): an edge of one part,
 //! or two faces of two parts along the line where they meet, built by the same foot blend
-//! and owed `Owed::FacesJoint`. Joints whose ends meet run on; any other corner is refused.
+//! and owed `Owed::FacesJoint`. Where joints meet at a corner (the pin's `corner_beads`,
+//! `corner.rs`) the beads are joined as they are (run on, or an inside corner of 90 degrees
+//! or more), each first cut at the other's wall (an inside corner below 90 degrees), or
+//! joined by the end section turned about the floor's normal (an outside corner); each group
+//! of joints linked through corners is one [`Weld`], every other joint its own.
 //!
 //! Weld symbol marks ([`contour_mark`], [`v_groove_height`], WE3) are plane constructions on
 //! `scx_planar::Seg2`, with their own pin-to-here table in the source of `symbol.rs`.
@@ -34,16 +38,17 @@
 //! | the toe checked at 33 stations, the boundary at 32 points as a fallback, the fit by 64 halvings | the room on each face in closed form ([`BeadRefusal::LegPastFace`] names it) |
 //! | the bead face defined as a blend over a ball | a cylinder made by `extrude` from an arc segment |
 //! | `ObtuseToe` refused because the ball folds; `planar_and_foot` then lays the foot blend | the same: the planar crown refuses it and two distances go to the foot (row `LP3-A`); other legs stay refused |
-//! | `beads_among(k, parts: &mut [&mut Brep], joints, sizes, sagitta, spans, ends) -> Brep`, joints of faces or edges, corners joined by `corner_beads`, the beads one body | [`beads`]`(&[&Brep], &[`[`BeadJoint`]`], Crown, &Cx)`; joints that run on build apart, other corners refused as [`BeadsError::Corner`] (`PF530`) |
+//! | `beads_among(k, parts: &mut [&mut Brep], joints, sizes, sagitta, spans, ends) -> Brep`, joints of faces or edges, corners joined by `corner_beads`, the beads one body | [`beads`]`(&[&Brep], &[`[`BeadJoint`]`], Crown, &`[`BeadRun`]`, &Cx) -> Vec<`[`Weld`]`>`, a weld per corner group (`PF530`), corners it cannot make refused as [`BeadsError::Corner`] with a [`CornerWhy`] |
 //! | `FootBlend` (#15129): toes by Newton in the station plane, a cubic net through rational section rows, the stations doubled to the fit, proved by Krawczyk | the same toes and net, sampled to the fit, owed `FootNet`; one body built by `spline_body` (PF110 #25235's strip faces are its fitted loops) |
-//! | `BeadSpan::along(&[(f64, f64)])`, fractions of the edge's length; `BeadEnd {Square, Taper, Round}` (#23931) | [`BeadRun::new`]`(&[(f64, f64)], [`[`BeadEnd`]`; 2])`, refused typed ([`BeadRefusal::Span`], [`BeadRefusal::NoSpan`], [`BeadRefusal::SpansOverlap`]); [`bead`] takes it (row `FB-c`) |
-//! | `span_segments`: a shaped end's zone the bead's height (taper) or reach (round) at the span's end, `FootRamp`'s leg law over it, the span too short refused | the same zones by arc length, the height and reach exact on the end's section (the pin's 65 samples), refused as [`BeadRefusal::SpanShort`]; the zones' nets and feet sampled, owed `FootRamp` |
+//! | `BeadSpan::along(&[(f64, f64)])`, fractions of the edge's length; `BeadEnd {Square, Taper, Round}` (#23931) | [`BeadRun::new`]`(&[(f64, f64)], [`[`BeadEnd`]`; 2])`, refused typed ([`BeadRefusal::Span`], [`BeadRefusal::NoSpan`], [`BeadRefusal::SpansOverlap`]); [`bead`] takes it (row `FB-c`), and [`beads`] on every joint (`PF590`) |
+//! | `span_segments`: a shaped end's zone the bead's height (taper) or reach (round) at the span's end, `FootRamp`'s leg law over it, the span too short refused | the same zones by arc length, the height and reach exact on the end's section (the pin's 65 samples), refused as [`BeadRefusal::SpanShort`]; the zones' feet proved under the leg law to a quarter of the legs (`PF591`, the pin's `prove_law`), nearer the tip searched, the nets sampled, owed `FootRamp` |
 //! | `ends_at_sagitta_fit`: a sagitta's fit named only where the spans hold their shaped ends at it | the same: at the fit, a span too short for its ends is refused in its place |
 //! | `ramp_sagitta`: a zone's scaled arc past its station's bound refused, no size | [`BeadRefusal::EndCutsFace`] at the station's root; nothing read straight between planes |
 //! | `sagitta_fit`: the least station bound, `arc_unproved` on planes and quadrics | the same at the same 32 check stations, refused as [`BeadRefusal::BeadCutsFace`] or [`BeadUnsupported::ArcOnSupport`] |
 
 mod bead;
 mod beads;
+mod corner;
 mod error;
 mod foot;
 mod room;
@@ -52,7 +57,8 @@ mod section;
 mod symbol;
 
 pub use bead::{Bead, BeadFaces, Joint, NoItems, bead};
-pub use beads::{BeadJoint, BeadsError, beads};
+pub use beads::{BeadJoint, BeadsError, CornerBuild, Weld, beads};
+pub use corner::CornerWhy;
 pub use error::{BeadDefect, BeadError, BeadRefusal, BeadUnsupported, JointFailure};
 pub use run::{BeadEnd, BeadRun, BeadSpan};
 pub use section::{Crown, Legs, Section};

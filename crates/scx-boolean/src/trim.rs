@@ -1,6 +1,7 @@
 // Written for solidcorex. Apache-2.0.
 //! [`trim`]: a sheet trimmed by another sheet, keeping the regions nearest given points
-//! (BO16; 75 §7; the pin's `trim_sheet`, `O/trim.rs:276`).
+//! (BO16; 75 §7; the pin's `trim_sheet`, `O/trim.rs:276`); [`split_sheet`]: the same cut,
+//! every region kept as its own body.
 //!
 //! 1. **The cut.** Every face of the target is cut where the tool crosses it, in one pass of
 //!    [`split_faces`](crate::split_faces) (stages 1 to 5, the tool's faces not kept). The
@@ -107,6 +108,82 @@ pub fn trim(
     if let Some(i) = keep.iter().position(|p| !p.is_finite()) {
         return Err(refused(TrimRefusal::NotFinite(i)));
     }
+    let (cut, region, mut budget) = cut_regions(target, tool, cx)?;
+    let body = &cut.body;
+    // 3. Picks.
+    let kept = picked_regions(body, &region, keep, &mut budget, cx)?;
+    // 4. Kept.
+    let removed: BTreeSet<FaceId> = region
+        .iter()
+        .filter(|(_, r)| !kept.contains(r))
+        .map(|(&f, _)| f)
+        .collect();
+    cx.stop.check()?;
+    if removed.is_empty() {
+        return Ok(Done::new(
+            cut.body,
+            cut.changes,
+            Report::empty(budget.used()),
+        ));
+    }
+    let (out, changes) = without(body, &removed, cx)?;
+    let changes = cut.changes.then(changes, &out, |o| o);
+    Ok(Done::new(out, changes, Report::empty(budget.used())))
+}
+
+/// `target` split by `tool` into every region of the cut, each its own body built in
+/// `target.edit()`: the target cut where the tool crosses it (steps 1 and 2 of the module
+/// docs), with the faces of every other region taken away (the pin's `split_sheet`,
+/// `O/trim.rs:448`). The pieces come in the order of their lowest face in the cut, and every
+/// face of the cut is in exactly one, so together they are the whole target. The target may
+/// also be closed (a solid's shells): its regions are then open sheets, the solid gone.
+///
+/// Each piece's changes are against the target, the cut lines with the tool's faces
+/// (operand 1) among their origins. Its report's work is the cut's.
+///
+/// # Errors
+///
+/// - [`TrimRefusal`] (as [`BooleanRefusal::Trim`]): a target with no face or a tool that is
+///   not a sheet ([`TrimRefusal::NotSheet`]), a tool that does not cut the target.
+/// - [`BooleanRefusal::OtherDocument`] for an operand of another resolution than `cx.doc`'s.
+/// - As [`split_faces`](crate::split_faces) otherwise.
+pub fn split_sheet(
+    target: &Brep,
+    tool: &Brep,
+    cx: &mut Cx<'_>,
+) -> Result<Vec<Done<NoItems>>, BooleanError> {
+    same_document(target, Operand::from_raw(0), cx)?;
+    same_document(tool, Operand::from_raw(1), cx)?;
+    if target.faces().len() == 0 {
+        return Err(refused(TrimRefusal::NotSheet(Operand::from_raw(0))));
+    }
+    if !sheet(tool) {
+        return Err(refused(TrimRefusal::NotSheet(Operand::from_raw(1))));
+    }
+    let (cut, region, budget) = cut_regions(target, tool, cx)?;
+    let roots: BTreeSet<usize> = region.values().copied().collect();
+    let mut pieces = Vec::with_capacity(roots.len());
+    for r in roots {
+        cx.stop.check()?;
+        let others: BTreeSet<FaceId> = region
+            .iter()
+            .filter(|&(_, &x)| x != r)
+            .map(|(&f, _)| f)
+            .collect();
+        let (out, changes) = without(&cut.body, &others, cx)?;
+        let changes = cut.changes.clone().then(changes, &out, |o| o);
+        pieces.push(Done::new(out, changes, Report::empty(budget.used())));
+    }
+    Ok(pieces)
+}
+
+/// The cut target, each face's region and the budget the cut charged ([`cut_regions`]).
+type CutRegions = (Done<NoItems>, BTreeMap<FaceId, usize>, Budget);
+
+/// Steps 1 and 2 of [`trim`] and [`split_sheet`]: `target` cut where `tool` crosses it, and
+/// each face's region of the cut (numbered by its lowest face's place in id order), with the
+/// budget the cut charged.
+fn cut_regions(target: &Brep, tool: &Brep, cx: &mut Cx<'_>) -> Result<CutRegions, BooleanError> {
     let faces: Vec<FaceId> = target.faces().map(scx_brep::Face::id).collect();
     let facing = tool.faces().next().ok_or_else(defect)?.id();
     // 1. The cut.
@@ -142,25 +219,7 @@ pub fn trim(
     if !separates {
         return Err(refused(TrimRefusal::DoesNotCut));
     }
-    // 3. Picks.
-    let kept = picked_regions(body, &region, keep, &mut budget, cx)?;
-    // 4. Kept.
-    let removed: BTreeSet<FaceId> = region
-        .iter()
-        .filter(|(_, r)| !kept.contains(r))
-        .map(|(&f, _)| f)
-        .collect();
-    cx.stop.check()?;
-    if removed.is_empty() {
-        return Ok(Done::new(
-            cut.body,
-            cut.changes,
-            Report::empty(budget.used()),
-        ));
-    }
-    let (out, changes) = without(body, &removed, cx)?;
-    let changes = cut.changes.then(changes, &out, |o| o);
-    Ok(Done::new(out, changes, Report::empty(budget.used())))
+    Ok((cut, region, budget))
 }
 
 /// The regions (by number) the points in `keep` pick: each point the region of the face nearest

@@ -32,6 +32,13 @@ impl Loop {
         signed_area(&self.segments).0
     }
 
+    /// [`Loop::signed_area`] with a bound on its rounding: the true signed area lies within
+    /// the bound of the value.
+    #[must_use]
+    pub fn signed_area_bounded(&self) -> (f64, f64) {
+        signed_area(&self.segments)
+    }
+
     /// The number of turns it makes about `p` counter-clockwise, for a point off it.
     fn winding(&self, p: Point2) -> Option<i64> {
         winding(&self.segments, p)
@@ -353,7 +360,51 @@ pub(crate) fn candidate_pairs(boxes: &[[f64; 4]]) -> Vec<(usize, usize)> {
     }
 }
 
-fn check_contacts(loops: &[Pending], res: f64) -> Result<(), PlanarError> {
+/// The pairs of segments of `outer` and `holes` that touch without crossing
+/// ([`PlanarError::Touching`]'s contact), every one of them, least pair first, whether or not
+/// others cross: where [`Region::new`] reports a crossing before any touch, a caller that
+/// names a touch first reads them here. The loops are first checked as [`Region::new`]
+/// checks them before their contacts (numbers, closure, degenerate segments).
+///
+/// # Errors
+///
+/// [`PlanarError::NotFinite`], [`PlanarError::OutOfRange`], [`PlanarError::Empty`],
+/// [`PlanarError::CircleWithOthers`], [`PlanarError::Open`], [`PlanarError::Degenerate`].
+pub fn touching_pairs(
+    outer: Vec<Segment>,
+    holes: Vec<Vec<Segment>>,
+    res: Resolution,
+) -> Result<Vec<(SegmentRef, SegmentRef)>, PlanarError> {
+    let mut loops: Vec<Pending> = core::iter::once(Pending {
+        id: LoopId::Outer,
+        segments: outer,
+    })
+    .chain(holes.into_iter().enumerate().map(|(i, segments)| Pending {
+        id: LoopId::Hole(i),
+        segments,
+    }))
+    .collect();
+    let r = res.zone().mm();
+    for l in &loops {
+        check_numbers(l)?;
+    }
+    for l in &mut loops {
+        close(l, r)?;
+    }
+    for l in &loops {
+        check_degenerate(l, r)?;
+    }
+    let mut touching: Vec<(SegmentRef, SegmentRef)> = contacts(&loops, r)
+        .into_iter()
+        .filter(|&(c, _, _)| c == Contact::Touching)
+        .map(|(_, a, b)| (a, b))
+        .collect();
+    touching.sort_unstable();
+    Ok(touching)
+}
+
+/// Every pair of segments not proved apart, with its contact, the lesser reference first.
+fn contacts(loops: &[Pending], res: f64) -> Vec<(Contact, SegmentRef, SegmentRef)> {
     // Every segment, flattened, with its reference, its shape and its box.
     let mut refs = Vec::new();
     let mut shapes = Vec::new();
@@ -371,7 +422,7 @@ fn check_contacts(loops: &[Pending], res: f64) -> Result<(), PlanarError> {
             shapes.push((shape, *s));
         }
     }
-    let mut worst: Option<(Contact, SegmentRef, SegmentRef)> = None;
+    let mut found = Vec::new();
     for (i, j) in candidate_pairs(&boxes) {
         let (Some(&ra), Some(&rb), Some((sa, ga)), Some((sb, gb))) =
             (refs.get(i), refs.get(j), shapes.get(i), shapes.get(j))
@@ -384,6 +435,14 @@ fn check_contacts(loops: &[Pending], res: f64) -> Result<(), PlanarError> {
             continue;
         }
         let (a, b) = if ra <= rb { (ra, rb) } else { (rb, ra) };
+        found.push((c, a, b));
+    }
+    found
+}
+
+fn check_contacts(loops: &[Pending], res: f64) -> Result<(), PlanarError> {
+    let mut worst: Option<(Contact, SegmentRef, SegmentRef)> = None;
+    for (c, a, b) in contacts(loops, res) {
         let better = match worst {
             None => true,
             Some((wc, wa, wb)) => c > wc || (c == wc && (a, b) < (wa, wb)),

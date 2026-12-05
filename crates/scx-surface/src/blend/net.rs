@@ -92,13 +92,13 @@
 
 use core::fmt;
 
-use scx_algo::krawczyk::Invert;
+use scx_algo::krawczyk::{Invert, radii_in, scaled_contraction};
 use scx_curve::Curve;
 use scx_num::budget::{Budget, Stop, Stopped};
 use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
-use scx_num::interval::Ivl;
+use scx_num::interval::{Ivl, round_down};
 use scx_num::ring::Ring;
 use scx_num::trig::Ranged;
 use scx_num::vector2d::Point2;
@@ -863,7 +863,7 @@ fn feet_series(
     // the same with each unknown measured as the distance it moves its foot: the rows' sums
     // alone depend on the units the supports' parameters are in
     let scaled = station::foot_scales(&ov.columns)
-        .map(|d| (d, station::scaled_norm(&e, d)))
+        .map(|d| (d, scaled_contraction(&e, &d)))
         .filter(|&(_, n)| n < 1.0);
     if !(norm < 1.0) && scaled.is_none() {
         return None;
@@ -876,21 +876,17 @@ fn feet_series(
         let (f, _) = system_series(blend, homes, &held, spine)?;
         let ck = f.map(|s| s.at(k));
         let yc = y.map(|r| dot_ivl(r, ck));
-        // `|x_k| <= max_i d_i |yc_i| / (1 - norm) / d_j`, in each norm that contracts
-        let radius = |d: [f64; 4], norm: f64| -> [f64; 4] {
-            let top = yc.iter().zip(d).fold(0.0_f64, |m, (v, di)| {
-                m.max((Ivl::from(v.mag()) * Ivl::from(di)).hi)
-            });
-            let rho = Ivl::from(top) / (Ivl::from(1.0) - Ivl::from(norm));
-            d.map(|dj| (rho / Ivl::from(dj)).hi)
+        // `|x_k| <= r_j` in each norm that contracts (`radii_in`): 1 - norm rounded down
+        let radius = |d: Option<&[f64; 4]>, norm: f64| -> [f64; 4] {
+            radii_in(&yc.map(Ivl::mag), round_down(1.0 - norm), d)
         };
         let mut reach = if norm < 1.0 {
-            radius([1.0; 4], norm)
+            radius(None, norm)
         } else {
             [f64::INFINITY; 4]
         };
         if let Some((d, n)) = scaled {
-            for (r, s) in reach.iter_mut().zip(radius(d, n)) {
+            for (r, s) in reach.iter_mut().zip(radius(Some(&d), n)) {
                 *r = r.min(s);
             }
         }
@@ -1360,6 +1356,20 @@ fn net_row(c: &[Vec<Hom<f64>>; 4], s: f64) -> Vec<Hom<f64>> {
             })
         })
         .collect()
+}
+
+/// The largest certified bound of `spans` when each is certified, or with `open` closing
+/// (whose bound is backward only, [`BlendNet::backward`]); `None` where one is not.
+fn certified<'a>(spans: impl Iterator<Item = &'a SpanBound>, open: bool) -> Option<f64> {
+    let mut most = 0.0_f64;
+    for s in spans {
+        match s.proof {
+            SpanProof::Certified { bound } => most = most.max(bound),
+            SpanProof::Closing { .. } if open => {}
+            SpanProof::Unproven { .. } | SpanProof::Closing { .. } => return None,
+        }
+    }
+    Some(most)
 }
 
 /// The largest distance between the net and the blend at the span's sample points.
@@ -2766,21 +2776,24 @@ impl BlendNet {
     /// a closing piece's included ([`BlendNet::backward`] bounds that only backward).
     #[must_use]
     pub fn bound(&self) -> Option<f64> {
-        self.spans.iter().try_fold(0.0_f64, |m, s| match s.proof {
-            SpanProof::Certified { bound } => Some(m.max(bound)),
-            SpanProof::Unproven { .. } | SpanProof::Closing { .. } => None,
-        })
+        certified(self.spans.iter(), false)
     }
 
     /// The largest certified bound over the spans before the closing pieces: `Some` where
     /// every span is certified or closing.
     #[must_use]
     pub fn bound_open(&self) -> Option<f64> {
-        self.spans.iter().try_fold(0.0_f64, |m, s| match s.proof {
-            SpanProof::Certified { bound } => Some(m.max(bound)),
-            SpanProof::Closing { .. } => Some(m),
-            SpanProof::Unproven { .. } => None,
-        })
+        certified(self.spans.iter(), true)
+    }
+
+    /// [`Self::bound`] (with `open`, [`Self::bound_open`]) over the spans that meet `over`
+    /// alone: the part of the net a face keeps where the net runs on past the face's ends,
+    /// only so the face's cut there lies on it (row `PF1008`). A span that only touches
+    /// `over` at an end is left out.
+    #[must_use]
+    pub fn bound_over(&self, over: Extent1d, open: bool) -> Option<f64> {
+        let meets = |s: &&SpanBound| s.along.min() < over.max() && s.along.max() > over.min();
+        certified(self.spans.iter().filter(meets), open)
     }
 
     /// Over the closing pieces ([`SpanProof::Closing`]), the largest backward bound: how far
@@ -2821,6 +2834,39 @@ impl BlendNet {
             }
         }
         (floor && self.is_far()).then_some(most)
+    }
+
+    /// In place, over the spans that meet `over` ([`Self::bound_over`]; with `open`, a closing
+    /// piece left out): where every span is certified or stopped at the bisection floor
+    /// ([`Undecided::Floor`]) with a finite sampled distance within `tol`, the net's fit
+    /// tolerance, at least one of them, the largest of the certified bounds and the floor
+    /// spans' sampled distances. Not a bound: the caller records it as sampled
+    /// (`Owed::NetSpanFloor`, the pin's `gn_certify_span_reusing`, which samples the span). A
+    /// net far out is [`Self::far_sampled`]'s; `None` there, and where any span stopped for
+    /// another cause or sampled past `tol`.
+    #[must_use]
+    pub fn floor_sampled_over(&self, over: Extent1d, open: bool, tol: f64) -> Option<f64> {
+        if self.is_far() {
+            return None;
+        }
+        let meets = |s: &&SpanBound| s.along.min() < over.max() && s.along.max() > over.min();
+        let mut most = 0.0_f64;
+        let mut floor = false;
+        for s in self.spans.iter().filter(meets) {
+            match s.proof {
+                SpanProof::Certified { bound } => most = most.max(bound),
+                SpanProof::Closing { .. } if open => {}
+                SpanProof::Unproven {
+                    sampled,
+                    why: Undecided::Floor,
+                } if sampled.is_finite() && sampled <= tol => {
+                    floor = true;
+                    most = most.max(sampled);
+                }
+                _ => return None,
+            }
+        }
+        floor.then_some(most)
     }
 
     /// Where the net was built by the pin's sampled fit ([`Blend::to_nurbs_sampled`]): the

@@ -25,13 +25,14 @@
     clippy::panic
 )]
 
-use scx_blend::{BlendAsk, BlendOptions, Chamfer, ChamferCorner, InsertError, Size};
+use scx_blend::{BlendAsk, BlendOptions, Chamfer, ChamferCorner, FitSite, InsertError, Size};
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
-use scx_brep::{Brep, Document, EdgeId, EdgeShape};
+use scx_brep::{Brep, Document, EdgeId, EdgeShape, FaceId};
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::error::ErrorKind;
+use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
@@ -105,7 +106,7 @@ fn vol(b: &Brep) -> f64 {
 fn too_large(e: &InsertError) -> (EdgeId, f64) {
     assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
     match e {
-        InsertError::TooLarge { edge, fits } => (*edge, *fits),
+        InsertError::TooLarge { edge, fits, .. } => (*edge, *fits),
         other => panic!("{other}"),
     }
 }
@@ -139,6 +140,42 @@ fn a_round_too_big_for_a_wall_names_the_radius_that_builds() {
     let (_, fits) = too_large(&run(&b, &[round(&es, 1.5)], &BlendOptions::default()).unwrap_err());
     assert!(fits <= 1.0 && fits > 0.99, "{fits}");
     run(&b, &[round(&es, fits)], &BlendOptions::default()).unwrap();
+}
+
+/// Where a refusal's fit is bound (#24997).
+fn site(e: &InsertError) -> FitSite {
+    match e {
+        InsertError::TooLarge { site: Some(s), .. } => *s,
+        other => panic!("no site: {other}"),
+    }
+}
+
+/// The wall's top face (z = 10), the face its two top edges share.
+fn top(b: &Brep, es: [EdgeId; 2]) -> FaceId {
+    let fa: Vec<FaceId> = b.edge(es[0]).unwrap().fins().map(|f| f.face).collect();
+    b.edge(es[1])
+        .unwrap()
+        .fins()
+        .map(|f| f.face)
+        .find(|f| fa.contains(f))
+        .unwrap()
+}
+
+/// The refusals name where the bound is (the pin's `BandFit`): two chamfers' bands meet on
+/// the wall's top, at the line between them (y = 1); two rounds' bands meet on it, found by a
+/// search of radii, which names no point. (A rail off its face, the pin's `FaceFit`, is
+/// `fit::tests`.)
+#[test]
+fn a_fit_names_the_face_and_point_where_the_bands_meet() {
+    let (b, es) = wall();
+    let face = top(&b, es);
+    let near = |p: Point3, y: f64| (p.y - y).abs() < 1e-6 && (p.z - 10.0).abs() < 1e-6;
+    let s = site(&run(&b, &[chamfer(&es, 1.5)], &BlendOptions::default()).unwrap_err());
+    assert_eq!(s.face, face);
+    let at = s.at.unwrap();
+    assert!(near(at, 1.0) && at.x > 0.0 && at.x < 30.0, "{at:?}");
+    let s = site(&run(&b, &[round(&es, 1.5)], &BlendOptions::default()).unwrap_err());
+    assert_eq!((s.face, s.at), (face, None));
 }
 
 #[test]
@@ -175,7 +212,7 @@ fn a_chamfer_past_its_neighbours_at_a_corner_names_the_size_that_closes_it() {
 }
 
 #[test]
-fn a_round_within_the_tolerance_of_a_crease_names_the_least_that_builds() {
+fn a_round_within_the_tolerance_of_a_crease_names_the_least_that_changes_the_part() {
     let doc = Document::default();
     let pts = [
         (0.0, 0.0),
@@ -201,7 +238,13 @@ fn a_round_within_the_tolerance_of_a_crease_names_the_least_that_builds() {
         panic!("{err}");
     };
     assert_eq!(edge, e);
-    assert!(fits > 1e-4 && fits < 0.5, "{fits}");
+    // the least radius that moves the part past its zone at the crease's middle and spans
+    // eight zones across it (the faces turn by the slope of (10, 0.875))
+    let zone = doc.resolution().zone().mm();
+    let turn = fmath::atan(0.875 / 10.0);
+    let least = (zone / (1.0 / fmath::cos(0.5 * turn) - 1.0))
+        .max(8.0 * zone / (2.0 * fmath::sin(0.5 * turn)) * (1.0 + 1e-6));
+    assert!((fits - least).abs() <= 1e-9 * least, "{fits} != {least}");
     run(&b, &[round(&[e], fits)], &BlendOptions::default()).unwrap();
     run(&b, &[round(&[e], 0.5)], &BlendOptions::default()).unwrap();
 }

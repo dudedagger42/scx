@@ -62,7 +62,8 @@ pub(crate) struct Carried {
 ///
 /// # Errors
 ///
-/// [`OffsetError::Faces`] with a fold of a group's face ([`Part::Fold`]);
+/// [`OffsetError::Faces`] with a fold of a group's face ([`Part::Fold`]) or a face that
+/// collapses whole ([`Part::Everywhere`]);
 /// [`OffsetError::Stopped`].
 pub(crate) fn carry(
     body: &Brep,
@@ -235,6 +236,17 @@ fn offset_group(
                         part: Part::Fold {
                             at: Point2::new(0.0, at),
                         },
+                        radius: radius - d.abs(),
+                        at: radius.copysign(d),
+                    },
+                }));
+            }
+            Err(RevolvedError::Collapses { radius }) => {
+                let d = along.mm();
+                return Err(OffsetError::Faces(OffsetFacesError::Face {
+                    face,
+                    cause: OffsetSurfaceError::Collapses {
+                        part: Part::Everywhere,
                         radius: radius - d.abs(),
                         at: radius.copysign(d),
                     },

@@ -22,14 +22,14 @@
 //! face's side moved by the wall into the material: a moved side meets its neighbours by
 //! extension (∩ at a convex edge, ∪ at a concave one), and a face whose moved side no
 //! longer reaches the body's moved boundary drops out (a step face that vanishes). An open
-//! face's side is dropped from the cavity (a plane, with a sphere in the body, is moved out
+//! face's side is dropped from the cavity (a plane, with a sphere or ring torus in the body, is moved out
 //! instead), so the cavity runs out through it; it must hold
 //! the whole body (in no concave edge, so in every term). The shell is the body less the
 //! cavity.
 //!
 //! A body that needs a side no face lies on (a cylinder face that is half a turn, its ends
 //! tangent to planes) fails the certificate, and the caller keeps its refusal: never a
-//! wrong body. Every side is a plane, cylinder, cone or sphere; at most [`MAX_CONCAVE`] concave
+//! wrong body. Every side is a plane, cylinder, cone, sphere or ring torus; at most [`MAX_CONCAVE`] concave
 //! edge pairs (so at most 16 terms). Every Boolean failure gives `None`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,7 +38,7 @@ use scx_bodyq::{BodyqError, ConvexAlong, convex_along};
 use scx_boolean::BooleanOp;
 use scx_brep::op::{Cx, Done, Report};
 use scx_brep::{Brep, EdgeShape, Face, FaceId, Fin};
-use scx_make::{block, cone, cylinder, sphere};
+use scx_make::{block, cone, cylinder, sphere, torus};
 use scx_num::extent3d::Extent3d;
 use scx_num::frame::Frame;
 use scx_num::units::Length;
@@ -82,6 +82,16 @@ enum Side {
         inside: bool,
         own: Option<Frame>,
     },
+    /// Inside (`inside`) or outside the ring torus whose tube of radius `minor` circles the
+    /// axis through `o` along the unit `z` at `major`.
+    Ring {
+        o: Point3,
+        z: Vec3,
+        major: f64,
+        minor: f64,
+        inside: bool,
+        own: Option<Frame>,
+    },
 }
 
 impl Side {
@@ -113,12 +123,27 @@ impl Side {
                 inside,
                 own: None,
             },
+            Self::Ring {
+                o,
+                z,
+                major,
+                minor,
+                inside,
+                ..
+            } => Self::Ring {
+                o,
+                z,
+                major,
+                minor: if inside { minor - w } else { minor + w },
+                inside,
+                own: None,
+            },
         }
     }
 
     /// Forgets the face's frame.
     const fn unframe(&mut self) {
-        if let Self::Round { own, .. } | Self::Ball { own, .. } = self {
+        if let Self::Round { own, .. } | Self::Ball { own, .. } | Self::Ring { own, .. } = self {
             *own = None;
         }
     }
@@ -142,6 +167,19 @@ impl Side {
                 signed((r0 + k * v - rho) / (1.0 + k * k).sqrt(), inside)
             }
             Self::Ball { o, r, inside, .. } => signed(r - (q - o).length(), inside),
+            Self::Ring {
+                o,
+                z,
+                major,
+                minor,
+                inside,
+                ..
+            } => {
+                let d = q - o;
+                let v = d.dot(z);
+                let rho = (d - z * v).length();
+                signed(minor - scx_num::fmath::hypot(rho - major, v), inside)
+            }
         }
     }
 
@@ -187,19 +225,45 @@ impl Side {
                     ..
                 },
             ) => inside == i2 && (o2 - o).length() <= tol && (r - r2).abs() <= tol,
+            (
+                Self::Ring {
+                    o,
+                    z,
+                    major,
+                    minor,
+                    inside,
+                    ..
+                },
+                Self::Ring {
+                    o: o2,
+                    z: z2,
+                    major: m2,
+                    minor: n2,
+                    inside: i2,
+                    ..
+                },
+            ) => {
+                inside == i2
+                    && (par(z, z2) || par(z, -z2))
+                    && (o2 - o).length() <= tol
+                    && (major - m2).abs() <= tol
+                    && (minor - n2).abs() <= tol
+            }
             _ => false,
         }
     }
 }
 
-/// The side face `face` bounds; `None` for a surface other than a plane, cylinder, cone or
-/// sphere.
+/// The side face `face` bounds; `None` for a surface other than a plane, cylinder, cone,
+/// sphere or ring torus.
 fn side_of(face: Face<'_>) -> Option<Side> {
     let (q, n) = outward(face)?;
-    let (frame, r0, k) = match face.surface() {
+    // A cone's `v` runs along its frame's z times its sense (a reversed cone's runs down
+    // that z), and its radius is `r0 + k v`: the side's axis is that direction.
+    let (frame, r0, k, sense) = match face.surface() {
         Surface::Plane(_) => return Some(Side::Plane { p: q, n }),
-        Surface::Cylinder(c) => (*c.frame(), c.radius().mm(), 0.0),
-        Surface::Cone(c) => (*c.frame(), c.radius().mm(), c.slope()),
+        Surface::Cylinder(c) => (*c.frame(), c.radius().mm(), 0.0, 1.0),
+        Surface::Cone(c) => (*c.frame(), c.radius().mm(), c.slope(), c.sense().sign()),
         Surface::Sphere(s) => {
             let o = s.frame().origin();
             return Some(Side::Ball {
@@ -209,9 +273,26 @@ fn side_of(face: Face<'_>) -> Option<Side> {
                 own: Some(*s.frame()),
             });
         }
+        // A ring torus (no pole): inside its tube where the outward normal points away from
+        // the tube's circle.
+        Surface::Torus(k) if k.pole().is_none() => {
+            let f = *k.frame();
+            let (o, z, major) = (f.origin(), f.z().as_vec(), k.major().mm());
+            let d = q - o;
+            let radial = d - z * d.dot(z);
+            let centre = o + radial.normalized()?.as_vec() * major;
+            return Some(Side::Ring {
+                o,
+                z,
+                major,
+                minor: k.minor().mm(),
+                inside: (q - centre).dot(n) > 0.0,
+                own: Some(f),
+            });
+        }
         _ => return None,
     };
-    let (o, z) = (frame.origin(), frame.z().as_vec());
+    let (o, z) = (frame.origin(), frame.z().as_vec() * sense);
     let radial = (q - o) - z * (q - o).dot(z);
     Some(Side::Round {
         o,
@@ -333,6 +414,29 @@ fn side_solid(s: Side, bx: &Extent3d, big: f64, cx: &mut Cx<'_>) -> Option<Piece
                     None => frame_along(o, Vec3::new(0.0, 0.0, 1.0))?,
                 };
                 Some(sphere(&fr, Length::from_mm(r), cx).ok()?.body)
+            };
+            held(inner, inside, bx, cx)
+        }
+        Side::Ring {
+            o,
+            z,
+            major,
+            minor,
+            inside,
+            own,
+        } => {
+            let inner = if minor <= cx.doc.resolution().zone().mm() {
+                None
+            } else {
+                let fr = match own {
+                    Some(f) => f,
+                    None => frame_along(o, z)?,
+                };
+                Some(
+                    torus(&fr, Length::from_mm(major), Length::from_mm(minor), cx)
+                        .ok()?
+                        .body,
+                )
             };
             held(inner, inside, bx, cx)
         }
@@ -531,6 +635,7 @@ fn sampled(
     // With no concave join the body is one term, the overlap of its sides. The sphere gets
     // that reading (a hole right through a cut ball); every other such body is the offset's.
     let balls = sides.iter().any(|s| matches!(s, Side::Ball { .. }));
+    let rings = sides.iter().any(|s| matches!(s, Side::Ring { .. }));
     if (pairs.is_empty() && !balls) || pairs.len() > MAX_CONCAVE {
         return Ok(None);
     }
@@ -622,9 +727,9 @@ fn sampled(
         _ => return Ok(None),
     }
     // The cavity: the kept terms with the closed sides moved by the wall, the open dropped.
-    // With a sphere an open plane is moved out by the wall instead: every term, so the body,
+    // With a sphere or ring torus an open plane is moved out by the wall instead: every term, so the body,
     // is inside the plane, and the cavity is the same in the body; but it stops just past
-    // the opening, not over the sphere's far pole.
+    // the opening, not over the sphere's far pole or the torus's far half.
     let moved: Vec<Vec<Side>> = kept
         .iter()
         .map(|ids| {
@@ -632,7 +737,7 @@ fn sampled(
                 .filter_map(|i| sides.get(*i).map(|s| (open.contains(i), s)))
                 .filter_map(|(open, s)| match s {
                     _ if !open => Some(s.moved(-t)),
-                    Side::Plane { .. } if balls => Some(s.moved(t)),
+                    Side::Plane { .. } if balls || rings => Some(s.moved(t)),
                     _ => None,
                 })
                 .collect()

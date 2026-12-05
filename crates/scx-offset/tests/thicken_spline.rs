@@ -14,7 +14,8 @@ use scx_brep::{Brep, Document, UseGeom};
 use scx_check::{Class, Scope};
 use scx_curve::{Curve, Curve2};
 use scx_local::{LocalCause, LocalError, ReplaceUnsupported};
-use scx_make::{BodyKind, Bound, SplineBody, SplineEdge, SplineFace};
+use scx_make::loft::loft_sheet;
+use scx_make::{BodyKind, Bound, PatchSide, SplineBody, SplineEdge, SplineFace};
 use scx_mass::{RelAccuracy, area, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
@@ -24,7 +25,7 @@ use scx_num::math::Affine;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs::{Approach, KnotVector};
+use scx_nurbs::{Approach, KnotVector, NurbsCurve};
 use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
 use scx_offset::{
     Join, OffsetError, OffsetUnsupported, SheetWhy, Thicken, offset_faces, shell, thicken,
@@ -864,16 +865,43 @@ fn layer_truth(surface: &NurbsSurface<3>, t: f64, inside: Point3, cells: [u32; 2
 #[test]
 fn a_dome_cut_along_its_sections_joints_thickens_as_the_uncut_one() {
     let doc = Document::default();
-    let surface = dome();
+    let knots = dome().knot_vector(ParamAxis::U).clone();
     let inwards = Thicken::Toward {
         point: Point3::new(0.0, 120.0, 0.0),
         thickness: mm(3.2),
     };
-    let uncut = scx_make::nurbs_sheet(surface.clone(), None, &mut PlainCx::new().cx(&doc))
-        .unwrap()
-        .body;
-    let face = uncut.faces().next().unwrap().id();
-    let joints = [6.0, 14.0].map(|u| {
+    let sections = DOME_SECTIONS.map(|(y, cvs)| {
+        let points = bezier_ring(&cvs, y).into_iter().map(|p| [p.x, p.y, p.z]);
+        let curve = NurbsCurve::new(knots.clone(), points.collect(), None).unwrap();
+        let on = Extent1d::new(0.0, 16.0).unwrap();
+        vec![PatchSide::new(Curve::Nurbs(curve.into()), on)]
+    });
+    let uncut = loft_sheet(
+        &sections,
+        3,
+        [scx_make::loft::Leave::default(); 2],
+        &mut PlainCx::new().cx(&doc),
+    )
+    .unwrap()
+    .body;
+    // The pin's area of the same sheet.
+    let pin = 230082.969612909;
+    let (rel, stop) = (RelAccuracy::new(1e-11).unwrap(), Stop::new());
+    let got = area(
+        &uncut,
+        rel,
+        &mut Scratch::new(),
+        &mut Budget::unlimited(),
+        &stop,
+    )
+    .unwrap();
+    close("the sheet", got.value, pin, 1e-10 * pin);
+    let face = uncut.faces().next().unwrap();
+    let Surface::Nurbs(surface) = face.surface() else {
+        panic!("a NURBS dome");
+    };
+    let face = face.id();
+    let joints = [6.0 / 16.0, 14.0 / 16.0].map(|u| {
         let c = surface.iso(ParamAxis::U, u).unwrap();
         Cut::whole(Curve::Nurbs(Arc::new(c)))
     });
@@ -886,8 +914,8 @@ fn a_dome_cut_along_its_sections_joints_thickens_as_the_uncut_one() {
     let pieces = thick(&cut, inwards).unwrap();
     assert_eq!([whole.faces().len(), pieces.faces().len()], [4, 12]);
     sound(&pieces);
-    let truth = layer_truth(&surface, 3.2, Point3::new(0.0, 120.0, 0.0), [64, 16]);
-    let coarse = layer_truth(&surface, 3.2, Point3::new(0.0, 120.0, 0.0), [32, 8]);
+    let truth = layer_truth(surface, 3.2, Point3::new(0.0, 120.0, 0.0), [64, 16]);
+    let coarse = layer_truth(surface, 3.2, Point3::new(0.0, 120.0, 0.0), [32, 8]);
     close("the truth", coarse, truth, 1e-8 * truth);
     close("the dome", vol(&whole), truth, 1e-6 * truth);
     close("the cut dome", vol(&pieces), vol(&whole), 2e-8 * truth);

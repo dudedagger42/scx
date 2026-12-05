@@ -1,5 +1,6 @@
 // Written for solidcorex. Apache-2.0.
-//! [`placement`]: where one loop of lines and circular arcs lies against another (research 88
+//! [`placement`]: where one loop of lines and circular arcs lies against another, and
+//! [`loop_nearest`]: how close it comes (research 88
 //! PT27; the pin's `Loop2::placement`, written for the lip band of the app: does the band's far
 //! edge stay inside the rim or reach past its other edge).
 //!
@@ -173,6 +174,58 @@ fn turned(ang: f64, sweep: f64) -> f64 {
     (ang * sweep.signum()).rem_euclid(TAU)
 }
 
+/// The two loops' pieces, checked as [`placement`] and [`loop_nearest`] take them.
+fn pieces(
+    lp: &[Segment],
+    other: &[Segment],
+    tol: f64,
+) -> Result<(Vec<Piece>, Vec<Piece>), PlacementError> {
+    if !(tol.is_finite() && tol > 0.0) {
+        return Err(PlacementError::Tolerance);
+    }
+    if lp.is_empty() || other.is_empty() || lp.len().saturating_add(other.len()) > MAX_PIECES {
+        return Err(PlacementError::Size);
+    }
+    let of = |l: &[Segment]| -> Result<Vec<Piece>, PlacementError> {
+        l.iter()
+            .map(Piece::of)
+            .collect::<Option<_>>()
+            .ok_or(PlacementError::NotLineOrArc)
+    };
+    Ok((of(lp)?, of(other)?))
+}
+
+/// The least distance between any piece of `mine` and any of `theirs`: zero where two cross
+/// within `tol`.
+fn least(mine: &[Piece], theirs: &[Piece], tol: f64) -> Result<f64, PlacementError> {
+    let mut nearest = f64::INFINITY;
+    for a in mine {
+        for b in theirs {
+            let d = distance(a, b, tol);
+            if d.is_nan() {
+                return Err(PlacementError::Undecided);
+            }
+            nearest = nearest.min(d);
+        }
+    }
+    Ok(nearest)
+}
+
+/// How close the loop `lp` comes to `other` (both in one plane's coordinates): zero where
+/// they cross within `tol`, else the least distance between their pieces, exact on lines and
+/// arcs (the rule [`placement`] decides by; the pin's `Loop2::nearest`, which the app asks
+/// for the web left between a slot and its tab).
+///
+/// # Errors
+///
+/// Those of [`placement`] before it places: a `tol` that is not positive and finite, an
+/// empty loop, more than [`MAX_PIECES`] pieces, a piece that is not a line, an arc or a
+/// circle, a distance that is not a number.
+pub fn loop_nearest(lp: &[Segment], other: &[Segment], tol: f64) -> Result<f64, PlacementError> {
+    let (mine, theirs) = pieces(lp, other, tol)?;
+    least(&mine, &theirs, tol)
+}
+
 /// Where the loop `lp` lies against `other` (both in one plane's coordinates), two loops within
 /// `tol` of each other counting as meeting.
 ///
@@ -186,33 +239,8 @@ pub fn placement(
     other: &[Segment],
     tol: f64,
 ) -> Result<LoopPlacement, PlacementError> {
-    if !(tol.is_finite() && tol > 0.0) {
-        return Err(PlacementError::Tolerance);
-    }
-    if lp.is_empty() || other.is_empty() || lp.len().saturating_add(other.len()) > MAX_PIECES {
-        return Err(PlacementError::Size);
-    }
-    let mine: Vec<Piece> = lp
-        .iter()
-        .map(Piece::of)
-        .collect::<Option<_>>()
-        .ok_or(PlacementError::NotLineOrArc)?;
-    let theirs: Vec<Piece> = other
-        .iter()
-        .map(Piece::of)
-        .collect::<Option<_>>()
-        .ok_or(PlacementError::NotLineOrArc)?;
-    let mut nearest = f64::INFINITY;
-    for a in &mine {
-        for b in &theirs {
-            let d = distance(a, b, tol);
-            if d.is_nan() {
-                return Err(PlacementError::Undecided);
-            }
-            nearest = nearest.min(d);
-        }
-    }
-    if nearest <= tol {
+    let (mine, theirs) = pieces(lp, other, tol)?;
+    if least(&mine, &theirs, tol)? <= tol {
         let along = mine.iter().all(|a| covered(a, &theirs, tol));
         return Ok(if along {
             LoopPlacement::Coincident

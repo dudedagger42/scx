@@ -4,14 +4,17 @@
 //! open surface whose opposite sides partly coincide.
 
 use scx_num::consts::ZONE_DEFAULT;
+use scx_num::domain::ParamDomain;
 use scx_num::extent3d::Extent3d;
 use scx_num::math::{EFF_ZERO, EFF_ZERO_SQRT};
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
 
 use super::{Flaw, NET_TOL};
-use scx_nurbs_surface::closure::{Tol, closes};
+use crate::Surface;
+use scx_nurbs_surface::closure::{Tol, closes, join_lines};
 
 /// `SM_ANG_TOL_DEG`: the angle under which `Su` and `Sv` at a corner are parallel (test 1).
 const FLAT_CORNER_DEG: f64 = 0.5;
@@ -100,28 +103,47 @@ pub(super) fn flat_corner(s: &NurbsSurface<3>) -> Option<Flaw> {
         .map(|(u_max, v_max)| Flaw::FlatCorner { u_max, v_max })
 }
 
-/// The pin's samples of the other direction for test 4: its breakpoints, the middle added to
-/// a single span, cut to five (`first`, 0.345, 0.5, 0.845 and `last` of the way) when more.
-fn crease_samples(s: &NurbsSurface<3>, axis: ParamAxis) -> Vec<f64> {
-    let mut k: Vec<f64> = s.knot_vector(axis).breakpoints().map(|(t, _)| t).collect();
-    if let [a, b] = k[..] {
-        k.push(0.5 * (a + b));
+/// The ends of a direction of a surface's natural domain: a range's, or one period's from its
+/// base; `None` for a direction without both.
+fn natural_ends(d: ParamDomain) -> Option<(f64, f64)> {
+    match d {
+        ParamDomain::Bounded(e) => Some((e.min(), e.max())),
+        ParamDomain::Periodic { period, base, .. } => Some((base, base + period)),
+        _ => None,
     }
-    if k.len() > 5
-        && let (Some(&a), Some(&b)) = (k.first(), k.last())
-    {
-        k = [0.0, 0.345, 0.5, 0.845, 1.0]
-            .iter()
-            .map(|f| a + f * (b - a))
-            .collect();
-    }
-    k
+}
+
+/// The flat corners of surface `s` (the pin's `Surface::flat_corners` with its points, which
+/// test 1 reads): the corners of its natural domain where `Su` and `Sv`, read from inside the
+/// domain, are both longer than the section tolerance and parallel within half a degree, so
+/// the surface has no normal there. Their points, in the pin's corner order `(u0, v0)`,
+/// `(u0, v1)`, `(u1, v0)`, `(u1, v1)`, each tested (the pin's WR-384 reads every corner). A
+/// domain with a direction that has no two ends has no corners, and a corner where a partial
+/// vanishes (a pole) is not flat.
+#[must_use]
+pub fn flat_corners(s: &Surface) -> Vec<Point3> {
+    let dom = s.domain();
+    let (Some((u0, u1)), Some((v0, v1))) = (natural_ends(dom.u), natural_ends(dom.v)) else {
+        return Vec::new();
+    };
+    let angle = FLAT_CORNER_DEG.to_radians();
+    [(u0, v0), (u0, v1), (u1, v0), (u1, v1)]
+        .into_iter()
+        .filter_map(|(u, v)| {
+            let uv = Point2::new(u, v);
+            let jet = s.jet::<1>(uv, [inward(u, u1), inward(v, v1)]);
+            let (su, sv) = (jet.get(1, 0)?, jet.get(0, 1)?);
+            let flat = su.length() > XSECT && sv.length() > XSECT && su.is_parallel_to(sv, angle);
+            flat.then(|| s.point(uv))
+        })
+        .collect()
 }
 
 /// Test 4, `CalculateContinuities` of both directions at least G1: at each interior knot
 /// of `axis` repeated at least the degree (a lower multiplicity keeps the iso lines C1, so
 /// their tangents turn only where they vanish, which tests 3 and the B-spline tests read),
-/// at the pin's samples of the other direction, the iso line's one-sided tangents turn by
+/// at the lines [`join_lines`] reads (the pin's samples of the other direction, an iso line
+/// that is a point skipped, PF1069), the iso line's one-sided tangents turn by
 /// more than half a degree and the one-sided normals by more than one degree. U knots
 /// first; the first crease found.
 pub(super) fn crease(s: &NurbsSurface<3>) -> Option<Flaw> {
@@ -137,7 +159,7 @@ pub(super) fn crease(s: &NurbsSurface<3>) -> Option<Flaw> {
         if knots.is_empty() {
             return None;
         }
-        let across = crease_samples(s, other(axis));
+        let across = join_lines(s, axis);
         let (_, w1) = ends(s, other(axis));
         knots.into_iter().find_map(|knot| {
             let creased = across.iter().any(|&w| {

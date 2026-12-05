@@ -21,6 +21,11 @@ pub enum BlendDefinition {
     Procedural(Box<BlendDefinitionRecord>),
     /// A round of an exact class: its net is S.
     ExactRound(Box<ExactRoundDefinition>),
+    /// An offset of a surface: its net within the definition's bound of `S + d n` (schema 5).
+    Offset(Box<OffsetDefinitionRecord>),
+    /// An offset of a procedural blend by its definition, `S + d n_S` (schema 5): its net
+    /// within a bound the writer's kernel computed of the blend's net moved by `d`.
+    BlendOffset(Box<BlendOffsetRecord>),
 }
 
 /// A NURBS curve of a definition, as stored.
@@ -76,6 +81,20 @@ pub struct RevolutionRecord {
     pub semi_angle_deg: f64,
 }
 
+/// A plane a support's NURBS form was built from: its placement and the parameter scales along
+/// its axes. A label beside the form, which stays the support's geometry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlaneSupportRecord {
+    /// The point at `(u, v) = (0, 0)`.
+    pub origin: [f64; 3],
+    /// The placement's x axis.
+    pub x_axis: [f64; 3],
+    /// The placement's y axis.
+    pub y_axis: [f64; 3],
+    /// The parameter scales `[su, sv]` along the axes.
+    pub uv_scale: [f64; 2],
+}
+
 /// The analytic kind of a support, a label beside its NURBS form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SupportKindRecord {
@@ -105,6 +124,8 @@ pub enum SupportRecord {
         form: NurbsSurfaceRecord,
         /// The cone or cylinder the form was built from, if it was.
         revolution: Option<RevolutionRecord>,
+        /// The plane the form was built from, if it was (pin #24772).
+        plane: Option<PlaneSupportRecord>,
     },
     /// A procedural blend, definition and net.
     Blend(Box<ProceduralBlendRecord>),
@@ -174,6 +195,33 @@ pub struct ParameterMapRecord {
     pub b: [f64; 2],
     /// Whether (p, q) is (v, u).
     pub swapped: bool,
+}
+
+/// The definition of a certified offset sheet: `S + d n`, `n` the base's normal
+/// `S_u x S_v / |S_u x S_v|`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffsetDefinitionRecord {
+    /// The base S.
+    pub base: NurbsSurfaceRecord,
+    /// The signed distance d along the base's normal.
+    pub distance: f64,
+    /// The certified bound of the net from the definition at the same parameters.
+    pub bound: f64,
+    /// The map from the net's parameters to the base's.
+    pub map: ParameterMapRecord,
+}
+
+/// An offset of a procedural blend by its definition: `S + d n_S` of the blend's definition
+/// S, the blend kept whole (its definition and its net B), and the bound the face's net is
+/// within of `B + d n_B` as its writer held it. The face's form is that net.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlendOffsetRecord {
+    /// The blend whose definition is offset.
+    pub blend: ProceduralBlendRecord,
+    /// The signed distance d along S's normal.
+    pub distance: f64,
+    /// The net's bound from `B + d n_B`.
+    pub net_bound: f64,
 }
 
 /// The definition S of a rolling-ball blend.
@@ -331,20 +379,17 @@ impl BlendDefinition {
                 Step::Field("exact_round"),
                 ExactRoundDefinition::read(x, depth + 1).map(|d| Self::ExactRound(Box::new(d))),
             ),
-            // Schema 5's offset definitions: valid, not built here.
-            External::Entry("offset", _) => unread("offset"),
-            External::Entry("blend_offset", _) => unread("blend_offset"),
+            External::Entry("offset", x) => super::read::at(
+                Step::Field("offset"),
+                OffsetDefinitionRecord::read(x).map(|d| Self::Offset(Box::new(d))),
+            ),
+            External::Entry("blend_offset", x) => super::read::at(
+                Step::Field("blend_offset"),
+                BlendOffsetRecord::read(x, depth + 1).map(|d| Self::BlendOffset(Box::new(d))),
+            ),
             External::Entry(other, _) | External::Unit(other) => unknown_variant(other),
         }
     }
-}
-
-/// A schema variant this reader names but does not build, at its field.
-fn unread<T>(what: &'static str) -> R<T> {
-    super::read::at(
-        Step::Field(what),
-        Err(super::RecordError::new(super::RecordCause::Unread { what })),
-    )
 }
 
 impl NurbsCurveRecord {
@@ -423,11 +468,12 @@ impl SupportRecord {
         nest(depth)?;
         match external(v)? {
             External::Entry("Nurbs", x) => within(Step::Field("Nurbs"), || {
-                let f = Fields::new(x, &["form", "kind", "revolution"])?;
+                let f = Fields::new(x, &["form", "kind", "plane", "revolution"])?;
                 Ok(Self::Nurbs {
                     kind: f.req("kind", SupportKindRecord::read)?,
                     form: f.req("form", NurbsSurfaceRecord::read)?,
                     revolution: f.opt("revolution", RevolutionRecord::read)?,
+                    plane: f.opt("plane", PlaneSupportRecord::read)?,
                 })
             }),
             External::Entry("Blend", x) => super::read::at(
@@ -543,6 +589,41 @@ impl BlendDefinitionRecord {
             bound: f.req("bound", float)?,
             map: f.req("map", ParameterMapRecord::read)?,
             chamfer: f.opt("chamfer", ChamferRecord::read)?,
+        })
+    }
+}
+
+impl OffsetDefinitionRecord {
+    fn read(v: &Value) -> R<Self> {
+        let f = Fields::new(v, &["base", "bound", "distance", "map"])?;
+        Ok(Self {
+            base: f.req("base", NurbsSurfaceRecord::read)?,
+            distance: f.req("distance", float)?,
+            bound: f.req("bound", float)?,
+            map: f.req("map", ParameterMapRecord::read)?,
+        })
+    }
+}
+
+impl BlendOffsetRecord {
+    fn read(v: &Value, depth: usize) -> R<Self> {
+        let f = Fields::new(v, &["blend", "distance", "net_bound"])?;
+        Ok(Self {
+            blend: f.req("blend", |v| ProceduralBlendRecord::read(v, depth))?,
+            distance: f.req("distance", float)?,
+            net_bound: f.req("net_bound", float)?,
+        })
+    }
+}
+
+impl PlaneSupportRecord {
+    fn read(v: &Value) -> R<Self> {
+        let f = Fields::new(v, &["origin", "uv_scale", "x_axis", "y_axis"])?;
+        Ok(Self {
+            origin: f.req("origin", floats)?,
+            x_axis: f.req("x_axis", floats)?,
+            y_axis: f.req("y_axis", floats)?,
+            uv_scale: f.req("uv_scale", floats)?,
         })
     }
 }

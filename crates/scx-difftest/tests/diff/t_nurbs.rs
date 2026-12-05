@@ -288,14 +288,14 @@ diff!(
     s::split(&a)
 );
 /// `nurbs_elevate`, against the exact elevation on every input (80 QK12b: was against the
-/// pin, its record 1.6 MB of rounding differences), is eight tests, each on every eighth
-/// input of the one pool (seeded as the whole test was), judging together what it did.
+/// pin, its record 1.6 MB of rounding differences), is sixteen tests (TB7; eight until 12-04), each on
+/// every sixteenth input of the one pool (seeded as the whole test was), judging together what it did.
 macro_rules! nurbs_elevate_shard {
     ($name:ident, $i:expr) => {
         holds!(
             $name,
             pin_defects::nurbs_elevate_exact,
-            shard = ($i, 8, "nurbs_elevate"),
+            shard = ($i, 16, "nurbs_elevate"),
             |a: At, times: usize| x::elevate(&a, times % 4)
         );
     };
@@ -308,6 +308,31 @@ nurbs_elevate_shard!(nurbs_elevate_4, 4);
 nurbs_elevate_shard!(nurbs_elevate_5, 5);
 nurbs_elevate_shard!(nurbs_elevate_6, 6);
 nurbs_elevate_shard!(nurbs_elevate_7, 7);
+nurbs_elevate_shard!(nurbs_elevate_8, 8);
+nurbs_elevate_shard!(nurbs_elevate_9, 9);
+nurbs_elevate_shard!(nurbs_elevate_10, 10);
+nurbs_elevate_shard!(nurbs_elevate_11, 11);
+nurbs_elevate_shard!(nurbs_elevate_12, 12);
+nurbs_elevate_shard!(nurbs_elevate_13, 13);
+nurbs_elevate_shard!(nurbs_elevate_14, 14);
+nurbs_elevate_shard!(nurbs_elevate_15, 15);
+
+/// The sixteen shards judge exactly the pool the eight (and the one test before them) did: the
+/// sizes of the shards of each split add up to the pool's, and the pool is the one the seed names.
+#[test]
+fn the_elevate_shards_cover_the_pool_once() {
+    let seed = concat!(module_path!(), "::", "nurbs_elevate");
+    let pool = crate::harness::shard_cases::<(At, usize)>(seed, (0, 1)).len();
+    assert!(pool > 1000, "{pool}");
+    for of in [8, 16] {
+        let sizes: Vec<usize> = (0..of)
+            .map(|i| crate::harness::shard_cases::<(At, usize)>(seed, (i, of)).len())
+            .collect();
+        assert_eq!(sizes.iter().sum::<usize>(), pool, "{of} shards: {sizes:?}");
+        assert!(sizes.iter().all(|&n| n + 1 >= pool / of), "{sizes:?}");
+    }
+    eprintln!("nurbs_elevate pool: {pool} inputs, 8 and 16 shards each cover it once");
+}
 diff!(
     nurbs_bezier_split,
     recorded,

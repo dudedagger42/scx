@@ -10,13 +10,13 @@ use core::f64::consts::TAU;
 
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
-use scx_num::units::Length;
+use scx_num::units::{Length, Resolution};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Closed, Cone, Cylinder, Definition, Plane, Sphere, Surface, Torus};
 
 use super::Contact::{Tangent, Transversal};
 use super::clip::{Axes, Clip, Part, Raw, Shape, Side, step_bounds};
-use super::{Intersection, extruded};
+use super::{Intersection, extruded, nodal, swept};
 
 /// A conic's semi-axis longer than this many units of its last place past the tolerance is
 /// beyond the precision of the closed form: [`Closed::General`]. `2^-50`, a few units of
@@ -73,6 +73,7 @@ pub(super) fn section(
     plane: &Plane,
     pe: &Extent2d,
     tol: Length,
+    res: Resolution,
     order: Order,
 ) -> Closed<Intersection> {
     let tol = tol.mm();
@@ -94,6 +95,11 @@ pub(super) fn section(
     {
         return Closed::Solved(answer);
     }
+    if let Surface::Nurbs(n) = s
+        && let Some(answer) = swept::plane(n, se, plane, pe, tol, res.zone().mm(), order)
+    {
+        return Closed::Solved(answer);
+    }
     let Some(part) = Part::of(s, se) else {
         return Closed::General;
     };
@@ -104,6 +110,17 @@ pub(super) fn section(
     };
     let n = *plane.frame().z();
     let p0 = plane.frame().origin();
+    if let Surface::Torus(k) = s
+        && let Some(answer) = nodal::torus_plane(
+            &Axes::new(k.frame(), k.sense()),
+            [k.major().mm(), k.minor().mm()],
+            (n, p0),
+            &clip,
+            tol,
+        )
+    {
+        return answer;
+    }
     let mut found = Found::default();
     let solved = match s {
         Surface::Plane(k) => match plane_plane(k, se, plane, pe, tol, &mut found) {
@@ -372,6 +389,19 @@ pub(super) fn cone(
         return Some(());
     }
     let den = nz.abs() - s * kk.abs();
+    if den > 0.0 && s != 0.0 {
+        // Less steep than the generators (`den > 0`, so `e > 0`), but by a hair: the generator
+        // nearest the plane leaves it by at most this over the heights. Within the tolerance
+        // that generator is the touch (the depth rule, 63 SS4), as it is for a plane a hair
+        // steeper (below). The exact section is a needle about it or the apex alone, and for a
+        // plane meant to be tangent which of them is the rounding of `nz` and `s kk`.
+        let off = delta.abs() + (v0 - za).abs().max((v1 - za).abs()) * den;
+        if off <= tol {
+            let along = axes.vec(add(scale(e_r, -(nz * kk).signum() * kk), Z));
+            found.line(apex, along, Tangent)?;
+            return Some(());
+        }
+    }
     if nz != 0.0 && den > 0.0 {
         let hc = delta / nz;
         let rc = kk * hc;

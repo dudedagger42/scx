@@ -76,6 +76,9 @@
 //! [`g1_scale`] is the scale search with that as its predicate, not proved monotone.
 
 mod angle;
+mod apart;
+mod carried;
+mod carry_on;
 mod chain;
 mod cliff;
 mod closed;
@@ -86,18 +89,26 @@ mod crossing_ends;
 mod end_fits;
 mod error;
 mod fill;
+mod fit;
 mod flat;
 mod free_cap;
 mod geom;
 mod handoff;
 mod insert;
 pub mod keep_edge;
+mod keep_features;
+mod law_corner;
 mod law_split;
 mod leave;
+mod meridian;
 mod mixed;
+mod narrowing;
 mod on_edge;
+mod open_corners;
 mod overflow;
+mod own_splits;
 mod plan;
+mod planar_bands;
 mod planar_fill;
 mod query;
 mod rib_march;
@@ -106,44 +117,59 @@ mod room;
 mod runout;
 mod seam_pieces;
 mod setback;
+mod short_seam;
 mod size;
+mod split_support;
+mod taken_whole;
+mod tangent_roll;
 mod tight;
+mod too_small;
 mod touch;
 mod trace;
 mod turn;
+mod turned_back;
 mod unroll;
+mod vertex_chamfer;
 mod wedge;
 
+pub use carried::{
+    CarriedFace, CarryError, LEAN, SQUARE, carried_faces, past_edge_outline, slab_outline,
+};
 pub use chain::{Chain, Link, sides};
+pub use corner::curved::certify::CurvedFillWhy;
 pub use corner::{
-    BlendOptions, ChamferCorner, ContinuityDemand, CornerError, CornerEvent, CornerRoute,
-    EdgeSetback, Fallback, SetBack, SetbackError, SetbackWhy, SweptRefusal, TurnChoice, TurnKind,
-    classify, setbacks,
+    BlendOptions, ChamferCorner, CornerError, CornerEvent, CornerRoute, EdgeSetback, Fallback,
+    SetBack, SetbackError, SetbackWhy, SweptRefusal, TurnChoice, TurnKind, classify, setbacks,
 };
 pub use crease::CreaseError;
 pub use error::{PlanError, TraceError};
-pub use fill::{
-    FillContinuity, FillError, SetbackFill, SmoothFill, g1_scale, setback_fill, setback_fill_g2,
-};
-pub use geom::{BlendFace, Crest, FaceEnd, FaceRail, GeomError, Rib, Spoke, faces};
-pub use insert::{Blended, InsertError, MadeFace, MadeFill, NoItems, blend, blend_with};
+pub use fill::{FillError, FillMade, GraphMade, SetbackFill, g1_scale, setback_fill};
+pub use fit::FIT_BASIS;
+pub use geom::{BlendFace, Crest, FaceEnd, FaceRail, GeomError, Lens, Rib, Spoke, faces};
+pub use insert::{Blended, FitSite, InsertError, MadeFace, MadeFill, NoItems, blend, blend_with};
+pub use keep_features::KeepError;
 pub use leave::{Leave, leaves};
 pub use mixed::{
     ConcaveNxNStep, MixedError, MixedPoint, MixedStep, MixedVertices, ThreeTwoPoint, ThreeTwoStep,
     mixed_vertices,
 };
+pub use open_corners::{Hole, HoleEdge, OpenBlended, OpenError, blend_open};
 pub use overflow::{OverflowPlan, Roll, RollWhy, plan_overflow};
 pub use plan::{
     Bend, BlendAsk, Corner, CornerKind, EndKind, JoinKind, Overflow, Plan, Planned, plan,
     plan_across_seams,
 };
 pub use planar_fill::PlanarFillRefusal;
-pub use query::edge_faces_along;
+pub use query::{SIDES_CHAIN_TURN, SIDES_LEAN_APART, edge_faces_along, sides_kept_along_chains};
 pub use room::{Breaker, BreaksThrough};
 pub use setback::{
-    HoleError, HoleSection, Monotone, ScaleClaim, ScaleFound, ScaleGrid, ScaleProof, ScaleSearch,
-    ScaleWhy, SectionForm, SetbackHole, Spring, SpringForm, open_scale, scaled_options,
-    search_scale, setback_hole,
+    CurvedFace, HoleError, HoleSection, Monotone, ScaleClaim, ScaleFound, ScaleGrid, ScaleProof,
+    ScaleSearch, ScaleWhy, SectionForm, SetbackHole, Spring, SpringForm, SpringWhy, open_scale,
+    scaled_options, search_scale, setback_hole,
 };
 pub use size::{AtWedge, Chamfer, EdgeLaw, LAW_PIECES, LAW_PLACES, Size, SizeError, law_at_wedge};
 pub use trace::{Run, Trace, TraceEnd, trace, trace_across_seams, trace_past};
+pub use vertex_chamfer::{
+    VertexChamfer, VertexChamferRefusal, VertexCorner, VertexCornerEdge, VertexCut, corner_cuts,
+    vertex_chamfers, vertex_corner,
+};

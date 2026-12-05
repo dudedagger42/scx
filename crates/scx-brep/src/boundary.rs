@@ -913,9 +913,17 @@ fn split(seg: &Seg<'_>, a: f64, b: f64, r: u8, q: (Ivl, Ivl)) -> f64 {
 }
 
 /// `∫ (u - c) v' dt` over `[a, b]` of `curve`, enclosed: the mean value form
-/// `(b - a) (u(I) - c) v'(I)`; where `taylor` and the curve is smooth over the part (an
-/// ellipse, parabola or hyperbola, or a NURBS curve with no knot inside it), met with the
-/// second-order Taylor form about a middle `m`,
+/// `(b - a) (u(I) - c) v'(I)`. Where `taylor` (the first form left the sign open), it is met
+/// with the split at the middle `m`, `(u(m) - c) (v(b) - v(a)) + (b - a) (u(I) - u(m)) v'(I)`,
+/// exact because `∫ (u - c) v' = (u(m) - c) ∫ v' + ∫ (u - u(m)) v'`. Its first term's width is
+/// the point values' rounding, not `(b - a) |u - c|` times the width of `v'`, and its second
+/// term's width falls as the part's length squared times the width of `v'` alone: a part whose
+/// `v'` is wide (a pcurve through a moved chart) gains most. `u(m)`, `v(a)` and `v(b)` are
+/// interval point values of the same pcurve, lifted as its enclosures are, so the difference
+/// is the curve's own; where one is not finite (at a pole or a chart's singular spot) the part
+/// keeps its other forms (PF940). And where the curve is smooth over the part (an ellipse,
+/// parabola or hyperbola, or a NURBS curve with no knot inside it), met with the second-order
+/// Taylor form about `m`,
 /// `(b - a) g(m) + g'(m) ∫ (t - m) + g''(I) ∫ (t - m)^2 / 2` with `g = (u - c) v'` and
 /// `g'' = u'' v' + 2 u' v'' + (u - c) v'''`, whose remainder is enclosed so because
 /// `(t - m)^2 >= 0` (Moore, Kearfott and Cloud, *Introduction to Interval Analysis*,
@@ -931,10 +939,17 @@ fn part_area(curve: &Curve2, a: f64, b: f64, c: Ivl, taylor: bool) -> Ivl {
         Curve2::Nurbs(n) => !n.knots().iter().any(|&t| a < t && t < b),
         _ => false,
     };
-    if !(taylor && smooth) {
+    if !taylor {
         return first;
     }
     let m = 0.5 * (a + b);
+    let first = meet(
+        first,
+        split_at_middle(curve, [a, m, b], c, w, j.point.x, d.y),
+    );
+    if !smooth {
+        return first;
+    }
     let p = curve.jet_over::<Ivl, 2>(Ivl::from(m), Approach::Above);
     let [p1, p2] = p.d;
     let um = p.point.x - c;
@@ -947,12 +962,32 @@ fn part_area(curve: &Curve2, a: f64, b: f64, c: Ivl, taylor: bool) -> Ivl {
     let m1 = (rb * rb - ra * ra) * Ivl::from(0.5);
     let m2 = (rb * rb * rb - ra * ra * ra) / Ivl::from(6.0);
     let second = w * g + g1 * m1 + g2 * m2;
-    let (lo, hi) = (first.lo.max(second.lo), first.hi.min(second.hi));
-    if second.is_finite() && lo <= hi {
-        Ivl::new(lo, hi)
-    } else {
-        first
-    }
+    meet(first, Some(second))
+}
+
+/// The split form of [`part_area`] over `[a, b]`, `m` its middle and `w` its width:
+/// `(u(m) - c) (v(b) - v(a)) + w (u_box - u(m)) dv_box`, `u_box` and `dv_box` the part's
+/// enclosures of `u` and `v'`. `None` where a point value is not finite.
+fn split_at_middle(
+    curve: &Curve2,
+    [a, m, b]: [f64; 3],
+    c: Ivl,
+    w: Ivl,
+    u_box: Ivl,
+    dv_box: Ivl,
+) -> Option<Ivl> {
+    let (pa, pm, pb) = (at(curve, a)?, at(curve, m)?, at(curve, b)?);
+    Some((pm.x - c) * (pb.y - pa.y) + w * (u_box - pm.x) * dv_box)
+}
+
+/// `known` narrowed by `other`, both enclosures of one value: `known` alone where `other` is
+/// missing or not finite, or where rounding has put them apart.
+fn meet(known: Ivl, other: Option<Ivl>) -> Ivl {
+    let Some(o) = other.filter(|o| o.is_finite()) else {
+        return known;
+    };
+    let (lo, hi) = (known.lo.max(o.lo), known.hi.min(o.hi));
+    if lo <= hi { Ivl::new(lo, hi) } else { known }
 }
 
 /// What a piece adds to the signed area: its enclosure, or the curved part `[lo, hi]` of
@@ -1761,5 +1796,148 @@ mod tests {
         assert_eq!(side(&f, 0.5, 0.5), Some(UvSide::Inside));
         assert_eq!(side(&f, -0.5, 0.5), Some(UvSide::Outside));
         assert_eq!(side(&f, 0.0, 0.5), Some(UvSide::Near));
+    }
+    /// The band on a cylinder of radius 4, its frame moved `far` from the origin and turned,
+    /// between two sections of it by planes tilted by `tilt` about its x axis, `h` apart along
+    /// it, run in `sense`: each section's pcurve goes through the chart, its `v'` enclosed
+    /// from the 3-D curve's box. The band's area is `h` times the period.
+    fn band(far: f64, h: f64, tilt: f64, sense: Sense) -> FaceRecord {
+        use std::sync::Arc;
+
+        use scx_curve::{Chart, ChartKind, Curve, Ellipse, OnChart};
+        use scx_num::vector3d::{Point3, Vec3};
+        let r = Length::from_mm(4.0);
+        let fr = Frame::new(
+            Point3::new(far, -0.7 * far, 0.3 * far),
+            Vec3::new(0.2, 0.3, 1.0),
+            Vec3::X,
+        )
+        .unwrap();
+        let s = Surface::Cylinder(Cylinder::new(fr, r, Sense::Forward).unwrap());
+        let period = TAU * r.mm();
+        let chart = Chart::new(fr, Sense::Forward, ChartKind::Cylinder { radius: r }).unwrap();
+        let over = Extent1d::new(0.0, TAU).unwrap();
+        let ring = |z: f64| {
+            let n = fr.z().as_vec() + fr.x().as_vec() * tilt;
+            let at = Frame::new(
+                fr.origin() + fr.z().as_vec() * z,
+                n,
+                fr.y().as_vec().cross(n),
+            );
+            let semi = Length::from_mm(r.mm() * fmath::hypot(1.0, tilt));
+            let c = Ellipse::new(at.unwrap(), semi, r, Sense::Forward).unwrap();
+            let reference = [Point2::new(0.0, z), Point2::new(period, z)];
+            Curve2::OnChart(Arc::new(
+                OnChart::new(Curve::Ellipse(c), chart, over, reference).unwrap(),
+            ))
+        };
+        let (lo, hi) = (ring(0.0), ring(h));
+        let (a, b) = (
+            [lo.point(0.0), lo.point(TAU)],
+            [hi.point(0.0), hi.point(TAU)],
+        );
+        let pc = |curve: Curve2, sense: Sense| {
+            EdgeUse::new(
+                EdgeId::from_raw(0),
+                sense,
+                UseGeom::Pcurve {
+                    curve,
+                    interval: over,
+                },
+            )
+        };
+        let line = |p: Point2, q: Point2| seg((p.x, p.y), (q.x, q.y));
+        let mut uses = vec![
+            pc(lo, Sense::Forward),
+            line(a[1], b[1]),
+            pc(hi, Sense::Reversed),
+            line(b[0], a[0]),
+        ];
+        if sense == Sense::Reversed {
+            uses = vec![
+                pc(ring(h), Sense::Forward),
+                line(b[1], a[1]),
+                pc(ring(0.0), Sense::Reversed),
+                line(a[0], b[0]),
+            ];
+        }
+        face(s, vec![LoopRecord::new(uses)])
+    }
+
+    fn sign(f: &FaceRecord) -> Option<Ordering> {
+        Tree::build(f, None).and_then(|mut t| t.area_sign(f, None))
+    }
+
+    #[test]
+    fn a_thin_band_on_a_moved_cylinder_has_its_sign_decided() {
+        // The mean value form's `(u - c) v'` over a part takes `v'`'s width times the part's
+        // distance from the centre, which a band a hundredth high leaves undecided after every
+        // cut; the split at the part's middle takes only the point values' rounding there
+        // (PF940). Run the other way the band is a hole: its sign is negative.
+        for far in [0.0, 1e2, 1e3, 1e4] {
+            assert_eq!(
+                sign(&band(far, 0.01, 0.3, Sense::Forward)),
+                Some(Ordering::Greater),
+                "{far}"
+            );
+            assert_eq!(
+                sign(&band(far, 0.01, 0.3, Sense::Reversed)),
+                Some(Ordering::Less),
+                "{far}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_band_thinner_than_its_rounding_stays_undecided() {
+        // A band whose area is far below the enclosures' rounding keeps no sign, either way
+        // round: the split form narrows a part, it never decides from rounding.
+        for far in [0.0, 1e3] {
+            for tilt in [0.3, 1.0] {
+                for h in [1e-6, 1e-4] {
+                    for sense in [Sense::Forward, Sense::Reversed] {
+                        let s = sign(&band(far, h, tilt, sense));
+                        assert_eq!(s, None, "{far} {tilt} {h} {sense:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_split_form_holds_the_integral_and_narrows_it() {
+        // Each part of a section's pcurve, against the integral by Simpson's rule on 2^12
+        // steps (an ellipse's pcurve is smooth, so its error is far below the enclosures').
+        let f = band(1e3, 1.0, 0.3, Sense::Forward);
+        let UseGeom::Pcurve { curve, .. } = &f.loops[0].uses[0].geom else {
+            panic!("a pcurve");
+        };
+        let c = Ivl::from(1.5);
+        let g = |t: f64| {
+            let j = curve.jet::<1>(t, Approach::Above);
+            (j.point.x - 1.5) * j.d[0].y
+        };
+        let mut narrower = 0;
+        for (a, b) in parts(0.0, TAU, 16) {
+            let n = 4096;
+            let h = (b - a) / f64::from(n);
+            let inner: f64 = (1..n)
+                .map(|k| if k % 2 == 1 { 4.0 } else { 2.0 } * g(a + h * f64::from(k)))
+                .sum();
+            let want = (g(a) + g(b) + inner) * h / 3.0;
+            let first = part_area(curve, a, b, c, false);
+            let both = part_area(curve, a, b, c, true);
+            let slack = 1e-12 * want.abs().max(1.0);
+            assert!(
+                both.lo - slack <= want && want <= both.hi + slack,
+                "{a}: {want} {both:?}"
+            );
+            assert!(both.lo >= first.lo && both.hi <= first.hi);
+            if both.hi - both.lo < 0.5 * (first.hi - first.lo) {
+                narrower += 1;
+            }
+        }
+        // The split form narrows most parts by at least half.
+        assert!(2 * narrower > 16, "{narrower}");
     }
 }

@@ -87,6 +87,10 @@ use crate::sphere::Sphere;
 use crate::surface::Surface;
 use crate::torus::Torus;
 
+mod shape;
+
+pub use shape::{RevolvedShape, RuledShape, Rulings, SurfaceShape, surface_shape};
+
 const EPS: f64 = f64::EPSILON;
 const ABOVE: [Approach; 2] = [Approach::Above, Approach::Above];
 /// The candidates' grid, inside the extent: `GRID x GRID`.

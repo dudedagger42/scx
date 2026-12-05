@@ -1,0 +1,72 @@
+// Written for solidcorex. Apache-2.0.
+// The kinds of `Owed` (`cert.rs`), one line each, in order: `Name = code, "word", "pin method";`
+// with the doc in `owed/<Name>.md`. A new kind is a new last line and a new doc file; its code
+// is the record byte the coordinator gives it ("Owed 117"), never reused. Git merges this file
+// as a union of lines (`.gitattributes`), so keep every entry on one line and change nothing
+// else here: an edited line merged against another edit keeps both and fails to build.
+owed_kinds! {
+    RibTrace = 0, "rib_trace", "solidcore::blend::fillet_geom::p2::srf_srf_intersection_with_context";
+    OverflowNotLine = 1, "overflow_not_line", "solidcore::blend::fillet_overflow::extend";
+    SetbackNotPlanar = 2, "setback_not_planar", "solidcore::blend::blend_setback::curved::graph_g1_curved";
+    TraceAtSeam = 3, "trace_at_seam", "solidcore::blend::fillet_intersector::FilletIntersector::test_span_accuracy";
+    RailsCross = 4, "rails_cross", "solidcore::blend::fillet_solver::p2::FilletSolver::rail_rail_intersect";
+    FarNetSpan = 5, "far_net_span", "solidcore::blend::fillet_section::certificate::gn_certify_span_reusing";
+    RibTangentEnd = 6, "rib_tangent_end", "solidcore::blend::fillet_geom::tangent_end_rib::tangent_end_rib_with";
+    NurbsEdgeFoot = 7, "nurbs_edge_foot", "solidcore::curve::curve::p6::Curve::drop_point";
+    MitreNet = 8, "mitre_net", "solidcore::blend::fillet_intersector::FilletIntersector::test_span_accuracy";
+    TracedSpan = 9, "traced_span", "solidcore::intersect::surface_intersector::p1::SurfaceIntersector::test_span_accuracy";
+    SideFaceTurn = 10, "side_face_turn", "solidcore::blend::fillet_geom::p5::FilletBrep::calc_fillet_int_side_face_with_context_and_error_info";
+    MatchSeam = 11, "match_seam", "solidcore::nurbs::srf_match::match_boundary";
+    MixedCorner = 12, "mixed_corner", "solidcore::blend::blend_corner::mixed::calc_mixed_edge_geom";
+    VertexGapCap = 13, "vertex_gap_cap", "solidcore::offset::offset_executive::step_gaps::OffsetExecutive::cap_vertex_gaps";
+    ProjectTrim = 14, "project_trim", "solidcore::topology::face::p2::create_curves_by_trimming";
+    ChannelFill = 15, "channel_fill", "solidcore::prism::fill::arc_clearance";
+    ApexCrossing = 16, "apex_crossing", "solidcore_ops::sweep::loft_to_point";
+    SurfaceHealth = 17, "surface_health", "solidcore::surface::surface::assert_valid::Surface::assert_valid";
+    PaperGaps = 23, "paper_gaps", "solidcore::geom::paper_gaps::cut";
+    TraceContraction = 22, "trace_contraction", "solidcore::blend::fillet_intersector::FilletIntersector::test_span_accuracy";
+    ProjectFit = 25, "project_fit", "solidcore::surface::surface::p7::Surface::create_parallel_projection_curves_in";
+    SurfaceCover = 26, "surface_cover", "solidcore::surface::surface::p3::Surface::cover_coincident_surface_inner";
+    HelixTilt = 30, "helix_tilt", "crates/kernel/src/helix.rs::helix_profile";
+    BoundaryContinuity = 32, "boundary_continuity", "solidcore::nurbs::network::network_surface";
+    CoonsFold = 109, "coons_fold", "solidcore::topology::brep::sheet::face_spline_sheet";
+    PathSkin = 37, "path_skin", "solidcore::nurbs::srf_adv::p6::create_sweep_scale_traced";
+    SurfaceClosure = 40, "surface_closure", "solidcore::surface::surface::p7::base_is_closed";
+    ThreeTwoRib = 27, "three_two_rib", "solidcore::blend::fillet_corner::topology::mixed_3x2::FilletCorner::make_3x2_mixed_corner_topology";
+    GeodesicOffset = 44, "geodesic_offset", "solidcore::curve::geodesic_offset::geodesic_offset";
+    CreaseTrim = 33, "crease_trim", "solidcore::blend::fillet_executive::session::trim_at_creases::FilletSession::trim_at_creases";
+    TangentContact = 45, "tangent_contact", "solidcore::intersect::surface_intersector::p1::SurfaceIntersector::test_span_accuracy";
+    ChordTouch = 36, "chord_touch", "crates/sketch/src/profiles.rs::chord_crossing_from_sampling";
+    CoincidentRange = 47, "coincident_range", "solidcore::surface::surface::p8::Surface::coincident_drop";
+    BoundaryCurve = 106, "boundary_curve", "solidcore::intersect::surface_intersector::p3::SurfaceIntersector::find_boundary_start_points_under";
+    CoincidentPatches = 105, "coincident_patches", "solidcore::surface::surface::p8::Surface::base_coincidence_check";
+    MorphFit = 48, "morph_fit", "solidcore::deform::brep::deform_brep";
+    FootNet = 50, "foot_net", "solidcore::blend::foot_blend::FootBlend::prove_feet";
+    ColumnRise = 51, "column_rise", "solidcore::query::face_rise::spline_face_rise";
+    CrestMarch = 52, "crest_march", "solidcore::blend::blend_corner::end::cap_end_whose_rail_misses_side_edge";
+    FacesJoint = 54, "faces_joint", "solidcore::blend::foot_blend::FootBlend::of_faces";
+    TrimShape = 56, "trim_shape", "solidcore::nurbs::b_spline_curve::p3::BSplineCurve::assert_valid_with";
+    SpineFrame = 60, "spine_frame", "solidcore::nurbs::srf_adv::p4::create_b_vectors";
+    FootRamp = 62, "foot_ramp", "solidcore::blend::foot_blend::FootBlend::prove_law";
+    RailMeetings = 100, "rail_meetings", "solidcore::blend::fillet_executive::session::touching_rails::SessionObjects::split_touching_rails";
+    RailEnd = 101, "rail_end", "solidcore::blend::fillet_solver::p3::calc_rail_x_edge_with_ops";
+    MovedRound = 103, "moved_round", "solidcore::offset::offset_executive::p1::certified_offset_surface";
+    CurveOnSurface = 99, "curve_on_surface", "solidcore::topology::brep::p1::check_uv_trim_curve_at";
+    VanishingNet = 98, "vanishing_net", "solidcore::blend::fillet_intersector::FilletIntersector::test_span_accuracy";
+    ConvexFill = 107, "convex_fill", "solidcore::blend::blend_setback::certify::certified_convex";
+    SeamWinding = 108, "seam_winding", "solidcore_step::assembly::seams::spline_axis_in";
+    GuidedFit = 110, "guided_fit", "solidcore::geom::form_fill::rechart::chart::Source::measure";
+    TangentTrace = 117, "tangent_trace", "solidcore::intersect::surface_intersector::tangent_curves::find_tangent_curves";
+    InteriorStart = 118, "interior_start", "solidcore::intersect::surface_intersector::p4::SurfaceIntersector::find_interior_curves_from_node_pairs";
+    FilletRibs = 121, "fillet_ribs", "solidcore::blend::identify_fillet::test_for_fillet_surface_u_or_v";
+    FitSize = 129, "fit_size", "solidcore::blend::fillet_executive::session::fit_size::bands_meet_at";
+    TraceOnRound = 130, "trace_on_round", "solidcore::blend::fillet_intersector::FilletIntersector::test_span_accuracy";
+    ShapeSamples = 115, "shape_samples", "solidcore::nurbs::crv_nurb::Curve::get_type";
+    ChordArrangement = 125, "chord_arrangement", "solidcore::prism::profile::flat_pieces";
+    SurfaceShapeSamples = 116, "surface_shape_samples", "solidcore::nurbs::srf_nurb::Surface::surface_type";
+    SizeSamples = 132, "size_samples", "solidcore::nurbs::nurbs_srf::compute_surf_constants";
+    MeetingOverlapSampled = 133, "meeting_overlap_sampled", "solidcore::curve::curve::p6::Curve::global_coincidence_checker";
+    NetSpanFloor = 134, "net_span_floor", "solidcore::blend::fillet_section::certificate::gn_certify_span_reusing";
+    ReachSampled = 136, "reach_sampled", "solidcore::offset::offset_executive::reach::local_extension_reach";
+    RunAlongSampled = 135, "run_along_sampled", "solidcore::intersect::curve_class::p7::CurveClassification::classify_face_interval";
+}

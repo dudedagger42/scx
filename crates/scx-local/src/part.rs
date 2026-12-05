@@ -34,14 +34,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::op::Cx;
 use scx_brep::{
-    Brep, Changes, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, FaceId, FaceSide, Fin, LoopRecord,
-    Origin, UseGeom, VertexId,
+    Absent, Brep, Changes, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, FaceId, FaceSide, Fin,
+    LoopRecord, Origin, UseGeom, VertexId, VertexRecord,
 };
 use scx_num::frame::Sense;
 use scx_nurbs::Approach;
 use scx_surface::Surface;
 
 use crate::draft::out_side;
+use crate::error::LocalDefect;
 
 /// A body with the touches of its replaced faces parted.
 pub(crate) struct Parted {
@@ -54,10 +55,10 @@ pub(crate) struct Parted {
 }
 
 /// One end of an edge: the edge, and whether it is the start (`0`) or the end (`1`).
-type End = (EdgeId, usize);
+pub(crate) type End = (EdgeId, usize);
 
 /// A face's uses while its loops are joined again: which use follows each.
-struct Ring {
+pub(crate) struct Ring {
     uses: Vec<EdgeUse>,
     /// The edge each use was on.
     was: Vec<EdgeId>,
@@ -197,29 +198,14 @@ pub(crate) fn part(body: &Brep, new: &BTreeMap<FaceId, Surface>, cx: &Cx<'_>) ->
         }
         let draft = draft.get_or_insert_with(|| body.edit());
         let mut made = vec![v];
-        for fan in fans.iter().skip(1) {
-            let mut record = scx_brep::VertexRecord::new(body.vertex(v)?.point());
-            record
-                .accuracy
-                .clone_from(&body.vertex(v)?.record().accuracy);
-            let w = draft.add_vertex(record).ok()?;
-            draft.derive(w, Origin::Vertex(v)).ok()?;
-            for &(e, k) in fan {
-                *ends.get_mut(&e)?.get_mut(k)? = w;
-            }
-            made.push(w);
-        }
+        made.extend(split_ends(body, draft, v, &fans, &mut ends).ok()?);
         split.push(made);
     }
     if split.is_empty() {
         return None;
     }
     let mut draft = draft?;
-    for (&e, &to) in &ends {
-        if draft.edge(e)?.geometry().ends != to {
-            draft.edge_mut(e)?.ends = to;
-        }
-    }
+    write_ends(&mut draft, &ends)?;
     let mut shared = BTreeSet::new();
     for (&f, ring) in &rings {
         let held: BTreeSet<VertexId> = ring
@@ -290,7 +276,7 @@ fn passed_twice(body: &Brep, at: &BTreeSet<VertexId>) -> Option<BTreeSet<VertexI
 /// The fans of faces at `v`, each the edge ends they hold (module docs), the first edge's
 /// first. The loops of a face that passes `v` in more than one of them are joined again
 /// within each. `None` where such a face's passes do not pair up in a fan.
-fn fans(
+pub(crate) fn fans(
     v: VertexId,
     ends: &BTreeMap<EdgeId, [VertexId; 2]>,
     rings: &mut BTreeMap<FaceId, Ring>,
@@ -362,9 +348,49 @@ fn fans(
     Some(by.into_values().collect())
 }
 
+/// A vertex of its own at `v` for each fan past the first, made from it with its point and
+/// accuracy, and the fan's edge ends in `ends` moved onto it: the new vertices, in fan order.
+pub(crate) fn split_ends(
+    body: &Brep,
+    draft: &mut Draft,
+    v: VertexId,
+    fans: &[Vec<End>],
+    ends: &mut BTreeMap<EdgeId, [VertexId; 2]>,
+) -> Result<Vec<VertexId>, LocalDefect> {
+    let absent = |entity| LocalDefect::Absent(Absent { entity });
+    let was = body.vertex(v).ok_or_else(|| absent(v.into()))?;
+    let mut made = Vec::new();
+    for fan in fans.iter().skip(1) {
+        let mut record = VertexRecord::new(was.point());
+        record.accuracy.clone_from(&was.record().accuracy);
+        let w = draft.add_vertex(record).map_err(LocalDefect::Full)?;
+        draft
+            .derive(w, Origin::Vertex(v))
+            .map_err(|_| absent(w.into()))?;
+        for &(e, k) in fan {
+            if let Some(slot) = ends.get_mut(&e).and_then(|at| at.get_mut(k)) {
+                *slot = w;
+            }
+        }
+        made.push(w);
+    }
+    Ok(made)
+}
+
+/// `ends` written to the draft's edges where they changed. `None` where an edge is not the
+/// draft's.
+pub(crate) fn write_ends(draft: &mut Draft, ends: &BTreeMap<EdgeId, [VertexId; 2]>) -> Option<()> {
+    for (&e, &to) in ends {
+        if draft.edge(e)?.geometry().ends != to {
+            draft.edge_mut(e)?.ends = to;
+        }
+    }
+    Some(())
+}
+
 impl Ring {
     /// The uses of `face`, each on the edge `on` puts it.
-    fn of(
+    pub(crate) fn of(
         face: &scx_brep::FaceRecord,
         id: FaceId,
         on: &BTreeMap<(FaceId, EdgeId, bool), EdgeId>,
@@ -410,7 +436,7 @@ impl Ring {
     /// Writes the loops to `face` where they changed, the outer one first: of the pieces of
     /// an outer loop cut up, the widest. `None` where a face not on a plane has its first
     /// loop cut up.
-    fn write(&self, body: &Brep, draft: &mut Draft, face: FaceId) -> Option<()> {
+    pub(crate) fn write(&self, body: &Brep, draft: &mut Draft, face: FaceId) -> Option<()> {
         if !self.cut {
             return Some(());
         }

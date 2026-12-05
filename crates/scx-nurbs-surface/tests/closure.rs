@@ -25,7 +25,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::KnotVector;
 use scx_nurbs_surface::closure::{
     BASIS, End, JOIN_ANGLE_DEG, Join, Order, Tol, closes, closure, ends_within, join, knot_joins,
-    periodic,
+    periodic, third_join,
 };
 use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
 
@@ -602,4 +602,132 @@ fn the_copies_bounds_hold_where_the_ends_are_apart() {
             }
         }
     }
+}
+
+/// Where a net is cut into faces: at a knot it is only C0 across, where the partials of the two
+/// sides do not run one way. A joint between collinear lines, of one length or of two, or
+/// between a circle's quarter arcs is no cut; a corner, a line turning back, and a row a net of
+/// degree 1 turns at are.
+#[test]
+fn a_net_is_cut_where_its_partials_jump() {
+    let net = |x: [P; 3], rise: [f64; 3]| {
+        let rows: Vec<Vec<P>> = x
+            .iter()
+            .map(|&[a, b, _]| rise.iter().map(|&z| [a, b, z]).collect())
+            .collect();
+        let k = kv(1, &[0.0, 0.0, 1.0, 2.0, 2.0]);
+        surface(k.clone(), k, &rows, None)
+    };
+    let cuts = |s: &NurbsSurface<3>| [s.cuts(ParamAxis::U), s.cuts(ParamAxis::V)];
+    let even = [[0.0; 3], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let longer = [[0.0; 3], [4.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let corner = [[0.0; 3], [5.0, 0.0, 0.0], [5.0, 5.0, 0.0]];
+    let back = [[0.0; 3], [5.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+    let (level, uneven) = ([0.0, 1.0, 2.0], [0.0, 1.0, 3.0]);
+    assert_eq!(cuts(&net(even, level)), [vec![], vec![]]);
+    assert_eq!(cuts(&net(longer, level)), [vec![], vec![]]);
+    assert_eq!(cuts(&net(corner, uneven)), [vec![1.0], vec![]]);
+    assert_eq!(cuts(&net(back, level)), [vec![1.0], vec![]]);
+    assert_eq!(cuts(&cylinder(2.0)), [vec![], vec![]]);
+    // Unequal lines over equal ones: the factor between the two sides differs along the joint.
+    let k = kv(1, &[0.0, 0.0, 1.0, 2.0, 2.0]);
+    let rows: Vec<Vec<P>> = [(0.0, 0.0), (4.0, 5.0), (10.0, 10.0)]
+        .map(|(x, y)| vec![[x, 0.0, 0.0], [y, 0.0, 1.0]])
+        .to_vec();
+    let line = kv(1, &[0.0, 0.0, 1.0, 1.0]);
+    assert_eq!(
+        cuts(&surface(k.clone(), line.clone(), &rows, None)),
+        [vec![], vec![]]
+    );
+    // The same with a corner at one end only.
+    let rows: Vec<Vec<P>> = [(0.0, 0.0), (4.0, 1.0), (10.0, 0.0)]
+        .map(|(x, y)| vec![[x, 0.0, 0.0], [x, y, 1.0]])
+        .to_vec();
+    assert_eq!(
+        cuts(&surface(k, line.clone(), &rows, None)),
+        [vec![1.0], vec![]]
+    );
+    // A line of length 5 and the quarter arc of radius 5 tangent to it: two shapes.
+    let k = kv(2, &[0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0]);
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let rows: Vec<Vec<P>> = [(-5.0, 0.0), (-2.5, 0.0), (0.0, 0.0), (5.0, 0.0), (5.0, 5.0)]
+        .map(|(x, y)| vec![[x, y, 0.0], [x, y, 1.0]])
+        .to_vec();
+    let weights = [1.0, 1.0, 1.0, w, 1.0].map(|w| vec![w; 2]).to_vec();
+    assert_eq!(
+        cuts(&surface(k, line, &rows, Some(&weights))),
+        [vec![1.0], vec![]]
+    );
+}
+
+// The third derivative of a join (the pin's G3 and C3 grades): the unit circle's third
+// derivative at (1, 0, 0) is (0, -1, 0), and the Taylor test reads a join's third derivatives
+// against the second order's reparametrisation.
+#[test]
+fn third_order_of_curve_ends() {
+    let a = end([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]);
+    let t = Vec3::new(0.0, -1.0, 0.0);
+    let g = join(&a, &a, JOIN_ANGLE_DEG).unwrap();
+    // the same end twice: C3
+    let j = third_join(&a, &a, (t, t), g);
+    assert!(j.geometric && j.parametric);
+    // a third derivative along the tangent: the same Taylor series reparametrised, G3 not C3
+    let j = third_join(&a, &a, (t, t + Vec3::new(0.0, 0.5, 0.0)), g);
+    assert!(j.geometric && !j.parametric);
+    // a third derivative across it: not G3
+    let j = third_join(&a, &a, (t, t + Vec3::new(1e-3, 0.0, 0.0)), g);
+    assert!(!j.geometric && !j.parametric);
+    // the same circle at twice the speed: d1, d2, d3 of c(2s) are (0, 2, 0), (-4, 0, 0),
+    // (0, -8, 0): G3 (a reparametrisation of one curve), not C3
+    let b = end([1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [-4.0, 0.0, 0.0]);
+    let g = join(&a, &b, JOIN_ANGLE_DEG).unwrap();
+    let j = third_join(&a, &b, (t, Vec3::new(0.0, -8.0, 0.0)), g);
+    assert!(j.geometric && !j.parametric);
+    // only a geometric G2 join is graded further
+    let c = end([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-2.0, 0.0, 0.0]);
+    let g = join(&a, &c, JOIN_ANGLE_DEG).unwrap();
+    assert_eq!(g.geometric, Order::One);
+    assert!(!third_join(&a, &c, (t, t), g).geometric);
+    // second derivatives (+-1e200, 1, 0) along equal unit tangents are G2 (curvature 1) but not
+    // G3 by the Taylor test, whose gap is about 6e200; the overflowing gap must not pass
+    let ahead = end([1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [1e200, 1.0, 0.0]);
+    let behind = end([1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [-1e200, 1.0, 0.0]);
+    let g = join(&ahead, &behind, 1.0).unwrap();
+    assert_eq!(g.geometric, Order::Two);
+    assert!(!third_join(&ahead, &behind, (Vec3::ZERO, Vec3::ZERO), g).geometric);
+}
+
+/// The pin's `find_knots_by_max_continuity`: a crease at 1 (C0), an even straight run on at 2
+/// (smooth), a speed jump at 3 (G1G2, below C1 on the pin's ladder).
+#[test]
+fn knots_up_to_a_join_follow_the_pin_s_ladder() {
+    let s = strip(
+        &[
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (2.0, 0.0, 1.0),
+            (3.0, 0.0, 2.0),
+            (5.0, 0.0, 4.0),
+        ],
+        &[0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0],
+    );
+    let k = knot_joins(&s, ParamAxis::U);
+    let c0 = Join {
+        geometric: Order::Zero,
+        parametric: Order::Zero,
+    };
+    let g1g2 = Join {
+        geometric: Order::Two,
+        parametric: Order::Zero,
+    };
+    let c1 = Join {
+        geometric: Order::One,
+        parametric: Order::One,
+    };
+    assert_eq!(k.knots_up_to(c0, false), [1.0]);
+    assert_eq!(k.knots_up_to(g1g2, false), [1.0, 3.0]);
+    assert_eq!(k.knots_up_to(c1, false), [1.0, 3.0]);
+    assert_eq!(k.knots_up_to(Join::TOP, false), [1.0, 2.0, 3.0]);
+    assert_eq!(k.knots_up_to(g1g2, true), [3.0]);
+    assert_eq!(k.knots_up_to(c1, true), Vec::<f64>::new());
 }

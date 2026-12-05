@@ -749,7 +749,12 @@ pub(crate) fn finding_key(f: &Finding) -> (u8, Entity, Option<Entity>, u8, u64) 
         Finding::RadialOrder { edge, at, .. } => {
             (14, Entity::Edge(*edge), None, 0, at.lo.to_bits())
         }
+        Finding::LoopsCross { face, a, b, .. } => loops_key(18, *face, *a, *b),
+        Finding::EdgesOverlap { face, a, b, .. } => loops_key(19, *face, *a, *b),
         Finding::SurfaceFlaw { face, .. } => (16, Entity::Face(*face), None, 0, 0),
+        Finding::LoopNotNested { face, inner, .. } => {
+            (20, Entity::Face(*face), None, 0, *inner as u64)
+        }
         Finding::TrimShape {
             face,
             edge,
@@ -764,6 +769,17 @@ pub(crate) fn finding_key(f: &Finding) -> (u8, Entity, Option<Entity>, u8, u64) 
             at.to_bits(),
         ),
     }
+}
+
+/// Two edges of a face; two crossings of one pair stay in the order they were found.
+fn loops_key(
+    kind: u8,
+    face: FaceId,
+    a: EdgeId,
+    b: EdgeId,
+) -> (u8, Entity, Option<Entity>, u8, u64) {
+    let b = u64::from(b.raw());
+    (kind, Entity::Face(face), Some(Entity::Edge(a)), 0, b)
 }
 
 /// The sort key of an undecided question, as [`finding_key`].
@@ -806,6 +822,7 @@ pub(crate) fn undecided_key(u: &Undecided) -> (u8, Entity, Option<Entity>, u8, u
         Undecided::FacesTangent { a, b, .. } => {
             (13, Entity::Face(*a), Some(Entity::Face(*b)), 0, 0)
         }
+        Undecided::LoopsCross { face, a, b, .. } => loops_key(18, *face, *a, *b),
         Undecided::RadialOrder { edge, at, .. } => {
             (14, Entity::Edge(*edge), None, 0, at.lo.to_bits())
         }

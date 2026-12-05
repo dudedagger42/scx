@@ -1,0 +1,230 @@
+// Written for solidcorex. Apache-2.0.
+//! A vertex where the body touches itself split into one vertex per fan of faces, and two
+//! such vertices joined again (the pin's `vertex_fans::split_vertex_by_fans` and
+//! `join_vertex_fans`, the fork's `SmBrep::SplitVertexByFans` / `JoinVertexFans`).
+//!
+//! - [`split_vertex_fans`]: the fans are those of the parting of a touch ([`crate::part`],
+//!   `PF741`): the edge ends at the vertex, joined through the corners of the faces they
+//!   bound. Every fan but the first (the one holding the lowest edge's first end there) gets a
+//!   vertex of its own at the vertex's point, with its accuracy, made from it in the
+//!   lineage. A vertex with one fan, with a wire edge ending there, or whose fans share an
+//!   edge (a closed edge's two ends in two fans) is left as it is, as the pin leaves it.
+//! - [`join_vertex_fans`]: the inverse. The other vertex's edge ends move to the survivor and
+//!   the other vertex is merged into it. The two must be within the larger of their reaches
+//!   (the zone, or a recorded accuracy past it) and share no edge.
+//!
+//! The split changes no geometry, so the body's volume and area are as they were.
+//!
+//! Differences from the pin. A face whose loop passes the vertex more than once (a face that
+//! touches itself there) has its loop cut into one loop per fan, as the pin's
+//! `split_pinched_loops` does after a split. The pin's split leaves that loop running through
+//! the two new vertices. Here the face's corners in each fan are joined within the fan, so
+//! each loop runs through one vertex. A face not on a plane whose outer loop would be cut up
+//! so is [`FanUnsupported::CurvedOuter`] (no outer loop is picked there), and passes that do
+//! not pair up within the fans are [`FanUnsupported::Unpaired`]. Both are decided before
+//! anything is written.
+
+use core::fmt;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
+
+use scx_brep::op::{Cx, Done, Outcome, Report};
+use scx_brep::{Absent, Brep, Changes, Entity, VertexId};
+use scx_num::cert::Recorded;
+
+use crate::error::{LocalDefect, LocalError};
+use crate::part::{Ring, fans, split_ends, write_ends};
+use crate::remove::NoItems;
+
+/// Why a vertex is not split or joined.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanRefusal {
+    /// The body has no such vertex.
+    NoVertex,
+    /// The same vertex was named twice.
+    SameVertex,
+    /// The two vertices are farther apart than the larger of their reaches.
+    Apart,
+    /// The two vertices are the two ends of one edge.
+    ShareEdge,
+}
+
+impl fmt::Display for FanRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoVertex => "no such vertex in the body",
+            Self::SameVertex => "the same vertex was named twice",
+            Self::Apart => "the two vertices are not at one point",
+            Self::ShareEdge => "the two vertices bound one edge",
+        })
+    }
+}
+
+/// A split this build does not do yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FanUnsupported {
+    /// A face passes the vertex in more than one fan, and its passes do not pair up within
+    /// the fans.
+    Unpaired,
+    /// A face not on a plane would have its outer loop cut into more than one loop.
+    CurvedOuter,
+}
+
+impl fmt::Display for FanUnsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Unpaired => "a face passes the vertex in ways its fans do not pair",
+            Self::CurvedOuter => "a curved face's outer loop would be cut into several",
+        })
+    }
+}
+
+/// The body with a vertex split by its fans, and the vertices made.
+#[derive(Debug, Clone)]
+pub struct FansSplit {
+    /// The body, what changed and the work done.
+    pub done: Done<NoItems>,
+    /// The new vertices, one for each fan past the first; empty when the vertex was left.
+    pub made: Vec<VertexId>,
+}
+
+impl Outcome for FansSplit {
+    fn body(&self) -> &Brep {
+        &self.done.body
+    }
+
+    fn changes(&self) -> Cow<'_, Changes> {
+        Cow::Borrowed(&self.done.changes)
+    }
+
+    fn into_body(self) -> Brep {
+        self.done.body
+    }
+}
+
+/// `vertex` of `body` split into one vertex per fan of faces (module docs), built in
+/// `body.edit()`.
+///
+/// # Errors
+///
+/// - [`FanRefusal::NoVertex`] (as [`LocalRefusal::Fans`]).
+/// - [`FanUnsupported`] (as [`LocalCause::Fans`]): a face's passes that do not pair, a
+///   curved face's outer loop cut up.
+/// - [`LocalDefect::Finish`]: the split body did not finish.
+pub fn split_vertex_fans(
+    body: &Brep,
+    vertex: VertexId,
+    cx: &mut Cx<'_>,
+) -> Result<FansSplit, LocalError> {
+    let Some(v) = body.vertex(vertex) else {
+        return Err(FanRefusal::NoVertex.into());
+    };
+    cx.stop.check().map_err(|_| LocalError::Stopped)?;
+    let left = || FansSplit {
+        done: Done::new(body.clone(), Changes::default(), Report::empty(0)),
+        made: Vec::new(),
+    };
+    let none = BTreeMap::new();
+    let mut ends = BTreeMap::new();
+    let mut rings: BTreeMap<_, Ring> = BTreeMap::new();
+    for e in v.edges() {
+        if e.fins().len() == 0 {
+            // A wire edge: not a vertex of faces only.
+            return Ok(left());
+        }
+        ends.insert(e.id(), e.geometry().ends);
+        for fin in e.fins() {
+            if let Entry::Vacant(slot) = rings.entry(fin.face) {
+                let face = body.face(fin.face).ok_or_else(|| absent(fin.face.into()))?;
+                slot.insert(Ring::of(face.record(), fin.face, &none));
+            }
+        }
+    }
+    let fans = fans(vertex, &ends, &mut rings).ok_or(FanUnsupported::Unpaired)?;
+    if fans.len() < 2 {
+        return Ok(left());
+    }
+    // Fans sharing an edge: both ends of a closed edge, in two fans.
+    let fan_of: BTreeMap<_, usize> = fans
+        .iter()
+        .enumerate()
+        .flat_map(|(i, fan)| fan.iter().map(move |&(e, _)| (e, i)))
+        .collect();
+    if fans
+        .iter()
+        .enumerate()
+        .any(|(i, fan)| fan.iter().any(|&(e, _)| fan_of.get(&e) != Some(&i)))
+    {
+        return Ok(left());
+    }
+    let mut draft = body.edit();
+    let made = split_ends(body, &mut draft, vertex, &fans, &mut ends)?;
+    write_ends(&mut draft, &ends).ok_or_else(|| absent(vertex.into()))?;
+    for (&f, ring) in &rings {
+        ring.write(body, &mut draft, f)
+            .ok_or(FanUnsupported::CurvedOuter)?;
+    }
+    let (out, changes) = draft
+        .finish(cx.doc)
+        .map_err(|u| LocalError::Defect(LocalDefect::Finish(u.cause)))?;
+    Ok(FansSplit {
+        done: Done::new(out, changes, Report::empty(0)),
+        made,
+    })
+}
+
+/// `other`'s edge ends moved onto `survivor` and `other` merged into it (module docs), built
+/// in `body.edit()`.
+///
+/// # Errors
+///
+/// - [`FanRefusal`] (as [`LocalRefusal::Fans`]): a vertex not in the body, the same vertex
+///   twice, vertices apart or bounding one edge.
+/// - [`LocalDefect::Finish`]: the joined body did not finish.
+pub fn join_vertex_fans(
+    body: &Brep,
+    survivor: VertexId,
+    other: VertexId,
+    cx: &mut Cx<'_>,
+) -> Result<Done<NoItems>, LocalError> {
+    let (Some(a), Some(b)) = (body.vertex(survivor), body.vertex(other)) else {
+        return Err(FanRefusal::NoVertex.into());
+    };
+    if survivor == other {
+        return Err(FanRefusal::SameVertex.into());
+    }
+    cx.stop.check().map_err(|_| LocalError::Stopped)?;
+    let zone = body.resolution().zone().mm();
+    let reach = |r: Option<&Recorded>| r.map_or(zone, |r| r.acc.length().mm().max(zone));
+    if a.point().distance(b.point()) > reach(a.accuracy()).max(reach(b.accuracy())) {
+        return Err(FanRefusal::Apart.into());
+    }
+    if b.edges().any(|e| e.geometry().ends.contains(&survivor)) {
+        return Err(FanRefusal::ShareEdge.into());
+    }
+    let mut draft = body.edit();
+    for e in b.edges() {
+        let mut to = e.geometry().ends;
+        for end in &mut to {
+            if *end == other {
+                *end = survivor;
+            }
+        }
+        if let Some(geom) = draft.edge_mut(e.id()) {
+            geom.ends = to;
+        }
+    }
+    draft
+        .merge_vertex(other, survivor)
+        .ok_or_else(|| absent(other.into()))?;
+    let (out, changes) = draft
+        .finish(cx.doc)
+        .map_err(|u| LocalError::Defect(LocalDefect::Finish(u.cause)))?;
+    Ok(Done::new(out, changes, Report::empty(0)))
+}
+
+/// The entity a draft or body read does not hold.
+const fn absent(entity: Entity) -> LocalDefect {
+    LocalDefect::Absent(Absent { entity })
+}

@@ -155,6 +155,9 @@ pub enum NotExtrusion {
         /// The greater region.
         second: usize,
     },
+    /// The two caps' outlines do not match (a cap-matching read of a mesh that is at most the
+    /// extrusion, [`Sides::Any`]).
+    CapsDiffer,
     /// The prism lies farther than the fit from the mesh (ME11).
     Exceeds {
         /// A certified lower bound above the deviation.
@@ -227,12 +230,59 @@ pub(crate) fn extrusion_unproven(
     first_axis(mesh, fit, cx, budget, |swept, _| Ok(Ok(swept)))
 }
 
+/// What a mesh may hold between the two caps of a prism read along an axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sides {
+    /// Only the straight walls of the caps' section: the mesh is the extrusion.
+    Walls,
+    /// Anything: the mesh is at most the extrusion (the pin's `Sides::Any`, which
+    /// [`crate::crossed`] intersects with others). The caps' outlines must match.
+    Any,
+}
+
 /// A prism recognised along one axis, before any proof.
 #[derive(Debug, Clone)]
 pub(crate) struct Swept {
     pub(crate) made: Made<PrismFaces>,
     pub(crate) frame: Frame,
     pub(crate) span: Span,
+    /// The section's regions, in the frame's plane.
+    pub(crate) regions: Vec<Region>,
+}
+
+/// The prism along `axis` of a mesh that is at most the extrusion of its two matching end
+/// caps, with no proof ([`Sides::Any`]).
+pub(crate) fn cap_prism(
+    mesh: &TriMesh,
+    normal: Vec3,
+    fit: Fit,
+    cx: &mut Cx<'_>,
+    budget: &mut Budget,
+) -> Result<Recognised<Swept, NotExtrusion>, MeshError> {
+    let zone = cx.doc.resolution().zone().mm();
+    let tol = Tol {
+        zone,
+        deviation: fit.deviation.mm(),
+    };
+    let tris = mesh.triangles();
+    // a triangle facing each way along the axis
+    let facing = |sign: f64| {
+        tris.iter().position(|t| {
+            corners(mesh, t).is_some_and(|[a, b, c]| (b - a).cross(c - a).dot(normal) * sign > 0.0)
+        })
+    };
+    let (Some(up), Some(down)) = (facing(1.0), facing(-1.0)) else {
+        return Ok(Recognised::NotRecognised {
+            why: NotExtrusion::NoCaps,
+        });
+    };
+    let axis = Axis {
+        normal,
+        area: 0.0,
+        up,
+        down,
+    };
+    along(mesh, &axis, tol, Sides::Any, cx, budget)
 }
 
 /// The axes tried largest area first, each prism found handed to `accept`; the first it
@@ -250,7 +300,7 @@ fn first_axis<T>(
     let mut first = None;
     for axis in &axes {
         let tol = Tol { zone, deviation };
-        let why = match along(mesh, axis, tol, cx, budget)? {
+        let why = match along(mesh, axis, tol, Sides::Walls, cx, budget)? {
             Recognised::Found(swept) => match accept(swept, budget)? {
                 Ok(found) => return Ok(Recognised::Found(found)),
                 Err(why) => why,
@@ -269,6 +319,19 @@ fn first_axis<T>(
 struct Tol {
     zone: f64,
     deviation: f64,
+}
+
+/// The unit normals of the candidate axes, largest area first (each has triangles facing both
+/// ways).
+pub(crate) fn axis_normals(
+    mesh: &TriMesh,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Vec<Vec3>, MeshError> {
+    Ok(axes(mesh, budget, stop)?
+        .into_iter()
+        .map(|a| a.normal)
+        .collect())
 }
 
 /// A candidate axis: a unit normal, the area voting for it, and a triangle facing each way.
@@ -425,6 +488,7 @@ fn along(
     mesh: &TriMesh,
     axis: &Axis,
     tol: Tol,
+    sides: Sides,
     cx: &mut Cx<'_>,
     budget: &mut Budget,
 ) -> Result<Recognised<Swept, NotExtrusion>, MeshError> {
@@ -455,6 +519,8 @@ fn along(
             Role::Lower
         } else if hs.iter().all(|h| (h - hi).abs() <= tol.zone) {
             Role::Upper
+        } else if sides == Sides::Any {
+            Role::Wall
         } else {
             let between = hs.iter().all(|&h| h >= lo - tol.zone && h <= hi + tol.zone);
             let [a, b, c] = t.map(|v| proj.at(v));
@@ -471,7 +537,7 @@ fn along(
     }
     poll(cx.stop)?;
     // The lower cap's boundary loops.
-    let raw = match boundary(mesh, &roles, budget)? {
+    let raw = match boundary(mesh, &roles, Role::Lower, budget)? {
         Ok(loops) => loops,
         Err(why) => return not(why),
     };
@@ -482,13 +548,29 @@ fn along(
         .iter()
         .map(|l| l.iter().map(|&v| proj.at(v)).collect())
         .collect();
+    if sides == Sides::Any {
+        // the upper cap's outline is the lower's, within the zone, collinear nodes aside
+        let upper = match boundary(mesh, &roles, Role::Upper, budget)? {
+            Ok(loops) => loops,
+            Err(why) => return not(why),
+        };
+        let upper: Vec<Vec<Point2>> = upper
+            .iter()
+            .map(|l| l.iter().rev().map(|&v| proj.at(v)).collect())
+            .collect();
+        if !caps_match(&points, &upper, tol.zone, budget)? {
+            return not(NotExtrusion::CapsDiffer);
+        }
+    }
     let mut fitted = Vec::with_capacity(points.len());
     for p in &points {
         fitted.push(fit_loop(p, tol.deviation, tol.zone, budget)?);
     }
     poll(cx.stop)?;
     // Every wall vertex near the fitted profile.
-    if let Some(vertex) = off_profile(mesh, &roles, &proj, &fitted, tol.deviation, budget)? {
+    if sides == Sides::Walls
+        && let Some(vertex) = off_profile(mesh, &roles, &proj, &fitted, tol.deviation, budget)?
+    {
         return not(NotExtrusion::OffProfile { vertex });
     }
     // Nesting by the raw loops: a fit cannot change which loop is a hole.
@@ -520,7 +602,10 @@ fn along(
     let span = Span::new(Length::from_mm(lo), Length::from_mm(hi));
     let made = match prism(&regions, &proj.frame, span, cx) {
         Ok(m) => m,
-        Err(MakeError::Unsupported(Unsupported::RegionsMeet { first, second })) => {
+        Err(MakeError::Unsupported(
+            Unsupported::RegionsMeet { first, second }
+            | Unsupported::RegionsTouch { first, second },
+        )) => {
             return not(NotExtrusion::RegionsMeet { first, second });
         }
         Err(MakeError::Unsupported(Unsupported::Profile(e))) => {
@@ -532,7 +617,97 @@ fn along(
         made,
         frame: proj.frame,
         span,
+        regions,
     }))
+}
+
+/// A closed loop of points with every vertex within `slack` of the line through its
+/// neighbours removed, until none is (the pin's cap `simplify`: clipping a triangle at a shoulder
+/// can leave different collinear nodes on the two caps).
+fn straightened(
+    loop_points: &[Point2],
+    slack: f64,
+    budget: &mut Budget,
+) -> Result<Vec<Point2>, MeshError> {
+    let mut pts = loop_points.to_vec();
+    let mut i = 0;
+    let mut quiet = 0;
+    while pts.len() > 3 && quiet < pts.len() {
+        charge(budget, 1)?;
+        let n = pts.len();
+        let at = i % n;
+        let (Some(&a), Some(&p), Some(&b)) = (
+            pts.get((at + n - 1) % n),
+            pts.get(at),
+            pts.get((at + 1) % n),
+        ) else {
+            break;
+        };
+        let d = b - a;
+        let len = d.length();
+        let off = if len > 0.0 {
+            cross(d, p - a).abs() / len
+        } else {
+            f64::INFINITY
+        };
+        let along = (p - a).dot(d);
+        if off <= slack && along >= 0.0 && along <= len * len {
+            pts.remove(at);
+            quiet = 0;
+        } else {
+            i += 1;
+            quiet += 1;
+        }
+    }
+    Ok(pts)
+}
+
+/// Whether two sets of cap outlines are the same loops within `zone`, each loop's collinear
+/// nodes aside and its start anywhere.
+fn caps_match(
+    lower: &[Vec<Point2>],
+    upper: &[Vec<Point2>],
+    zone: f64,
+    budget: &mut Budget,
+) -> Result<bool, MeshError> {
+    let slack = zone * 3.0;
+    let mut a = Vec::with_capacity(lower.len());
+    for l in lower {
+        a.push(straightened(l, slack, budget)?);
+    }
+    let mut b = Vec::with_capacity(upper.len());
+    for l in upper {
+        b.push(straightened(l, slack, budget)?);
+    }
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    for l in &a {
+        let mut found = None;
+        for (k, m) in b.iter().enumerate() {
+            if m.len() != l.len() {
+                continue;
+            }
+            charge(budget, m.len() * m.len())?;
+            let n = m.len();
+            let same = (0..n).any(|r| {
+                l.iter()
+                    .enumerate()
+                    .all(|(j, q)| m.get((j + r) % n).is_some_and(|w| q.distance(*w) <= zone))
+            });
+            if same {
+                found = Some(k);
+                break;
+            }
+        }
+        match found {
+            Some(k) => {
+                b.swap_remove(k);
+            }
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// The lower cap's boundary loops, by vertex, each from its least vertex; or why the
@@ -540,13 +715,14 @@ fn along(
 fn boundary(
     mesh: &TriMesh,
     roles: &[Role],
+    cap: Role,
     budget: &mut Budget,
 ) -> Result<Result<Vec<Vec<VertexId>>, NotExtrusion>, MeshError> {
     let mut edges: Vec<(u32, u32)> = mesh
         .triangles()
         .iter()
         .zip(roles)
-        .filter(|(_, r)| **r == Role::Lower)
+        .filter(|(_, r)| **r == cap)
         .flat_map(|(t, _)| [(t[0].0, t[1].0), (t[1].0, t[2].0), (t[2].0, t[0].0)])
         .collect();
     charge(budget, edges.len())?;
@@ -624,7 +800,7 @@ fn segment_box(s: &Segment) -> Option<Extent2d> {
 }
 
 /// The distance from `p` to a segment.
-fn segment_distance(s: &Segment, p: Point2) -> f64 {
+pub(crate) fn segment_distance(s: &Segment, p: Point2) -> f64 {
     match *s {
         Segment::Line { start, end } => {
             let d = end - start;

@@ -21,6 +21,7 @@
 use std::sync::Arc;
 
 use scx_num::domain::ParamDomain;
+use scx_num::extent1d::Extent1d;
 use scx_num::interval::Ivl;
 use scx_num::jet::{CurveJet, CurveJet2};
 use scx_num::trig::Trig;
@@ -138,6 +139,20 @@ fn meet(a: Ivl, b: Ivl) -> Ivl {
     if lo <= hi { Ivl::new(lo, hi) } else { a }
 }
 
+/// A jet's point and first derivative, the seed of [`derivatives`]' quotient rule.
+fn seed3<const K: usize>(j: &CurveJet<K, Ivl>) -> ([Ivl; 3], [Ivl; 3]) {
+    let w = Ivl::whole();
+    let d = j.d.first().map_or([w; 3], |d| [d.x, d.y, d.z]);
+    ([j.point.x, j.point.y, j.point.z], d)
+}
+
+/// [`seed3`] in the plane.
+fn seed2<const K: usize>(j: &CurveJet2<K, Ivl>) -> ([Ivl; 2], [Ivl; 2]) {
+    let w = Ivl::whole();
+    let d = j.d.first().map_or([w; 2], |d| [d.x, d.y]);
+    ([j.point.x, j.point.y], d)
+}
+
 fn point3<T>([x, y, z]: [T; 3]) -> Point3<T> {
     Point3::new(x, y, z)
 }
@@ -168,6 +183,68 @@ impl Curve {
     #[must_use]
     pub fn domain(&self) -> ParamDomain {
         dispatch!(self, c => c.domain(), n => ParamDomain::Bounded(n.domain()))
+    }
+
+    /// The line this curve is, by the same parameter: a [`Curve::Line`] as it is, or a NURBS
+    /// curve of degree 1 with two control points of one weight, which runs between them at an
+    /// even speed (and on past its knots, as the line does). `None` for every other curve, and
+    /// for two control points at one place.
+    #[must_use]
+    pub fn as_line(&self) -> Option<Line> {
+        let n = match self {
+            Self::Line(l) => return Some(*l),
+            Self::Nurbs(n) => n,
+            _ => return None,
+        };
+        let [p, q] = n.points() else { return None };
+        // two stored numbers, equal or not
+        let uneven = matches!(n.weights(), Some([a, b]) if a != b);
+        if n.degree() != 1 || uneven {
+            return None;
+        }
+        let over = n.domain();
+        let (p, q) = (point3(*p), point3(*q));
+        let velocity = (q - p) / over.length();
+        Line::new(p - velocity * over.min(), velocity).ok()
+    }
+
+    /// The start and unit direction of the line this curve lies on over `interval`, within
+    /// `tol`: a line as it is, or a NURBS curve with positive weights whose control points
+    /// all lie within `tol` of the line through its ends and run along it one way. With
+    /// positive weights the curve is a convex combination of its control points (the strong
+    /// convex hull property), so it stands no farther from the line than they do, and points
+    /// running one way cover the segment between its ends once. `None` for anything else,
+    /// and for ends at one place.
+    #[must_use]
+    pub fn line_within(&self, interval: Extent1d, tol: f64) -> Option<(Point3, Vec3)> {
+        let unit = |v: Vec3| {
+            let l = v.length();
+            (l > 0.0 && l.is_finite()).then(|| v / l)
+        };
+        match self {
+            Self::Line(l) => Some((l.point(interval.min()), unit(l.direction())?)),
+            Self::Nurbs(n) => {
+                if n.weights()
+                    .is_some_and(|w| w.iter().any(|w| w.is_nan() || *w <= 0.0))
+                {
+                    return None;
+                }
+                let (a, b) = (self.point(interval.min()), self.point(interval.max()));
+                let dir = unit(b - a)?;
+                let mut last = f64::NEG_INFINITY;
+                for p in n.points() {
+                    let w = Point3::new(p[0], p[1], p[2]) - a;
+                    let along = w.dot(dir);
+                    let off = (w - dir * along).length();
+                    if off.is_nan() || off > tol || along < last - tol {
+                        return None;
+                    }
+                    last = last.max(along);
+                }
+                Some((a, dir))
+            }
+            _ => None,
+        }
     }
 
     /// The point at `t` (on the piece above `t` for a NURBS curve, which is continuous).
@@ -261,10 +338,12 @@ impl Curve {
     /// [`Curve::jet_over`] from above over `t`, met, where `t` is wider than a point and the
     /// curve is a NURBS curve, with the control hulls: the point and first derivative with
     /// [`Curve::enclose_jet_over`]'s, and each higher derivative with the hull of that
-    /// order's hodograph control points over the spans `t` meets (crate `hull`, polynomial
-    /// curves inside their domain). Each enclosure is never wider than `jet_over`'s. On a
-    /// traced curve of many short spans the interval evaluator's derivatives over a run that
-    /// meets a span in part are many times their true variation, which a box test over
+    /// order's hodograph control points over the spans `t` meets (crate `hull`; a rational
+    /// curve's by the quotient rule from its homogeneous points' and weight's, seeded with
+    /// the point and first derivative met here). Each enclosure is never wider than
+    /// `jet_over`'s. On a traced curve of many short spans, or a short rational piece cut
+    /// from a longer curve (row `PF992`), the interval evaluator's derivatives over a run
+    /// that meets a span in part are many times their true variation, which a box test over
     /// the run sees as an ill-conditioned system (research 80, `BL31c`); the hulls are not.
     #[must_use]
     pub fn enclose_derivs_over<const K: usize>(&self, t: Ivl) -> CurveJet<K, Ivl> {
@@ -287,7 +366,7 @@ impl Curve {
             }
         }
         if K > 1
-            && let Some(hd) = derivatives::<3, K>(n, t.lo, t.hi)
+            && let Some(hd) = derivatives::<3, K>(n, t.lo, t.hi, seed3(&j))
         {
             for (d, h) in j.d.iter_mut().zip(hd).skip(1) {
                 meet3(d, h);
@@ -329,6 +408,29 @@ impl Curve {
 }
 
 impl Curve2 {
+    /// The line this curve is, by the same parameter, as [`Curve::as_line`]: a
+    /// [`Curve2::Line`] as it is, or a NURBS curve of degree 1 with two control points of one
+    /// weight (a recorded pcurve's straight piece). `None` for every other curve, and for two
+    /// control points at one place.
+    #[must_use]
+    pub fn as_line(&self) -> Option<Line2> {
+        let n = match self {
+            Self::Line(l) => return Some(*l),
+            Self::Nurbs(n) => n,
+            _ => return None,
+        };
+        let [p, q] = n.points() else { return None };
+        // two stored numbers, equal or not
+        let uneven = matches!(n.weights(), Some([a, b]) if a != b);
+        if n.degree() != 1 || uneven {
+            return None;
+        }
+        let over = n.domain();
+        let (p, q) = (point2(*p), point2(*q));
+        let velocity = (q - p) / over.length();
+        Line2::new(p - velocity * over.min(), velocity).ok()
+    }
+
     /// The parameter's domain, as [`Curve::domain`].
     #[inline]
     #[must_use]
@@ -435,7 +537,7 @@ impl Curve2 {
             }
         }
         if K > 1
-            && let Some(hd) = derivatives::<2, K>(n, t.lo, t.hi)
+            && let Some(hd) = derivatives::<2, K>(n, t.lo, t.hi, seed2(&j))
         {
             for (d, h) in j.d.iter_mut().zip(hd).skip(1) {
                 meet2(d, h);
@@ -529,6 +631,41 @@ pub(crate) mod tests {
     use crate::arcs::Arcs;
 
     const SIDES: [Approach; 2] = [Approach::Below, Approach::Above];
+
+    /// A segment stored as a NURBS curve is its line by the same parameter: over knots that do
+    /// not start at 0 or run the segment's length, either way along it, from any part of it,
+    /// and past its knots. Equal weights change nothing; unequal ones bend the parameter, so
+    /// that one is no line by its own.
+    #[test]
+    fn a_nurbs_segment_is_a_line_by_its_own_parameter() {
+        let (p, q) = ([3.0, -7.0, 11.0], [-40.0, 25.0, 2.5]);
+        let nurbs = |knots: [f64; 2], ends: [[f64; 3]; 2], w: Option<Vec<f64>>| {
+            let [a, b] = knots;
+            let knots = KnotVector::new(1, vec![a, a, b, b]).unwrap();
+            Curve::Nurbs(Arc::new(NurbsCurve::new(knots, ends.to_vec(), w).unwrap()))
+        };
+        for knots in [[0.0, 1.0], [0.0, 54.3], [-12.5, -3.25], [5.0, 905.0]] {
+            for ends in [[p, q], [q, p]] {
+                for w in [None, Some(vec![1.0; 2]), Some(vec![0.3; 2])] {
+                    let c = nurbs(knots, ends, w);
+                    let line = Curve::Line(c.as_line().unwrap());
+                    let [a, b] = knots;
+                    for s in [-0.25, 0.0, 0.125, 0.5, 0.8, 1.0, 1.5] {
+                        let t = a + s * (b - a);
+                        let (x, y) = (c.jet::<2>(t, SIDES[0]), line.jet::<2>(t, SIDES[0]));
+                        assert!((x.point - y.point).length() < 1e-12, "{knots:?} {s}");
+                        assert!((x.d[0] - y.d[0]).length() < 1e-13, "{knots:?} {s}");
+                        assert!(x.d[1].length() < 1e-13, "{knots:?} {s}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            nurbs([0.0, 1.0], [p, q], Some(vec![1.0, 2.0])).as_line(),
+            None
+        );
+        assert_eq!(nurbs([0.0, 1.0], [p, p], None).as_line(), None);
+    }
 
     fn signed(rng: &mut Rng, scale: f64) -> f64 {
         scale * rng.next_signed_unit()

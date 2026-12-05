@@ -1,0 +1,369 @@
+// Written for solidcorex. Apache-2.0.
+//! The flat faces a round of a concave straight edge can be carried on past (row `PT204`,
+//! the pin's `blend::carried_face`, #3252): which faces of an edge, and the slab that
+//! carries each on. The pin's four tests, the sloped cut that ends the round for one face of
+//! the edge only, and flat faces written as NURBS (row `PF1058`).
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::float_cmp)]
+
+use std::sync::Arc;
+
+use scx_blend::{CarriedFace, CarryError, carried_faces, past_edge_outline, slab_outline};
+use scx_boolean::{BooleanOp, boolean};
+use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
+use scx_brep::{Brep, Document, EdgeId, EdgeShape, FaceId};
+use scx_num::budget::{Budget, Stop};
+use scx_num::extent2d::Extent2d;
+use scx_num::frame::Frame;
+use scx_num::units::Length;
+use scx_num::vector2d::Point2;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_surface::Surface;
+use scx_testkit::bodies::made::{self, Region, Segment, Span};
+
+fn mm(x: f64) -> Length {
+    Length::from_mm(x)
+}
+
+/// An L of legs 40 and width 20, 10 high: its inner upright edge at (20, 20) is concave,
+/// between the planes y = 20 (facing +y) and x = 20 (facing +x).
+const L: [[f64; 2]; 6] = [
+    [0.0, 0.0],
+    [40.0, 0.0],
+    [40.0, 20.0],
+    [20.0, 20.0],
+    [20.0, 40.0],
+    [0.0, 40.0],
+];
+
+/// The prism of the polygon `pts` (in xy, counter-clockwise) from z = 0 to `h`.
+fn prism(pts: &[[f64; 2]], h: f64) -> Brep {
+    let doc = Document::default();
+    let segs = (0..pts.len())
+        .map(|i| {
+            let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
+            Segment::line(Point2::new(p[0], p[1]), Point2::new(q[0], q[1]))
+        })
+        .collect();
+    let region = Region::new(segs, vec![], doc.resolution()).unwrap();
+    made::extrude(&region, &Frame::WORLD, Span::new(mm(0.0), mm(h)), &doc)
+        .unwrap()
+        .body
+}
+
+/// `body` less everything on the side `n` points to of the plane through `at` with normal
+/// `n`.
+fn cut(body: &Brep, at: Point3, n: Vec3) -> Brep {
+    let doc = Document::default();
+    let hint = if n.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let f = Frame::new(at, n, hint).unwrap();
+    let corner = at - *f.x() * 200.0 - *f.y() * 200.0;
+    let f = Frame::new(corner, n, hint).unwrap();
+    let half = made::block(&f, [mm(400.0), mm(400.0), mm(200.0)], &doc)
+        .unwrap()
+        .body;
+    let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    boolean(body, &half, BooleanOp::Subtract, &mut cx)
+        .unwrap()
+        .body
+}
+
+/// The edge of `b` through `p`.
+fn edge_at(b: &Brep, p: Point3) -> EdgeId {
+    b.edges()
+        .find(|e| match e.shape() {
+            EdgeShape::Curve { curve, interval } => {
+                let (s, t) = (curve.point(interval.min()), curve.point(interval.max()));
+                let d = (t - s).length();
+                let u = (p - s).dot(t - s) / (d * d);
+                (0.0..=1.0).contains(&u) && (s + (t - s) * u - p).length() < 1e-9
+            }
+            EdgeShape::Collapsed => false,
+        })
+        .unwrap()
+        .id()
+}
+
+fn carried(b: &Brep, e: EdgeId, radius: f64) -> Result<Vec<CarriedFace>, CarryError> {
+    carried_faces(b, e, radius, &mut Budget::new(1_000_000), &Stop::new())
+}
+
+/// The inner edge of the L carries both its faces on: the slab's frame starts at the edge's
+/// start, runs the edge's 10 along it, and `along` × `across` is the face's outward normal.
+/// The body's diagonal is √(40² + 40² + 10²) = √3300, so a radius 6 reaches 4 (√3300 + 6).
+#[test]
+fn an_inner_edge_of_an_l_carries_both_its_faces_on() {
+    let b = prism(&L, 10.0);
+    let e = edge_at(&b, Point3::new(20.0, 20.0, 5.0));
+    let found = carried(&b, e, 6.0).unwrap();
+    assert_eq!(found.len(), 2);
+    let reach = 4.0 * (3300.0_f64.sqrt() + 6.0);
+    let mut normals = Vec::new();
+    for c in &found {
+        assert!((c.along.length() - 1.0).abs() < 1e-12 && c.along.z.abs() > 1.0 - 1e-12);
+        assert!((c.origin - Point3::new(20.0, 20.0, c.origin.z)).length() < 1e-9);
+        assert!(c.across.dot(c.along).abs() < 1e-12);
+        // the body's box may be padded: no less than the exact reach, and close
+        assert!(
+            c.reach >= reach - 1e-9 && c.reach < reach * 1.01,
+            "{} vs {reach}",
+            c.reach
+        );
+        assert_eq!(
+            c.outline,
+            [
+                [0.0, -c.reach],
+                [10.0, -c.reach],
+                [10.0, c.reach],
+                [0.0, c.reach]
+            ]
+        );
+        assert_eq!(c.depth, [-c.reach, 0.0]);
+        // the material in the face's plane stands toward the other face's inside: in y = 20
+        // at x < 20, in x = 20 at y < 20
+        let n = c.along.cross(c.across);
+        let toward = c.across * c.other_side;
+        assert!(
+            (toward - Vec3::new(-n.y, -n.x, 0.0)).length() < 1e-9,
+            "{toward:?} for {n:?}"
+        );
+        normals.push(n);
+    }
+    let is = |n: Vec3, x: f64, y: f64| (n - Vec3::new(x, y, 0.0)).length() < 1e-9;
+    assert!(
+        normals.iter().any(|&n| is(n, 1.0, 0.0)) && normals.iter().any(|&n| is(n, 0.0, 1.0)),
+        "{normals:?}"
+    );
+}
+
+/// The slab's outline between square ends is the rectangle of the edge's length and the
+/// reach to either side. Between ends that lean alike (0.5 along for each unit across) it is
+/// a parallelogram as wide. Where only the end leans, by 0.25, the traces close on the side
+/// across is negative and cross 10 / 0.25 = 40 from the edge's line: a blend that touches the
+/// face 6 from the edge has its slab reach (6 + 40) / 2 = 23 there, where the end's trace has
+/// come back 0.25 x 23 = 5.75, and the full reach on the other side. Leaning the other way
+/// the short side is the other one. A blend that touches the face as far off as the traces
+/// cross, or further, has no slab. An argument that is not finite is refused, not carried
+/// into the outline.
+#[test]
+fn the_slabs_outline_follows_its_ends_traces() {
+    let reach = 500.0;
+    assert_eq!(
+        slab_outline(10.0, 0.0, 0.0, 6.0, reach).unwrap(),
+        Some([[0.0, -reach], [10.0, -reach], [10.0, reach], [0.0, reach]])
+    );
+    assert_eq!(
+        slab_outline(10.0, 0.5, 0.5, 6.0, reach).unwrap(),
+        Some([
+            [-250.0, -reach],
+            [-240.0, -reach],
+            [260.0, reach],
+            [250.0, reach]
+        ])
+    );
+    assert_eq!(
+        slab_outline(10.0, 0.0, 0.25, 6.0, reach).unwrap(),
+        Some([[0.0, -23.0], [4.25, -23.0], [135.0, reach], [0.0, reach]])
+    );
+    assert_eq!(
+        slab_outline(10.0, 0.0, -0.25, 6.0, reach).unwrap(),
+        Some([[0.0, -reach], [135.0, -reach], [4.25, 23.0], [0.0, 23.0]])
+    );
+    // the start leaning toward the end closes the same side as the end leaning back
+    assert_eq!(
+        slab_outline(10.0, 0.25, 0.0, 6.0, reach).unwrap(),
+        Some([[-125.0, -reach], [10.0, -reach], [10.0, 23.0], [5.75, 23.0]])
+    );
+    // a reach short of the half-way point is the reach
+    assert_eq!(
+        slab_outline(10.0, 0.0, 0.25, 6.0, 20.0).unwrap(),
+        Some([[0.0, -20.0], [5.0, -20.0], [15.0, 20.0], [0.0, 20.0]])
+    );
+    assert!(
+        slab_outline(10.0, 0.0, 0.25, 39.0, reach)
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(slab_outline(10.0, 0.0, 0.25, 40.0, reach).unwrap(), None);
+    assert_eq!(slab_outline(10.0, 0.0, -0.25, 41.0, reach).unwrap(), None);
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for at in 0..5 {
+            let mut args = [10.0, 0.0, 0.25, 6.0, reach];
+            args[at] = bad;
+            let [length, start, end, need, reach] = args;
+            assert_eq!(
+                slab_outline(length, start, end, need, reach),
+                Err(CarryError::Argument),
+                "{args:?}"
+            );
+        }
+    }
+}
+
+/// Past the edge's line, on the other face's side of it, the region lies between the slab's
+/// two ends out to the room asked for: a rectangle between square ends, on the side the other
+/// face is. Where the end leans by 0.25 its far corner follows the trace (10 + 0.25 x 8 = 12
+/// at 8 across, 10 - 0.25 x 8 = 8 on the other side), and the region stops where the slab
+/// does (23 from the line on the side its traces close on). A room that is not finite and
+/// positive is refused.
+#[test]
+fn the_region_past_the_edge_lies_between_the_slabs_ends() {
+    let reach = 500.0;
+    let square = slab_outline(10.0, 0.0, 0.0, 6.0, reach).unwrap().unwrap();
+    assert_eq!(
+        past_edge_outline(10.0, [0.0, 0.0], &square, 1.0, 8.0).unwrap(),
+        [[0.0, 0.0], [10.0, 0.0], [10.0, 8.0], [0.0, 8.0]]
+    );
+    assert_eq!(
+        past_edge_outline(10.0, [0.0, 0.0], &square, -1.0, 8.0).unwrap(),
+        [[0.0, -8.0], [10.0, -8.0], [10.0, 0.0], [0.0, 0.0]]
+    );
+    let leaning = slab_outline(10.0, 0.0, 0.25, 6.0, reach).unwrap().unwrap();
+    assert_eq!(
+        past_edge_outline(10.0, [0.0, 0.25], &leaning, 1.0, 8.0).unwrap(),
+        [[0.0, 0.0], [10.0, 0.0], [12.0, 8.0], [0.0, 8.0]]
+    );
+    assert_eq!(
+        past_edge_outline(10.0, [0.0, 0.25], &leaning, -1.0, 8.0).unwrap(),
+        [[0.0, -8.0], [8.0, -8.0], [10.0, 0.0], [0.0, 0.0]]
+    );
+    assert_eq!(
+        past_edge_outline(10.0, [0.0, 0.25], &leaning, -1.0, 30.0).unwrap(),
+        [[0.0, -23.0], [4.25, -23.0], [10.0, 0.0], [0.0, 0.0]]
+    );
+    for room in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            past_edge_outline(10.0, [0.0, 0.25], &leaning, 1.0, room),
+            Err(CarryError::Argument),
+            "{room}"
+        );
+    }
+    assert_eq!(
+        past_edge_outline(f64::NAN, [0.0, 0.25], &leaning, 1.0, 8.0),
+        Err(CarryError::Argument)
+    );
+}
+
+/// A convex edge of the L has nothing to carry on, and neither has the concave rim edge
+/// between its top and a side. A radius that is not finite and positive is refused. The
+/// inner edge of an L whose top is cut on a slope across both its faces (the cut's normal
+/// (0.3, 0.3, 1)) has nothing to carry on either: the cut's plane holds neither face's
+/// normal. (The pin's case is an L with tapered sides, whose flat top and bottom are not
+/// square to its leaning inner edge; scx makes the slope with a cut.)
+#[test]
+fn convex_edges_and_unsquare_ends_carry_nothing() {
+    let b = prism(&L, 10.0);
+    let convex = edge_at(&b, Point3::new(40.0, 0.0, 5.0));
+    assert!(carried(&b, convex, 6.0).unwrap().is_empty());
+    let rim = edge_at(&b, Point3::new(30.0, 20.0, 10.0));
+    assert!(carried(&b, rim, 6.0).unwrap().is_empty());
+    let inner = edge_at(&b, Point3::new(20.0, 20.0, 5.0));
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(carried(&b, inner, bad), Err(CarryError::Argument), "{bad}");
+    }
+    let sloped = cut(&b, Point3::new(20.0, 20.0, 8.0), Vec3::new(0.3, 0.3, 1.0));
+    let inner = edge_at(&sloped, Point3::new(20.0, 20.0, 4.0));
+    assert!(carried(&sloped, inner, 6.0).unwrap().is_empty());
+}
+
+/// The inner edge of an L whose top is cut on a slope along the face x = 20 only (the cut's
+/// normal (0, sin 30°, cos 30°) through (20, 20, 8)): the cut's plane holds that face's
+/// normal and leans 30 degrees from square to the edge, so it ends the round there for that
+/// face, whose slab's end follows its trace, tan 30° along the edge for each unit across. It
+/// does not hold the normal of y = 20, which is not carried on. The flat bottom is square to
+/// the edge: the start's trace is 0 exactly. The edge runs 8, the round of radius 2 touches
+/// the faces 2 from it, and the slab is [`slab_outline`]'s for those.
+#[test]
+fn a_sloped_end_carries_on_the_face_whose_normal_it_holds() {
+    let b = prism(&L, 10.0);
+    let (s, c) = (0.5, 0.75_f64.sqrt());
+    let sloped = cut(&b, Point3::new(20.0, 20.0, 8.0), Vec3::new(0.0, s, c));
+    let inner = edge_at(&sloped, Point3::new(20.0, 20.0, 4.0));
+    let found = carried(&sloped, inner, 2.0).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    let f = found[0];
+    let n = f.along.cross(f.across);
+    assert!((n - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-9, "{n:?}");
+    assert!((f.length - 8.0).abs() < 1e-9, "{}", f.length);
+    // the bottom's trace is 0 exactly; the top's tan 30°, its sign as `across` makes it
+    let up = f.along.z > 0.0;
+    let [bottom, top] = if up { f.ends } else { [f.ends[1], f.ends[0]] };
+    assert_eq!(bottom, 0.0);
+    // the top rises as y falls: along the edge's start-to-end for each unit across
+    let rise = -f.across.y * s / c * if up { 1.0 } else { -1.0 };
+    assert!((top - rise).abs() < 1e-9, "{top} vs {rise}");
+    assert_eq!(
+        Some(f.outline),
+        slab_outline(f.length, f.ends[0], f.ends[1], 2.0, f.reach).unwrap()
+    );
+    // the region past the edge is the slab's, out to the room
+    assert_eq!(
+        f.past_edge(5.0).unwrap(),
+        past_edge_outline(f.length, f.ends, &f.outline, f.other_side, 5.0).unwrap()
+    );
+}
+
+/// `b` with each face whose plane passes through `p` with normal `n` (either way) rewritten
+/// as the NURBS image of its plane over its uv box.
+fn as_nurbs(b: &Brep, p: Point3, n: Vec3) -> Brep {
+    let ids: Vec<FaceId> = b
+        .faces()
+        .filter(|f| match f.surface() {
+            Surface::Plane(q) => {
+                let m: Vec3 = q.frame().z().into();
+                m.cross(n).length() < 1e-12 && (p - q.frame().origin()).dot(m).abs() < 1e-9
+            }
+            _ => false,
+        })
+        .map(scx_brep::Face::id)
+        .collect();
+    assert!(!ids.is_empty());
+    let mut draft = b.clone().into_draft();
+    for f in ids {
+        let face = b.face(f).unwrap();
+        let over = face.uv_box().unwrap();
+        let over =
+            Extent2d::from_bounds(over.x_min(), over.y_min(), over.x_max(), over.y_max()).unwrap();
+        let image = face.surface().to_nurbs(&over).unwrap();
+        draft.face_mut(f).unwrap().surface = Surface::Nurbs(Arc::new(image));
+    }
+    draft
+        .finish(&Document::default())
+        .map_err(|u| u.cause)
+        .unwrap()
+        .0
+}
+
+/// Row `PF1058`: the pin reads a face as planar within the body's tolerance, so a flat face
+/// written as a NURBS surface carries on as its plane does. The L's face y = 20 and its top
+/// (an end face of the edge) rewritten as NURBS give the analytic L's two slabs.
+#[test]
+fn a_flat_face_written_as_nurbs_carries_on_as_its_plane() {
+    let b = prism(&L, 10.0);
+    let nb = as_nurbs(
+        &as_nurbs(&b, Point3::new(30.0, 20.0, 5.0), Vec3::new(0.0, 1.0, 0.0)),
+        Point3::new(10.0, 10.0, 10.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    );
+    let nurbs = nb
+        .faces()
+        .filter(|f| matches!(f.surface(), Surface::Nurbs(_)))
+        .count();
+    assert_eq!(nurbs, 2);
+    let at = Point3::new(20.0, 20.0, 5.0);
+    let want = carried(&b, edge_at(&b, at), 6.0).unwrap();
+    let got = carried(&nb, edge_at(&nb, at), 6.0).unwrap();
+    assert_eq!(got.len(), 2);
+    for (g, w) in got.iter().zip(&want) {
+        assert_eq!(g.face, w.face);
+        assert_eq!(g.ends, [0.0, 0.0]);
+        assert_eq!(g.outline, w.outline);
+        assert!((g.along - w.along).length() < 1e-9);
+        assert!((g.across - w.across).length() < 1e-9);
+        assert_eq!(g.other_side, w.other_side);
+    }
+}

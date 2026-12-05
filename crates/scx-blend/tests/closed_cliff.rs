@@ -38,7 +38,8 @@ use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
-use scx_num::vector3d::Point3;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_surface::Surface;
 use scx_surface::blend::Section;
 use scx_testkit::bodies::made::{self, Region, Segment, Span};
 
@@ -228,4 +229,66 @@ fn a_closed_round_at_a_tangent_cliff_builds_to_its_truth() {
     let v = vol(b);
     let want = 1_792.431_495_939_5;
     assert!((v - want).abs() <= 1e-5, "{v} != {want}");
+}
+
+/// The shoulder with its cliff, the plate's side `x = R`, written as the bilinear NURBS
+/// patch on its four corners (as a loft writes a flat wall): the same plane.
+fn nurbs_cliff_shoulder() -> Brep {
+    use scx_nurbs::KnotVector;
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    let body = shoulder();
+    let side = body
+        .faces()
+        .find(|f| {
+            matches!(f.surface(), Surface::Plane(p)
+                if (Vec3::from(p.frame().z()).x.abs() - 1.0).abs() < 1e-12
+                    && (p.frame().origin().x - R).abs() < 1e-9)
+        })
+        .map(scx_brep::Face::id)
+        .unwrap();
+    let a = |y: f64, z: f64| [R, y, z];
+    let net = Net::new(
+        2,
+        2,
+        vec![a(-6.0, -9.0), a(-6.0, 0.0), a(6.0, -9.0), a(6.0, 0.0)],
+    )
+    .unwrap();
+    let knots = || KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let patch = NurbsSurface::new(knots(), knots(), net, None).unwrap();
+    let mut draft = body.into_draft();
+    draft.face_mut(side).unwrap().surface = Surface::Nurbs(std::sync::Arc::new(patch));
+    let doc = Document::default();
+    draft
+        .write_pcurves_fitting(side, &doc, &mut Budget::unlimited(), &Stop::new())
+        .unwrap();
+    draft.finish(&doc).map_err(|u| u.cause).unwrap().0
+}
+
+/// A tangent cliff written as a NURBS plane (as a loft writes a flat wall) is the plane
+/// cliff it lies on (row `PT17`; the pin's `plane_of`, WR-635, reads a planar B-spline face
+/// as its plane): the closed chamfer of the shoulder whose side `x = R` is the bilinear
+/// patch on its corners is built with the side put on its plane, to the same closed form and
+/// the same vertices as [`a_closed_chamfer_is_cut_twice_by_its_tangent_cliff`]. Before, the
+/// join was refused (`Corner { kind: Join(Cliff) }`).
+#[test]
+fn a_closed_chamfer_is_cut_by_a_tangent_cliff_written_as_nurbs() {
+    let body = nurbs_cliff_shoulder();
+    assert!(
+        body.faces()
+            .any(|f| matches!(f.surface(), Surface::Nurbs(_)))
+    );
+    let base = 12.0 * 12.0 * 9.0 + 17.0 * PI * R * R;
+    for d in [0.5, 0.75, 1.0] {
+        let out = run(&body, &chamfer(&body, d)).unwrap_or_else(|e| panic!("d {d}: {e:?}"));
+        let b = &out.done.body;
+        sound(b);
+        let v = vol(b);
+        let want = base + added(d);
+        assert!((v - want).abs() <= 1e-9 * want, "d {d}: {v} != {want}");
+        assert_eq!(degree_at(b, Point3::new(R, 0.0, d)), 4);
+        let y = ((R + d) * (R + d) - R * R).sqrt();
+        assert_eq!(degree_at(b, Point3::new(R, y, 0.0)), 3);
+        assert_eq!(degree_at(b, Point3::new(R, -y, 0.0)), 3);
+        assert!(b.faces().all(|f| !matches!(f.surface(), Surface::Nurbs(_))));
+    }
 }

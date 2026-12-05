@@ -16,23 +16,48 @@
 //! `removed * tol`) and refuses a rational one; here the bound is against the original
 //! curve, not per removal, and rational curves are certified too (the deviation module's
 //! rational bound), removed on their homogeneous points.
+//!
+//! [`NurbsCurve::remove_knots`] removes every knot it can (the pin's `crv_tool::p2`
+//! `Curve::remove_knots`, `remove_knots_constrained`, and `crv_adv::p2`
+//! `Curve::remove_knots_deriv_constraints`): one copy at a time, always the one whose removal
+//! moves the curve least, as the pin orders them. A removal changes the curve only over the
+//! spans `U[r - p]..U[r + p]` about the knot's last copy `r` (outside them the spans keep
+//! their knots and points, bit for bit), so its certified bound
+//! ([`deviation::distance_within`](crate::deviation::distance_within)) is taken there and
+//! added to those spans of the original curve; a removal is kept only while every span it
+//! touches stays within the tolerance. This is the pin's per span accumulation of error
+//! bounds, each bound a certificate where the pin's is an estimate (basis maxima found
+//! numerically, a rational tolerance scaled by `w_min / (1 + |P|_max)`), so a removal the
+//! estimate passed beyond the tolerance is refused here and one it overestimated is kept.
+//!
+//! | solidcore at the pin | here |
+//! |---|---|
+//! | `crv_tool::p2::Curve::remove_knots`, `remove_knots_constrained` | [`NurbsCurve::remove_knots`] with no derivatives kept |
+//! | `crv_adv::p2::Curve::remove_knots_deriv_constraints`, `ConstrainedEnds` | [`NurbsCurve::remove_knots`]: `kept` derivatives at each end, `0` for an end the pin leaves free |
+//! | `crv_tool::p1::Curve::remove_knot_max_err`, `remove_knot_max_err_of`; `crv_tool::p2::span_maxima`, `min_max_or_default`, `combine_bounds` (the estimates) | the certified bound above |
+//! | `REMOVAL_PARAM_TOL`, `WEIGHT_MIN`/`WEIGHT_MAX` limits | none: a knot is a knot exactly, and a removal whose weights are not positive is not made |
+//! | the cancel token (`remove_knots_deriv_constraints_cancellable`) | none: each removal is one bounded step |
+
+use scx_num::certified::gamma;
 
 use crate::curve::{MISSING_POINT, split_weights};
 use crate::deviation;
 use crate::point::{Control, Weighted};
-use crate::{NurbsCurve, NurbsError, Result};
+use crate::{KnotVector, NurbsCurve, NurbsError, Result};
 
-/// The result of [`NurbsCurve::remove_knot`]: the curve with `removed` copies of the knot
-/// gone, and a certified `bound` on how far it is from the curve it came from at any
-/// parameter (zero when nothing was removed).
+/// The result of [`NurbsCurve::remove_knot`] and [`NurbsCurve::remove_knots`]: the curve with
+/// `removed` knot copies gone, and a certified `bound` on how far it is from the curve it came
+/// from at any parameter (zero when nothing was removed).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KnotRemoval<const D: usize> {
     /// The curve after the removals.
     pub curve: NurbsCurve<D>,
-    /// How many copies of the knot were removed, at most the number asked for.
+    /// How many knot copies were removed ([`NurbsCurve::remove_knot`]: at most the number
+    /// asked for).
     pub removed: usize,
     /// A bound `d >= |C(t) - curve(t)|` at every parameter `t` of the domain, every rounding
-    /// counted ([`deviation::distance`]); `0` when `removed` is `0`.
+    /// counted ([`deviation::distance`]; [`NurbsCurve::remove_knots`]: the largest sum of the
+    /// removals' bounds over a span); `0` when `removed` is `0`.
     pub bound: f64,
 }
 
@@ -82,21 +107,92 @@ impl<const D: usize> NurbsCurve<D> {
         Ok(best)
     }
 
+    /// The curve with every interior knot copy removed that keeps it within `tolerance` of
+    /// this curve at every parameter, certified (module docs), and with its derivatives of
+    /// order `1..=kept[0]` at the start and `1..=kept[1]` at the end unchanged (the pin's
+    /// `remove_knots`, and `remove_knots_deriv_constraints` with `ConstrainedEnds` and `der`;
+    /// `0` leaves an end free). Copies are removed one at a time, always the one whose removal
+    /// moves the curve least, the first in parameter order among equals; a copy whose removal
+    /// would take a span past the tolerance, or that cannot be made (a weight that is not
+    /// positive, a point that is not finite) or bounded, stays, and is not tried again (the
+    /// pin's `NOT_REMOVABLE`).
+    ///
+    /// The derivatives are kept as the pin keeps them: a copy is not removed while its last
+    /// copy's index `r` is at most `p + kept[0]`, or more than `n - kept[1]` (`n` the highest
+    /// control point index of the curve so far). The removal then moves neither the control
+    /// points nor the knots the end derivatives are made of, so they stay bit for bit.
+    ///
+    /// # Errors
+    ///
+    /// [`NurbsError::Tolerance`] for a `tolerance` that is negative or not finite.
+    pub fn remove_knots(&self, tolerance: f64, kept: [usize; 2]) -> Result<KnotRemoval<D>> {
+        if !(tolerance.is_finite() && tolerance >= 0.0) {
+            return Err(NurbsError::Tolerance { value: tolerance });
+        }
+        let mut spans = Spans::new(self, tolerance);
+        let (lo, hi) = self.knot_vector().ends();
+        let mut tried: Vec<Tried<D>> = Vec::new();
+        for &k in self.knots() {
+            if k > lo && k < hi && tried.last().is_none_or(|t| t.knot != k) {
+                tried.push(Tried {
+                    knot: k,
+                    state: State::Unknown,
+                });
+            }
+        }
+        loop {
+            for t in &mut tried {
+                if matches!(t.state, State::Unknown) {
+                    t.state = spans.step(t.knot).map_or(State::Refused, State::Ready);
+                }
+            }
+            // The smallest bound, the first among equals (the pin's strict `<`).
+            let mut best: Option<(usize, f64)> = None;
+            for (i, t) in tried.iter().enumerate() {
+                if let State::Ready(step) = &t.state
+                    && best.is_none_or(|(_, b)| step.bound < b)
+                {
+                    best = Some((i, step.bound));
+                }
+            }
+            let Some((i, _)) = best else {
+                return Ok(spans.finish());
+            };
+            let Some(t) = tried.get_mut(i) else {
+                return Ok(spans.finish());
+            };
+            let State::Ready(step) = core::mem::replace(&mut t.state, State::Refused) else {
+                continue;
+            };
+            if spans.blocked(t.knot, kept) {
+                continue;
+            }
+            let range = step.range;
+            if !spans.accept(step) {
+                continue;
+            }
+            let knot = t.knot;
+            let current = spans.current.knot_vector();
+            if current.multiplicity(knot) == 0 {
+                tried.remove(i);
+            } else {
+                // A copy is left: its removal is tried again on the new curve.
+                t.state = State::Unknown;
+            }
+            // The removals whose points or knots the kept one moved are made again.
+            for t in &mut tried {
+                if matches!(t.state, State::Ready(_))
+                    && window(current, t.knot).is_none_or(|[a, b]| a <= range[1] && range[0] <= b)
+                {
+                    t.state = State::Unknown;
+                }
+            }
+        }
+    }
+
     /// One copy of the interior knot `u` removed, uncertified.
     fn remove_one(&self, u: f64) -> Result<Self> {
-        let knots = self.knot_vector().removed(u, 1)?;
-        let old = self.knots();
-        let p = self.degree();
-        let s = self.knot_vector().multiplicity(u);
-        // The last copy of `u`.
-        let r = old.partition_point(|&k| k <= u) - 1;
-        let plan = Removal {
-            knots: old,
-            degree: p,
-            first: r.checked_sub(p).ok_or(MISSING_POINT)?,
-            last: r.checked_sub(s).ok_or(MISSING_POINT)?,
-            u,
-        };
+        let (knots, plan) = Removal::of(self.knot_vector(), u)?;
         match self.weights().zip(self.weighted_points()) {
             None => Self::new(knots, plan.points(self.points())?, None),
             Some((w, wp)) => {
@@ -113,8 +209,11 @@ impl<const D: usize> NurbsCurve<D> {
 }
 
 /// One copy of `u` removed from control points on `knots`: the old points `P[first..=last]`
-/// are those of inserting `u` into the new points `Q[first - 1..=last]`.
-struct Removal<'a> {
+/// are those of inserting `u` into the new points `Q[first - 1..=last]`. One plan serves
+/// every polygon on the knots ([`NurbsCurve::remove_knot`], and
+/// [`CompatibleCurves::without_knot`](crate::CompatibleCurves::without_knot) for a
+/// surface's lines).
+pub(crate) struct Removal<'a> {
     knots: &'a [f64],
     degree: usize,
     first: usize,
@@ -122,7 +221,27 @@ struct Removal<'a> {
     u: f64,
 }
 
-impl Removal<'_> {
+impl<'a> Removal<'a> {
+    /// The knots with one copy of the interior knot `u` removed, and the plan for the
+    /// points. Errs as [`KnotVector::removed`] does: `u` not strictly inside the domain, or
+    /// not a knot.
+    pub(crate) fn of(knot_vector: &'a KnotVector, u: f64) -> Result<(KnotVector, Self)> {
+        let knots = knot_vector.removed(u, 1)?;
+        let old = knot_vector.knots();
+        let p = knot_vector.degree();
+        let s = knot_vector.multiplicity(u);
+        // The last copy of `u`.
+        let r = old.partition_point(|&k| k <= u) - 1;
+        let plan = Removal {
+            knots: old,
+            degree: p,
+            first: r.checked_sub(p).ok_or(MISSING_POINT)?,
+            last: r.checked_sub(s).ok_or(MISSING_POINT)?,
+            u,
+        };
+        Ok((knots, plan))
+    }
+
     /// The new points: `P[..first]`, the solved `Q[first..last]`, then `P[last + 1..]`.
     ///
     /// With `a_i = (u - U[i]) / (U[i + p + 1] - U[i])`, insertion gives
@@ -130,7 +249,7 @@ impl Removal<'_> {
     /// `Q[first - 1] = P[first - 1]` and `Q[last] = P[last + 1]`. Forward:
     /// `Q[i] = (P[i] - (1 - a_i) Q[i - 1]) / a_i`; backward:
     /// `Q[i - 1] = (P[i] - a_i Q[i]) / (1 - a_i)`.
-    fn points<P: Control>(&self, pw: &[P]) -> Result<Vec<P>> {
+    pub(crate) fn points<P: Control>(&self, pw: &[P]) -> Result<Vec<P>> {
         let (first, last) = (self.first, self.last);
         let unknowns = last - first;
         let forward = unknowns / 2;
@@ -164,5 +283,136 @@ impl Removal<'_> {
         out.extend_from_slice(&q);
         out.extend_from_slice(pw.get(last + 1..).ok_or(MISSING_POINT)?);
         Ok(out)
+    }
+}
+
+/// One removal tried: the curve after it, the parameters it changes, and its certified bound
+/// there.
+struct Step<const D: usize> {
+    curve: NurbsCurve<D>,
+    range: [f64; 2],
+    bound: f64,
+}
+
+/// What is known of removing a copy of a knot: nothing yet, refused for good, or a step.
+enum State<const D: usize> {
+    Unknown,
+    Refused,
+    Ready(Step<D>),
+}
+
+/// A distinct interior knot of the curve and what is known of removing a copy of it.
+struct Tried<const D: usize> {
+    knot: f64,
+    state: State<D>,
+}
+
+/// The parameters a removal of a copy of `u` on `kv` reads: from the knot `p + 1` places
+/// before its last copy to the knot `p + 1` places after it, which holds every knot and the
+/// support of every point its equations use. `None` when `u` is not a knot.
+fn window(kv: &KnotVector, u: f64) -> Option<[f64; 2]> {
+    let knots = kv.knots();
+    let p = kv.degree();
+    let r = knots.partition_point(|&k| k <= u).checked_sub(1)?;
+    let lo = *knots.get(r.saturating_sub(p + 1))?;
+    let hi = *knots.get((r + p + 1).min(knots.len().checked_sub(1)?))?;
+    Some([lo, hi])
+}
+
+/// The removals made so far, and what each span of the original curve has moved (module
+/// docs).
+struct Spans<const D: usize> {
+    tolerance: f64,
+    /// The distinct knots of the original curve: the spans' ends.
+    edges: Vec<f64>,
+    /// The bounds added over each span.
+    moved: Vec<f64>,
+    current: NurbsCurve<D>,
+    removed: usize,
+}
+
+impl<const D: usize> Spans<D> {
+    fn new(c: &NurbsCurve<D>, tolerance: f64) -> Self {
+        let mut edges = c.knots().to_vec();
+        edges.dedup();
+        Self {
+            tolerance,
+            moved: vec![0.0; edges.len().saturating_sub(1)],
+            edges,
+            current: c.clone(),
+            removed: 0,
+        }
+    }
+
+    /// One copy of `u` removed from the current curve, and its bound over the spans it
+    /// changes; `None` when it cannot be made or bounded.
+    fn step(&self, u: f64) -> Option<Step<D>> {
+        let kv = self.current.knot_vector();
+        let knots = kv.knots();
+        let p = kv.degree();
+        let r = knots.partition_point(|&k| k <= u).checked_sub(1)?;
+        let lo = *knots.get(r.saturating_sub(p))?;
+        let hi = *knots.get((r + p).min(knots.len().checked_sub(1)?))?;
+        let curve = self.current.remove_one(u).ok()?;
+        let bound = deviation::distance_within(&self.current, &curve, [lo, hi]).ok()?;
+        Some(Step {
+            curve,
+            range: [lo, hi],
+            bound,
+        })
+    }
+
+    /// Whether removing a copy of `u` would change the derivatives kept at the ends: its
+    /// last copy's index `r` at most `p + kept[0]`, or more than `n - kept[1]`.
+    fn blocked(&self, u: f64, kept: [usize; 2]) -> bool {
+        let kv = self.current.knot_vector();
+        let p = kv.degree();
+        let n = kv.point_count().saturating_sub(1);
+        let Some(r) = kv.knots().partition_point(|&k| k <= u).checked_sub(1) else {
+            return true;
+        };
+        r <= p.saturating_add(kept[0]) || r.saturating_add(kept[1]) > n
+    }
+
+    /// The sum `a + b` rounded up (the sums of bounds are bounds).
+    fn up(a: f64, b: f64) -> f64 {
+        (a + b) * (1.0 + gamma(1))
+    }
+
+    /// Keeps `step` when every span it touches stays within the tolerance; whether it did.
+    fn accept(&mut self, step: Step<D>) -> bool {
+        let [lo, hi] = step.range;
+        let touched: Vec<usize> = (0..self.moved.len())
+            .filter(|&i| {
+                self.edges
+                    .get(i)
+                    .zip(self.edges.get(i + 1))
+                    .is_some_and(|(&a, &b)| lo <= a && b <= hi)
+            })
+            .collect();
+        let fits = touched.iter().all(|&i| {
+            self.moved
+                .get(i)
+                .is_some_and(|&m| Self::up(m, step.bound) <= self.tolerance)
+        });
+        if !fits {
+            return false;
+        }
+        for i in touched {
+            if let Some(m) = self.moved.get_mut(i) {
+                *m = Self::up(*m, step.bound);
+            }
+        }
+        self.removed += 1;
+        self.current = step.curve;
+        true
+    }
+
+    fn finish(self) -> KnotRemoval<D> {
+        KnotRemoval {
+            bound: self.moved.iter().fold(0.0_f64, |m, &x| m.max(x)),
+            curve: self.current,
+            removed: self.removed,
+        }
     }
 }

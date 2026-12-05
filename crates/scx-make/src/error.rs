@@ -9,7 +9,7 @@ use scx_curve::CurveError;
 use scx_num::budget::Stopped;
 use scx_num::error::ErrorKind;
 use scx_num::units::{Length, Resolution};
-use scx_planar::{PlanarError, SegmentRef};
+use scx_planar::{PlanarError, RegionBooleanError, SegmentRef};
 use scx_surface::SurfaceError;
 
 use crate::cavity::CavityFault;
@@ -223,14 +223,28 @@ pub enum Unsupported {
     Profile(PlanarError),
     /// A profile segment of a kind this constructor does not sweep yet.
     Segment(SegmentRef),
-    /// Two regions of a prism or sheet overlap, touch or cross: they would merge in the
-    /// plane first, which this build does not do.
+    /// Two regions of a sheet overlap, touch or cross: they would merge in the plane
+    /// first, which [`sheet`](crate::sheet) does not do ([`prism`](crate::prism) unites
+    /// them).
     RegionsMeet {
         /// The index of the first region.
         first: usize,
         /// The index of the second.
         second: usize,
     },
+    /// Two pieces of a prism's regions united in the plane touch, at a point or along a
+    /// stretch of boundary without sharing area (the pin's "planar material pieces touch at
+    /// a boundary"): one solid each would share an edge or a vertex. Named by the least
+    /// input region in each piece.
+    RegionsTouch {
+        /// An input region of the first piece.
+        first: usize,
+        /// An input region of the second.
+        second: usize,
+    },
+    /// The planar union of a prism's regions was not decided ([`scx_planar::boolean_chorded`]'s
+    /// cause, other than its stop and its defect).
+    RegionUnion(RegionBooleanError),
     /// A face on a NURBS surface whose boundary meets itself (a seam of a closed surface), or
     /// that has an end of its domain no knot insertion reaches.
     NurbsFace,
@@ -293,6 +307,9 @@ pub enum Defect {
     Finish(FinishCause),
     /// A sweep's own stations were refused by the frames of a path already validated.
     Station(FrameError),
+    /// The planar union of a prism's regions did not close its kept pieces into loops
+    /// ([`RegionBooleanError::Defect`]).
+    RegionUnion,
 }
 
 /// Why no body was made.
@@ -349,6 +366,9 @@ impl MakeError {
             Self::Refused(Refusal::ZeroRadii) => "zero_radii",
             Self::Refused(Refusal::NoRegions) => "no_regions",
             Self::Unsupported(Unsupported::RegionsMeet { .. }) => "regions_meet",
+            Self::Unsupported(Unsupported::RegionsTouch { .. }) => "regions_touch",
+            Self::Unsupported(Unsupported::RegionUnion(_)) => "region_union",
+            Self::Defect(Defect::RegionUnion) => "region_union_defect",
             Self::Refused(Refusal::SelfIntersecting { .. }) => "self_intersecting",
             Self::Refused(Refusal::UvBox { .. }) => "uv_box",
             Self::Unsupported(Unsupported::NurbsFace) => "nurbs_face",
@@ -437,6 +457,16 @@ impl fmt::Display for MakeError {
                 f,
                 "regions {first} and {second} overlap, touch or cross: merging them is not done yet"
             ),
+            Self::Unsupported(Unsupported::RegionsTouch { first, second }) => write!(
+                f,
+                "the pieces of regions {first} and {second} united touch at their boundaries"
+            ),
+            Self::Unsupported(Unsupported::RegionUnion(e)) => {
+                write!(f, "the union of the regions is undecided: {e}")
+            }
+            Self::Defect(Defect::RegionUnion) => {
+                write!(f, "the union of the regions did not close into loops")
+            }
             Self::Refused(Refusal::SelfIntersecting { major, minor }) => write!(
                 f,
                 "the torus's minor radius {minor} mm exceeds its major radius {major} mm: the tube crosses its axis"
@@ -558,7 +588,9 @@ impl core::error::Error for MakeError {
             Self::SplineBody(e) => Some(e),
             Self::Refused(_)
             | Self::Unsupported(_)
-            | Self::Defect(Defect::PlaneFrame | Defect::Interval | Defect::NoSolid) => None,
+            | Self::Defect(
+                Defect::PlaneFrame | Defect::Interval | Defect::NoSolid | Defect::RegionUnion,
+            ) => None,
         }
     }
 }

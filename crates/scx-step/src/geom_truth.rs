@@ -377,13 +377,24 @@ fn a_cone_a_hair_under_a_right_angle_is_a_cone_and_a_right_angle_is_refused() {
     }
 }
 
-/// A torus whose tube reaches its axis (a horn: minor equal to major) or crosses it
-/// (a spindle: minor above major) is refused as self-intersecting; only a major radius within
-/// the body's accuracy of zero is the sphere of the minor radius, with the deviation recorded.
+/// A torus whose tube crosses its axis (a spindle: minor above major) is refused as
+/// self-intersecting from the surface alone (the build makes the part its face is on,
+/// PF1067); one whose tube touches it (a horn:
+/// minor equal to major) is the horn torus, its pole at the centre, exactly; only a major
+/// radius within the body's accuracy of zero is the sphere of the minor radius, with the
+/// deviation recorded.
 #[test]
-fn a_horn_or_spindle_torus_is_refused_and_only_a_near_sphere_is_recognised() {
+fn a_spindle_torus_is_refused_a_horn_read_and_only_a_near_sphere_is_recognised() {
     let (mut budget, stop) = (Budget::unlimited(), Stop::new());
-    for (major, minor) in [(1.3, 1.3), (1.3, 1.3 + 1e-9), (0.5, 2.0)] {
+    let ex = file("#30=TOROIDAL_SURFACE('',#4,1.3,1.3);");
+    let read = Reader::new(&ex, MM).surface(30).unwrap();
+    let (s, dev) = surface(&read, &mut rec(&mut budget, &stop)).unwrap();
+    assert!(
+        matches!(&s, Surface::Torus(t) if t.pole().is_some()),
+        "{s:?}"
+    );
+    assert_eq!(dev, None);
+    for (major, minor) in [(1.3, 1.3 + 1e-9), (0.5, 2.0)] {
         let ex = file(&format!(
             "#30=TOROIDAL_SURFACE('',#4,{major:.17E},{minor:.17E});"
         ));

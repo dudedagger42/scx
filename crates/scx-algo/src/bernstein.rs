@@ -72,7 +72,9 @@
 //! whole interval) reports, so a root on a split point is not reported again by each half
 //! and each level below it.
 //!
-//! Deviations: none (new code). Degrees are bounded by [`MAX_DEGREE`]. From the pin's
+//! Deviations: none (new code). Degrees are bounded by [`MAX_DEGREE`], as the pin's are,
+//! unless asked wide ([`Bernstein2::new_wide`], [`Bernstein2::mul_wide`],
+//! [`Bernstein2::elevate_wide`]), up to [`MAX_WIDE_DEGREE`]; a sum takes its terms' degrees. From the pin's
 //! `bernstein_roots`: a simple root is refined by Newton's method before it is bisected,
 //! which moves it only where it is more exact (the header above). A root on a split point is
 //! reported once, in order, where the pin repeated it once per halving level.
@@ -86,45 +88,72 @@ use std::sync::OnceLock;
 /// The operation the refusals report (solidcore's `offset::construction::bernstein`).
 pub const OP: &str = "offset::construction::bernstein";
 
-/// The largest degree in either direction a product may reach: above the certificates'
-/// degrees, the highest of which is the regularity test's tangent bound on a G2 round's
-/// rational septic net, `q1 (x2 + c^2)` of degree 100.
+/// The largest degree in either direction a polynomial or product may reach
+/// ([`Bernstein2::new`], [`Bernstein2::mul`], [`Bernstein2::elevate`]), as in the pin: above
+/// the certificates' degrees, the highest of which is the regularity test's tangent bound on
+/// a G2 round's rational septic net, `q1 (x2 + c^2)` of degree 100. A guard on the work a
+/// product may take, not a limit of the representation ([`MAX_WIDE_DEGREE`]).
 pub const MAX_DEGREE: usize = 128;
+
+/// The largest degree in either direction a polynomial asked wide may have
+/// ([`Bernstein2::new_wide`], [`Bernstein2::mul_wide`], [`Bernstein2::elevate_wide`]): the largest `n` whose binomials `C(2 n, k)` (the
+/// products' scalings) are all finite in `f64` (`C(1024, 512)` is about `4.5e306`). Reached by
+/// the setback fill's normal-field certificate, whose discriminant on a degree `(12, 9)`
+/// rational patch beside two curved faces is of degree about `(450, 340)` (the pin's tensors
+/// have no bound).
+pub const MAX_WIDE_DEGREE: usize = 512;
 
 const fn invalid(reason: Invalid) -> NumError {
     NumError::invalid_input(OP, reason)
 }
 
+/// Pascal's triangle from row `from` up to row `to`, each row from the one before.
+fn pascal_rows(from: &[f64], count: usize) -> Vec<Vec<f64>> {
+    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(count);
+    let mut row = from.to_vec();
+    for _ in 0..count {
+        let next: Vec<f64> = core::iter::once(1.0)
+            .chain(row.windows(2).map(|w| match *w {
+                [a, b] => a + b,
+                _ => 0.0,
+            }))
+            .chain(core::iter::once(1.0))
+            .collect();
+        rows.push(row);
+        row = next;
+    }
+    rows
+}
+
 /// Pascal's triangle up to row `2 * MAX_DEGREE`, built once.
 fn pascal() -> &'static [Vec<f64>] {
     static ROWS: OnceLock<Vec<Vec<f64>>> = OnceLock::new();
+    ROWS.get_or_init(|| pascal_rows(&[1.0], 2 * MAX_DEGREE + 1))
+}
+
+/// Its rows past `2 * MAX_DEGREE` up to `2 * MAX_WIDE_DEGREE`, built once on the first wide
+/// binomial (only the wide products read them; the common table stays as small as before).
+fn pascal_wide() -> &'static [Vec<f64>] {
+    static ROWS: OnceLock<Vec<Vec<f64>>> = OnceLock::new();
     ROWS.get_or_init(|| {
-        let mut rows: Vec<Vec<f64>> = Vec::with_capacity(2 * MAX_DEGREE + 1);
-        let mut row = vec![1.0];
-        for _ in 0..=2 * MAX_DEGREE {
-            let next: Vec<f64> = core::iter::once(1.0)
-                .chain(row.windows(2).map(|w| match *w {
-                    [a, b] => a + b,
-                    _ => 0.0,
-                }))
-                .chain(core::iter::once(1.0))
-                .collect();
-            rows.push(row);
-            row = next;
-        }
+        let last = pascal().last().map_or(&[1.0][..], Vec::as_slice);
+        let mut rows = pascal_rows(last, 2 * (MAX_WIDE_DEGREE - MAX_DEGREE) + 1);
+        // the first is the common table's last
+        rows.remove(0);
         rows
     })
 }
 
-/// `C(n, k)` as `f64` (Pascal's sums, rounded past `2^53`), for `n <= 2 * MAX_DEGREE`; zero
-/// for `k > n` or a larger `n`.
+/// `C(n, k)` as `f64` (Pascal's sums, rounded past `2^53`), for `n <= 2 * MAX_WIDE_DEGREE`;
+/// zero for `k > n` or a larger `n`.
 #[must_use]
 pub fn binomial(n: usize, k: usize) -> f64 {
-    pascal()
-        .get(n)
-        .and_then(|r| r.get(k))
-        .copied()
-        .unwrap_or(0.0)
+    let common = pascal();
+    let row = match common.get(n) {
+        Some(row) => Some(row),
+        None => pascal_wide().get(n - common.len()),
+    };
+    row.and_then(|r| r.get(k)).copied().unwrap_or(0.0)
 }
 
 /// The operations a polynomial and a bounded polynomial share, so [`Poly3`] serves both.
@@ -147,12 +176,33 @@ pub trait Algebra: Sized {
     ///
     /// Those of the elevation.
     fn sub(&self, other: &Self) -> Result<Self>;
+    /// `self + x * other`, in the larger degrees.
+    ///
+    /// # Errors
+    ///
+    /// Those of the elevation.
+    fn add_scaled(&self, other: &Self, x: f64) -> Result<Self>;
+    /// The constant `x`, exact.
+    #[must_use]
+    fn constant(x: f64) -> Self;
     /// The partial derivative in the first parameter.
     #[must_use]
     fn deriv_u(&self) -> Self;
     /// The partial derivative in the second parameter.
     #[must_use]
     fn deriv_v(&self) -> Self;
+    /// `x` times the polynomial.
+    #[must_use]
+    fn scale(&self, x: f64) -> Self;
+    /// The polynomial with its two parameters swapped.
+    #[must_use]
+    fn transpose_uv(&self) -> Self;
+    /// The polynomial with its second parameter reversed.
+    #[must_use]
+    fn flip_v(&self) -> Self;
+    /// The exact quotient by `1 - v` where the polynomial vanishes on `v = 1`.
+    #[must_use]
+    fn div_v1(&self) -> Option<Self>;
 }
 
 /// A tensor-product Bernstein polynomial on `[0, 1]^2`.
@@ -173,7 +223,23 @@ impl Bernstein2 {
     /// `InvalidInput` when `c` does not hold `(du + 1) (dv + 1)` values or a degree
     /// exceeds [`MAX_DEGREE`].
     pub fn new(du: usize, dv: usize, c: Vec<f64>) -> Result<Self> {
-        if du > MAX_DEGREE || dv > MAX_DEGREE {
+        Self::new_within(du, dv, c, MAX_DEGREE)
+    }
+
+    /// [`Self::new`] for degrees up to [`MAX_WIDE_DEGREE`] (the forms of
+    /// [`Self::mul_wide`]).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when `c` does not hold `(du + 1) (dv + 1)` values or a degree
+    /// exceeds [`MAX_WIDE_DEGREE`].
+    pub fn new_wide(du: usize, dv: usize, c: Vec<f64>) -> Result<Self> {
+        Self::new_within(du, dv, c, MAX_WIDE_DEGREE)
+    }
+
+    /// [`Self::new`] with degrees up to `bound`.
+    fn new_within(du: usize, dv: usize, c: Vec<f64>, bound: usize) -> Result<Self> {
+        if du > bound || dv > bound {
             return Err(invalid(Invalid::Unrepresentable));
         }
         if c.len() != (du + 1) * (dv + 1) {
@@ -242,21 +308,49 @@ impl Bernstein2 {
     ///
     /// `InvalidInput` when a degree of the product exceeds [`MAX_DEGREE`].
     pub fn mul(&self, other: &Self) -> Result<Self> {
+        self.mul_within(other, MAX_DEGREE)
+    }
+
+    /// [`Self::mul`] for a product of degrees up to [`MAX_WIDE_DEGREE`]: the same arithmetic,
+    /// for the one certificate that needs it (its work grows with the square of the
+    /// coefficients' count).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when a degree of the product exceeds [`MAX_WIDE_DEGREE`].
+    pub fn mul_wide(&self, other: &Self) -> Result<Self> {
+        self.mul_within(other, MAX_WIDE_DEGREE)
+    }
+
+    /// The product, refused past `bound` in either direction.
+    fn mul_within(&self, other: &Self, bound: usize) -> Result<Self> {
         let (du, dv) = (self.du + other.du, self.dv + other.dv);
-        if du > MAX_DEGREE || dv > MAX_DEGREE {
+        if du > bound || dv > bound {
             return Err(invalid(Invalid::Unrepresentable));
         }
+        // each factor's coefficients times their binomials, once: `(c C(du, i)) C(dv, j)`,
+        // the same products in the same order as scaling at every use, so the same bits
+        let scaled = |f: &Self| -> Vec<f64> {
+            let rows = f.rows().enumerate();
+            rows.flat_map(|(i, r)| {
+                let bi = binomial(f.du, i);
+                r.iter()
+                    .enumerate()
+                    .map(move |(j, &x)| x * bi * binomial(f.dv, j))
+            })
+            .collect()
+        };
+        let (a, b) = (scaled(self), scaled(other));
         let mut out = vec![0.0; (du + 1) * (dv + 1)];
-        for (ia, ra) in self.rows().enumerate() {
+        for (ia, ra) in a.chunks(self.dv + 1).enumerate() {
             for (ja, &x) in ra.iter().enumerate() {
-                let x = x * binomial(self.du, ia) * binomial(self.dv, ja);
-                for (ib, rb) in other.rows().enumerate() {
-                    let row = (ia + ib) * (dv + 1);
-                    for (jb, &y) in rb.iter().enumerate() {
-                        let y = y * binomial(other.du, ib) * binomial(other.dv, jb);
-                        if let Some(slot) = out.get_mut(row + ja + jb) {
-                            *slot += x * y;
-                        }
+                for (ib, rb) in b.chunks(other.dv + 1).enumerate() {
+                    let row = (ia + ib) * (dv + 1) + ja;
+                    let Some(slots) = out.get_mut(row..row + rb.len()) else {
+                        continue;
+                    };
+                    for (slot, &y) in slots.iter_mut().zip(rb) {
+                        *slot += x * y;
                     }
                 }
             }
@@ -266,7 +360,7 @@ impl Bernstein2 {
                 *slot /= binomial(du, i) * binomial(dv, j);
             }
         }
-        Self::new(du, dv, out)
+        Self::new_within(du, dv, out, bound)
     }
 
     /// The same polynomial written in degrees `(du, dv)` (at least its own).
@@ -275,31 +369,48 @@ impl Bernstein2 {
     ///
     /// `InvalidInput` for a degree below the polynomial's own or above [`MAX_DEGREE`].
     pub fn elevate(&self, du: usize, dv: usize) -> Result<Self> {
+        self.elevate_within(du, dv, MAX_DEGREE)
+    }
+
+    /// [`Self::elevate`] to degrees up to [`MAX_WIDE_DEGREE`].
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for a degree below the polynomial's own or above
+    /// [`MAX_WIDE_DEGREE`].
+    pub fn elevate_wide(&self, du: usize, dv: usize) -> Result<Self> {
+        self.elevate_within(du, dv, MAX_WIDE_DEGREE)
+    }
+
+    /// [`Self::elevate`] to degrees up to `bound`.
+    fn elevate_within(&self, du: usize, dv: usize, bound: usize) -> Result<Self> {
         if du < self.du || dv < self.dv {
             return Err(invalid(Invalid::SizeMismatch));
         }
         if du == self.du && dv == self.dv {
             return Ok(self.clone());
         }
-        let ones = Self::new(
+        let ones = Self::new_within(
             du - self.du,
             dv - self.dv,
             vec![1.0; (du - self.du + 1) * (dv - self.dv + 1)],
+            bound,
         )?;
-        self.mul(&ones)
+        self.mul_within(&ones, bound)
     }
 
-    /// `self + x * other`, in the larger of the two degrees.
+    /// `self + x * other`, in the larger of the two degrees (wide where either is: the
+    /// degrees of a sum are its terms').
     ///
     /// # Errors
     ///
-    /// Those of [`Self::elevate`].
+    /// Those of [`Self::elevate_wide`].
     pub fn add_scaled(&self, other: &Self, x: f64) -> Result<Self> {
         let (du, dv) = (self.du.max(other.du), self.dv.max(other.dv));
-        let a = self.elevate(du, dv)?;
-        let o = other.elevate(du, dv)?;
+        let a = self.elevate_wide(du, dv)?;
+        let o = other.elevate_wide(du, dv)?;
         let c = a.c.iter().zip(&o.c).map(|(p, q)| p + x * q).collect();
-        Self::new(du, dv, c)
+        Self::new_wide(du, dv, c)
     }
 
     /// `self + other`.
@@ -394,6 +505,65 @@ impl Bernstein2 {
         }
     }
 
+    /// `self(v, u)`: swaps the two parameters.
+    #[must_use]
+    pub fn transpose_uv(&self) -> Self {
+        self.transpose()
+    }
+
+    /// `self(u, 1 - v)`: reverses the second parameter.
+    #[must_use]
+    pub fn flip_v(&self) -> Self {
+        let mut c = Vec::with_capacity(self.c.len());
+        for row in self.rows() {
+            c.extend(row.iter().rev().copied());
+        }
+        Self {
+            du: self.du,
+            dv: self.dv,
+            c,
+        }
+    }
+
+    /// The linear polynomial `1 - v` on `[0, 1]^2`.
+    #[must_use]
+    pub fn one_minus_v() -> Self {
+        Self {
+            du: 0,
+            dv: 1,
+            c: vec![1.0, 0.0],
+        }
+    }
+
+    /// The exact quotient `self(u, v) / (1 - v)`, when `dv >= 1` and every `v = 1`
+    /// coefficient is `0.0` (so `1 - v` divides the polynomial): each surviving coefficient
+    /// is `c[i][j] dv / (dv - j)`. `None` otherwise.
+    #[must_use]
+    pub fn div_v1(&self) -> Option<Self> {
+        if self.dv == 0 {
+            return None;
+        }
+        #[allow(clippy::cast_precision_loss)] // a degree, at most `MAX_DEGREE`
+        let dv_f = self.dv as f64;
+        let mut c = Vec::with_capacity(self.du.saturating_add(1) * self.dv);
+        for row in self.rows() {
+            let (&last, head) = row.split_last()?;
+            if last != 0.0 {
+                return None;
+            }
+            for (j, &val) in head.iter().enumerate() {
+                #[allow(clippy::cast_precision_loss)] // a degree, at most `MAX_DEGREE`
+                let denom = (self.dv - j) as f64;
+                c.push((val * dv_f) / denom);
+            }
+        }
+        Some(Self {
+            du: self.du,
+            dv: self.dv - 1,
+            c,
+        })
+    }
+
     /// The two halves of the polynomial split at `t` of the second parameter, each
     /// reparametrised to `[0, 1]` (de Casteljau).
     #[must_use]
@@ -455,9 +625,148 @@ impl Bernstein2 {
     }
 }
 
+/// What [`Bernstein2::nonneg`] decides of a polynomial on the square.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nonneg {
+    /// Every coefficient of every piece is at least `-eps`: proved.
+    Proved,
+    /// A corner coefficient of a piece, a value of the polynomial, is below `-eps`.
+    Refuted,
+    /// Neither, at the depth given.
+    Undecided,
+}
+
+impl Bernstein2 {
+    /// Whether `self >= -eps` on the whole square: decided from the coefficients of the
+    /// pieces got by halving each way (at `u = 1/2`, then each half at `v = 1/2`) up to
+    /// `depth` times. A piece whose corner coefficient (a value) is below `-eps` refutes; one
+    /// whose least coefficient is at least `-eps` holds; one at the depth with neither leaves
+    /// the answer undecided unless another refutes.
+    #[must_use]
+    pub fn nonneg(&self, eps: f64, depth: usize) -> Nonneg {
+        let c = &self.c;
+        let last = c.len().saturating_sub(1);
+        let corners = [0, self.dv, self.du * (self.dv + 1), last];
+        if corners.iter().any(|&i| c.get(i).is_some_and(|&x| x < -eps)) {
+            return Nonneg::Refuted;
+        }
+        // the first least coefficient by `<`
+        let least =
+            c.iter().skip(1).fold(
+                c.first().copied().unwrap_or(0.0),
+                |m, &x| {
+                    if x < m { x } else { m }
+                },
+            );
+        if least >= -eps {
+            return Nonneg::Proved;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return Nonneg::Undecided;
+        };
+        let (low, high) = self.split_u(0.5);
+        let mut out = Nonneg::Proved;
+        for half in [low, high] {
+            let (a, b) = half.split_v(0.5);
+            for piece in [a, b] {
+                match piece.nonneg(eps, depth) {
+                    Nonneg::Refuted => return Nonneg::Refuted,
+                    Nonneg::Undecided => out = Nonneg::Undecided,
+                    Nonneg::Proved => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// The determinant of a 3 x 3 matrix of polynomials, by its first row:
+    /// `sum_j m[0][j] (m[1][j + 1] m[2][j + 2] - m[1][j + 2] m[2][j + 1])`, the columns
+    /// taken cyclically, summed from zero in that order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::mul`] and [`Self::add_scaled`].
+    pub fn det3(m: [[&Self; 3]; 3]) -> Result<Self> {
+        det3(m)
+    }
+
+    /// The 3 x 3 minors of the first three rows `rows` of a 4 x 4 matrix of polynomials, minor
+    /// `c` without column `c` ([`Self::det3`]): a determinant whose first three rows recur
+    /// ([`Self::det4_along`]) takes them once.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::det3`].
+    pub fn det4_minors(rows: [&[Self; 4]; 3]) -> Result<[Self; 4]> {
+        det4_minors(rows)
+    }
+
+    /// The determinant of a 4 x 4 matrix of polynomials along its last row `last`, from the
+    /// minors of its other rows ([`Self::det4_minors`]):
+    /// `sum_c (-1)^(3 + c) last[c] minors[c]`, summed from zero in that order.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::mul`] and [`Self::add_scaled`].
+    pub fn det4_along(last: [&Self; 4], minors: &[Self; 4]) -> Result<Self> {
+        det4_along(last, minors)
+    }
+}
+
+/// [`Bernstein2::det3`] for either algebra: the same products and sums in the same order.
+fn det3<P: Algebra>(m: [[&P; 3]; 3]) -> Result<P> {
+    fn at<P>([x, y, z]: [&P; 3], k: usize) -> &P {
+        match k % 3 {
+            0 => x,
+            1 => y,
+            _ => z,
+        }
+    }
+    let [r0, r1, r2] = m;
+    let mut s = P::constant(0.0);
+    for j in 0..3 {
+        let minor = at(r1, j + 1)
+            .mul(at(r2, j + 2))?
+            .add_scaled(&at(r1, j + 2).mul(at(r2, j + 1))?, -1.0)?;
+        s = s.add_scaled(&at(r0, j).mul(&minor)?, 1.0)?;
+    }
+    Ok(s)
+}
+
+/// [`Bernstein2::det4_minors`] for either algebra.
+fn det4_minors<P: Algebra>(rows: [&[P; 4]; 3]) -> Result<[P; 4]> {
+    fn without<P>(r: &[P; 4], c: usize) -> [&P; 3] {
+        let [a, b, x, y] = r;
+        match c {
+            0 => [b, x, y],
+            1 => [a, x, y],
+            2 => [a, b, y],
+            _ => [a, b, x],
+        }
+    }
+    let minor = |c: usize| det3(rows.map(|r| without(r, c)));
+    Ok([minor(0)?, minor(1)?, minor(2)?, minor(3)?])
+}
+
+/// [`Bernstein2::det4_along`] for either algebra.
+fn det4_along<P: Algebra>(last: [&P; 4], minors: &[P; 4]) -> Result<P> {
+    let mut s = P::constant(0.0);
+    for (c, (x, minor)) in last.into_iter().zip(minors).enumerate() {
+        let sign = if c % 2 == 1 { 1.0 } else { -1.0 };
+        s = s.add_scaled(&x.mul(minor)?, sign)?;
+    }
+    Ok(s)
+}
+
 impl Algebra for Bernstein2 {
     fn mul(&self, other: &Self) -> Result<Self> {
         Self::mul(self, other)
+    }
+    fn add_scaled(&self, other: &Self, x: f64) -> Result<Self> {
+        Self::add_scaled(self, other, x)
+    }
+    fn constant(x: f64) -> Self {
+        Self::constant(x)
     }
     fn add(&self, other: &Self) -> Result<Self> {
         Self::add(self, other)
@@ -470,6 +779,18 @@ impl Algebra for Bernstein2 {
     }
     fn deriv_v(&self) -> Self {
         Self::deriv_v(self)
+    }
+    fn scale(&self, x: f64) -> Self {
+        Self::scale(self, x)
+    }
+    fn transpose_uv(&self) -> Self {
+        Self::transpose_uv(self)
+    }
+    fn flip_v(&self) -> Self {
+        Self::flip_v(self)
+    }
+    fn div_v1(&self) -> Option<Self> {
+        Self::div_v1(self)
     }
 }
 
@@ -617,6 +938,48 @@ impl<P: Algebra> Poly3<P> {
     pub fn deriv_v(&self) -> Self {
         self.map(Algebra::deriv_v)
     }
+
+    /// `self + other`, componentwise.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Algebra::add`].
+    pub fn add(&self, other: &Self) -> Result<Self> {
+        Ok(Self {
+            x: self.x.add(&other.x)?,
+            y: self.y.add(&other.y)?,
+            z: self.z.add(&other.z)?,
+        })
+    }
+
+    /// `x * self`, componentwise.
+    #[must_use]
+    pub fn scale(&self, x: f64) -> Self {
+        self.map(|p| Algebra::scale(p, x))
+    }
+
+    /// The map with its second parameter reversed, `self(u, 1 - v)`, componentwise.
+    #[must_use]
+    pub fn flip_v(&self) -> Self {
+        self.map(Algebra::flip_v)
+    }
+
+    /// The map with its parameters swapped, `self(v, u)`, componentwise.
+    #[must_use]
+    pub fn transpose_uv(&self) -> Self {
+        self.map(Algebra::transpose_uv)
+    }
+
+    /// `self / (1 - v)` componentwise, when every component vanishes on `v = 1`
+    /// ([`Algebra::div_v1`]); `None` otherwise.
+    #[must_use]
+    pub fn div_v1(&self) -> Option<Self> {
+        Some(Self {
+            x: self.x.div_v1()?,
+            y: self.y.div_v1()?,
+            z: self.z.div_v1()?,
+        })
+    }
 }
 
 impl Bernstein3 {
@@ -712,6 +1075,47 @@ impl Bounded {
         Self { f, err: 0.0 }
     }
 
+    /// [`Bernstein2::det3`] with its rounding counted: the same products and sums, so `f`
+    /// is the same polynomial bit for bit.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::mul`] and [`Self::add_scaled`].
+    pub fn det3(m: [[&Self; 3]; 3]) -> Result<Self> {
+        det3(m)
+    }
+
+    /// [`Bernstein2::det4_minors`] with its rounding counted.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::det3`].
+    pub fn det4_minors(rows: [&[Self; 4]; 3]) -> Result<[Self; 4]> {
+        det4_minors(rows)
+    }
+
+    /// [`Bernstein2::det4_along`] with its rounding counted.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::mul`] and [`Self::add_scaled`].
+    pub fn det4_along(last: [&Self; 4], minors: &[Self; 4]) -> Result<Self> {
+        det4_along(last, minors)
+    }
+
+    /// [`Bernstein2::nonneg`] of `f` at a slack of at least its own rounding: `eps`, raised
+    /// to `err` plus the rounding of the halvings, so a refutation is of the exact
+    /// polynomial and not of the arithmetic. Each halving is a [`Self::quarter`], within
+    /// `gamma(du + dv)` of the largest magnitude (which halving does not raise), and
+    /// `depth` of them add to at most `gamma(depth (du + dv))` of it.
+    #[must_use]
+    pub fn nonneg(&self, eps: f64, depth: usize) -> Nonneg {
+        let (du, dv) = self.f.degrees();
+        let halvings = gamma(depth.saturating_mul(du.saturating_add(dv)));
+        let rounding = rounded_up(self.err + halvings * self.f.max_abs_coefficient());
+        self.f.nonneg(eps.max(rounding), depth)
+    }
+
     /// Whether every coefficient and the bound are finite. An overflow leaves an infinite
     /// or NaN coefficient, which the coefficients' extremes pass over, so a form that is
     /// not finite bounds nothing.
@@ -727,13 +1131,27 @@ impl Bounded {
     ///
     /// Those of [`Bernstein2::mul`].
     pub fn mul(&self, other: &Self) -> Result<Self> {
-        let f = self.f.mul(&other.f)?;
+        Ok(self.mul_bounded(other, self.f.mul(&other.f)?))
+    }
+
+    /// [`Self::mul`] up to [`MAX_WIDE_DEGREE`] ([`Bernstein2::mul_wide`]), its rounding
+    /// counted the same way.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Bernstein2::mul_wide`].
+    pub fn mul_wide(&self, other: &Self) -> Result<Self> {
+        Ok(self.mul_bounded(other, self.f.mul_wide(&other.f)?))
+    }
+
+    /// The product `f` of `self` and `other` with its error bound.
+    fn mul_bounded(&self, other: &Self, f: Bernstein2) -> Self {
         let (ma, mb) = (self.f.max_abs_coefficient(), other.f.max_abs_coefficient());
         let (du, dv) = f.degrees();
         let carried = ma * other.err + self.err * mb + self.err * other.err;
         // `ma * mb` first: `gamma * ma` alone can underflow before the larger factor
         let err = rounded_up(carried + gamma(product_rounding(du, dv)) * (ma * mb));
-        Ok(Self { f, err })
+        Self { f, err }
     }
 
     /// `self + x * other` ([`Bernstein2::add_scaled`]): both raised to the larger degrees
@@ -810,11 +1228,48 @@ impl Bounded {
         let err = rounded_up(self.err + gamma(du + dv) * self.f.max_abs_coefficient());
         Self { f, err }
     }
+
+    /// `self(v, u)` with the same error bound.
+    #[must_use]
+    pub fn transpose_uv(&self) -> Self {
+        Self {
+            f: self.f.transpose_uv(),
+            err: self.err,
+        }
+    }
+
+    /// `self(u, 1 - v)` with the same error bound.
+    #[must_use]
+    pub fn flip_v(&self) -> Self {
+        Self {
+            f: self.f.flip_v(),
+            err: self.err,
+        }
+    }
+
+    /// The exact quotient `self / (1 - v)` where the exact polynomial vanishes identically
+    /// on `v = 1` ([`Bernstein2::div_v1`]). Each surviving coefficient is multiplied by
+    /// `dv / (dv - j) <= dv`, so the carried error grows by at most `dv`, plus two roundings
+    /// of the quotient.
+    #[must_use]
+    pub fn div_v1(&self) -> Option<Self> {
+        let f = self.f.div_v1()?;
+        #[allow(clippy::cast_precision_loss)] // a degree, at most `MAX_DEGREE`
+        let dv = self.f.degrees().1 as f64;
+        let err = rounded_up(dv * self.err + gamma(2) * f.max_abs_coefficient());
+        Some(Self { f, err })
+    }
 }
 
 impl Algebra for Bounded {
     fn mul(&self, other: &Self) -> Result<Self> {
         Self::mul(self, other)
+    }
+    fn add_scaled(&self, other: &Self, x: f64) -> Result<Self> {
+        Self::add_scaled(self, other, x)
+    }
+    fn constant(x: f64) -> Self {
+        Self::exact(Bernstein2::constant(x))
     }
     fn add(&self, other: &Self) -> Result<Self> {
         Self::add(self, other)
@@ -827,6 +1282,18 @@ impl Algebra for Bounded {
     }
     fn deriv_v(&self) -> Self {
         Self::deriv_v(self)
+    }
+    fn scale(&self, x: f64) -> Self {
+        Self::scale(self, x)
+    }
+    fn transpose_uv(&self) -> Self {
+        Self::transpose_uv(self)
+    }
+    fn flip_v(&self) -> Self {
+        Self::flip_v(self)
+    }
+    fn div_v1(&self) -> Option<Self> {
+        Self::div_v1(self)
     }
 }
 

@@ -6,7 +6,10 @@ use core::f64::consts::{FRAC_PI_2, TAU};
 
 use super::{
     Brep, Curve, MAX_DEPTH, MAX_SPLINE_DEGREE, Site, StructureCause as C, StructureError, Surface,
-    blend,
+    SweepWhy, blend,
+};
+use crate::record::sweep::{
+    MAX_HALF_ANGLE, MAX_LAW, MAX_STATIONS, SweepDefinition, SweepMap, SweepMotion,
 };
 use crate::record::{Curve2, Frame, Loop};
 
@@ -420,6 +423,107 @@ fn surface(s: &Surface, d: usize, b: &mut Budget) -> R {
             blend::validate(definition)?;
             b.add(blend::items(definition))
         }
+        Surface::Sweep { definition } => sweep(definition, b),
+    }
+}
+
+/// `v` of length 1 within 1e-9: its squared length within `2e-9` of 1, the pin's rule (a
+/// record takes no roots).
+fn unit(v: [f64; 3]) -> bool {
+    (dot(v, v) - 1.0).abs() <= 2e-9
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a.iter().zip(&b).map(|(x, y)| x * y).sum()
+}
+
+const fn sweep_refused(why: SweepWhy) -> C {
+    C::Sweep(why)
+}
+
+/// A sweep's structure, counted against `b`, in the pin's order (`SweepDefinition::validate`):
+/// a 3D spline or rational spline profile; a unit axis, and a law's unit direction square to it,
+/// within 1e-9; a finite, non-zero pitch; two to [`MAX_STATIONS`] stations, strictly ascending;
+/// one half angle per span in `(0, MAX_HALF_ANGLE]`; a bound in `[0, 1000]`; a law of one to
+/// [`MAX_LAW`] strictly ascending angles with an offset each; a map of finite terms and non-zero
+/// scales; every number finite and within 1e12.
+fn sweep(d: &SweepDefinition, b: &mut Budget) -> R {
+    use SweepWhy as W;
+    b.add(1)?;
+    match &d.profile {
+        Curve::Spline {
+            knots: k,
+            points: p,
+        } => {
+            knots(k, p.len(), b)?;
+            points(p, b)?;
+        }
+        Curve::RationalSpline {
+            knots: k,
+            homogeneous,
+        } => {
+            knots(k, homogeneous.len(), b)?;
+            points(homogeneous, b)?;
+            weights(homogeneous)?;
+        }
+        _ => return Err(sweep_refused(W::Profile)),
+    }
+    let SweepMotion::Screw {
+        origin,
+        axis,
+        pitch,
+        law,
+    } = &d.motion;
+    points(&[*origin, *axis], b)?;
+    numbers([*pitch])?;
+    if !unit(*axis) {
+        return Err(sweep_refused(W::Axis));
+    }
+    if *pitch == 0.0 {
+        return Err(sweep_refused(W::Pitch));
+    }
+    if let Some(l) = law {
+        if l.angles.is_empty() || l.angles.len() > MAX_LAW || l.angles.len() != l.offsets.len() {
+            return Err(sweep_refused(W::LawCounts));
+        }
+        b.add(l.angles.len() + l.offsets.len())?;
+        points(&[l.direction], b)?;
+        numbers(l.angles.iter().chain(&l.offsets).copied())?;
+        if !l.angles.windows(2).all(|w| w.first() < w.get(1)) {
+            return Err(sweep_refused(W::LawAngles));
+        }
+        if !(unit(l.direction) && dot(l.direction, *axis).abs() <= 1e-9) {
+            return Err(sweep_refused(W::LawDirection));
+        }
+    }
+    let n = d.stations.len();
+    if !(2..=MAX_STATIONS).contains(&n) {
+        return Err(sweep_refused(W::Stations));
+    }
+    if d.half_angles.len() + 1 != n {
+        return Err(sweep_refused(W::HalfAngleCount));
+    }
+    b.add(n + d.half_angles.len())?;
+    numbers(d.stations.iter().copied())?;
+    if !d.stations.windows(2).all(|w| w.first() < w.get(1)) {
+        return Err(sweep_refused(W::StationOrder));
+    }
+    if !d
+        .half_angles
+        .iter()
+        .all(|&h| h > 0.0 && h <= MAX_HALF_ANGLE)
+    {
+        return Err(sweep_refused(W::HalfAngle));
+    }
+    if !(d.bound.is_finite() && (0.0..=1e3).contains(&d.bound)) {
+        return Err(sweep_refused(W::Bound));
+    }
+    let SweepMap { a, b: scale, .. } = d.map;
+    numbers(a.into_iter().chain(scale))?;
+    if scale.iter().all(|&x| x != 0.0) {
+        Ok(())
+    } else {
+        Err(sweep_refused(W::MapScale))
     }
 }
 
@@ -434,6 +538,7 @@ const fn is_label(s: &Surface) -> bool {
             | Surface::Torus { .. }
             | Surface::PlacedRevolution { .. }
             | Surface::Blend { .. }
+            | Surface::Sweep { .. }
     )
 }
 

@@ -40,6 +40,8 @@
 //!   own workspaces (80 QK14), built by CI's bench-compile job. The tests run under `cargo nextest run`, every test of every crate in one
 //!   pool over all cores, then the doctests under `cargo test --doc`; without nextest, they fall
 //!   back to `cargo test` with a warning.
+//! - `tests --no-run`: build every test binary of the selection and run none (CI, when the same tree
+//!   already passed; it keeps the build disks current).
 //! - `lint` and `tests [crate ... | --except crate ...]`: the two halves of `fast`, which CI runs
 //!   as separate jobs (`tests` shards by crate; `--except` takes the rest, with xtask's
 //!   tests, so named shards and one `--except` shard together run all of `fast`).
@@ -62,6 +64,8 @@
 //!   the pin function it follows, every site that gives it and every `built sampled` count row,
 //!   generated between markers in `docs/05-status.md` (`ledger.rs`). `lint` checks that the code
 //!   says all of it for every kind, not that the block is current (`--check`, outside the gate).
+//! - `warm-target prepare|seal --target DIR`: let CI reuse the `target/` directory a disk carries from main,
+//!   marking only the files that differ from the tree it was built from (`warm_target.rs`).
 //! - `test-list [crate ...]`: rewrite `tests/all.rs`, the one test program of a big crate, from its
 //!   `tests/` directory (`test_programs.rs`); `lint` fails on a test file it does not list.
 //! - `solidcore-bugs`: slugs used in code or documents with no entry in the catalogue of
@@ -81,6 +85,7 @@ mod ledger;
 mod pin_cases;
 mod pin_ledger;
 mod test_programs;
+mod warm_target;
 
 use std::fmt::Write as _;
 use std::fs;
@@ -118,8 +123,9 @@ fn main() -> ExitCode {
         Some("sampled-ledger") => ledger::run(&root, args.get(1..).unwrap_or(&[])),
         Some("pin-ledger") => pin_ledger::run(&root, args.get(1..).unwrap_or(&[])),
         Some("solidcore-bugs") => bugs::run(&root),
+        Some("warm-target") => warm_target::run(&root, args.get(1..).unwrap_or(&[])),
         Some("test-list") => test_programs::run(&root, args.get(1..).unwrap_or(&[])),
-        _ => Err("usage: cargo xtask <layers | headers | pin | sync-pin-cases [--pin dir] [--check] | bodydiff | cov [crate ...] | movecheck [crate ...] | conflicts | fast [crate ...] | lint | diff [--changed-since rev] | tests [crate ... | --except crate ...] | bench | corpus <fetch | verify> [prefix ...] | api [--check | --snippets] | sampled-ledger [--check] | pin-ledger <--check pin-dir | --list pin-dir | --list-scx> | solidcore-bugs | test-list [crate ...]>".to_string()),
+        _ => Err("usage: cargo xtask <layers | headers | pin | sync-pin-cases [--pin dir] [--check] | bodydiff | cov [crate ...] | movecheck [crate ...] | conflicts | fast [crate ...] | lint | diff [--changed-since rev] | tests [crate ... | --except crate ...] | bench | corpus <fetch | verify> [prefix ...] | api [--check | --snippets] | sampled-ledger [--check] | pin-ledger <--check pin-dir | --list pin-dir | --list-scx> | solidcore-bugs | test-list [crate ...] | warm-target <prepare --target DIR [--writer] | seal --target DIR>>".to_string()),
     };
     match result {
         Ok(msg) => {
@@ -1257,7 +1263,11 @@ fn lint(root: &Path) -> Result<String, String> {
 /// kit); `--except a b` takes every one but those named. `extras` adds xtask's tests; `tests`
 /// (the CI shards) adds them only when `crates` is `--except ...`, so the shards together run
 /// exactly what `fast` runs.
-fn tests(root: &Path, crates: &[String], extras: bool) -> Result<String, String> {
+fn tests(root: &Path, args: &[String], extras: bool) -> Result<String, String> {
+    // `--no-run` builds every test binary and runs none (CI keeps its build disks current with it).
+    let no_run = args.iter().any(|a| a == "--no-run");
+    let crates: Vec<String> = args.iter().filter(|a| *a != "--no-run").cloned().collect();
+    let crates = crates.as_slice();
     let all = || -> Result<Vec<String>, String> {
         Ok(layer_roles(root)?
             .roles
@@ -1285,7 +1295,9 @@ fn tests(root: &Path, crates: &[String], extras: bool) -> Result<String, String>
         }
     }
     if nextest_available(root) {
-        tests_nextest(root, &libs, extras)?;
+        tests_nextest(root, &libs, extras, no_run)?;
+    } else if no_run {
+        return Err("tests --no-run needs cargo-nextest".to_string());
     } else {
         println!("{NO_NEXTEST}");
         tests_cargo(root, &libs, extras)?;
@@ -1338,6 +1350,38 @@ fn feature_lines(manifest: &str) -> Vec<String> {
     out
 }
 
+/// The builds a crate can share, from its [`feature_lines`] (TB4, 12-04): two crates share a build
+/// when they get the same *effective* features, so that no crate is built with a feature it would
+/// not have alone:
+/// - `scx-testkit`'s `relations` enables `bodies`, so `features = ["relations"]` and
+///   `["bodies", "relations"]` are one group; `bodies` alone stays apart from it (a crate that asks
+///   only for `bodies` must still compile without the relations items), as do crates without testkit
+///   features;
+/// - `proptest`'s lines are left out: only the crates that name it see its features, so sharing a
+///   build with crates that do not changes nothing for any of them;
+/// - any other line (a first-party crate's features, say) keeps its crate in a group of its own
+///   kind, as written.
+fn build_key(manifest: &str) -> Vec<String> {
+    let mut key = Vec::new();
+    for line in feature_lines(manifest) {
+        if line.contains("scx-testkit") {
+            let class = if line.contains("\"relations\"") {
+                "scx-testkit: relations (and so bodies)"
+            } else if line.contains("\"bodies\"") {
+                "scx-testkit: bodies"
+            } else {
+                // a feature this does not know: its own group
+                line.as_str()
+            };
+            key.push(class.to_string());
+        } else if !line.contains("proptest") {
+            key.push(line);
+        }
+    }
+    key.sort();
+    key
+}
+
 /// One cargo build of tests: the packages it selects and its target selection.
 struct Build {
     packages: Vec<String>,
@@ -1345,20 +1389,20 @@ struct Build {
 }
 
 /// The tests of `libs` (and, with `extras`, xtask's) under
-/// `cargo nextest`. The crates are split into builds by [`feature_lines`], so each crate keeps the
-/// features `cargo test -p <crate>` gives it and nothing is rebuilt; each build's test binaries
+/// `cargo nextest`. The crates are split into builds by [`build_key`], so each crate keeps the
+/// features it would have alone (or ones that only add what it cannot see) and nothing is rebuilt; each build's test binaries
 /// are listed (which builds them), the lists are merged, and one `cargo nextest run
 /// --binaries-metadata` runs every test of every build in one pool of `NEXTEST_TEST_THREADS`
 /// (default: the cores), so a long single-threaded test never leaves the rest of the machine idle
 /// and no two pools oversubscribe it. The doctests, which nextest does not run, follow as one
 /// `cargo test --doc` per build.
-fn tests_nextest(root: &Path, libs: &[String], extras: bool) -> Result<(), String> {
+fn tests_nextest(root: &Path, libs: &[String], extras: bool, no_run: bool) -> Result<(), String> {
     use std::collections::BTreeMap;
     let mut by_features: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
     for lib in libs {
         let manifest = read(&root.join("crates").join(lib).join("Cargo.toml"))?;
         by_features
-            .entry(feature_lines(&manifest))
+            .entry(build_key(&manifest))
             .or_default()
             .push(lib.clone());
     }
@@ -1412,6 +1456,10 @@ fn tests_nextest(root: &Path, libs: &[String], extras: bool) -> Result<(), Strin
             Some(m) => json::merge(m, list),
             None => merged = Some(list),
         }
+    }
+    if no_run {
+        // listing built every test binary: nothing more to do
+        return Ok(());
     }
     let Some(merged) = merged else {
         return Ok(());
@@ -1581,6 +1629,34 @@ mod tests {
                 "[dev-dependencies] t = { path = \"t\", features = [\"bodies\"] }",
             ]
         );
+    }
+
+    #[test]
+    fn crates_share_a_build_only_when_no_check_is_lost() {
+        let t = |f: &str| {
+            format!("[dev-dependencies]\nscx-testkit = {{ path = \"../t\", features = [{f}] }}\n")
+        };
+        let p = "[dev-dependencies]\nproptest = { version = \"1\", default-features = false, features = [\"std\"] }\n";
+        let none = "[package]\nname = \"a\"\n";
+        // proptest alone is the no-feature build; with bodies it is the bodies build
+        assert_eq!(build_key(p), build_key(none));
+        assert_eq!(
+            build_key(&format!("{p}{}", t("\"bodies\""))),
+            build_key(&t("\"bodies\""))
+        );
+        // relations enables bodies: the two spellings are one build
+        assert_eq!(
+            build_key(&t("\"relations\"")),
+            build_key(&t("\"bodies\", \"relations\""))
+        );
+        // bodies alone, relations and none stay apart
+        assert_ne!(build_key(&t("\"bodies\"")), build_key(&t("\"relations\"")));
+        assert_ne!(build_key(&t("\"bodies\"")), build_key(none));
+        assert_ne!(build_key(&t("\"relations\"")), build_key(none));
+        // a first-party feature, or a feature testkit has but this does not know, is its own build
+        let algo = "[dependencies]\nscx-algo = { path = \"../a\", features = [\"trace\"] }\n";
+        assert_ne!(build_key(algo), build_key(none));
+        assert_ne!(build_key(&t("\"newthing\"")), build_key(none));
     }
 
     #[test]

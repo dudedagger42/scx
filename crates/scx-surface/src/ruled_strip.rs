@@ -14,6 +14,8 @@
 //!   ([`strays`]; sampled only, no whole-span bound). The edge's spans are then halved
 //!   (`scx_nurbs::KnotVector::span_midpoints`), at most [`MAX_HALVINGS`] times.
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
+//! - The strip up to a target: halved while it folds, then lengthened by bisection toward the
+//!   fold until the target cuts it ([`up_to_target`], the pin's ops search).
 //!
 //! | solidcore at the pin | here |
 //! |---|---|
@@ -155,4 +157,85 @@ pub fn length_between(lo: f64, hi: f64) -> f64 {
 #[must_use]
 pub fn cut_away(step: Vec3, direction: Vec3, eps: f64) -> bool {
     step.dot(direction) <= eps
+}
+
+/// Most halvings of a strip up to a target while it folds ([`up_to_target`]; the pin's ops
+/// `FOLD_HALVINGS`).
+pub const FOLD_HALVINGS: usize = 60;
+
+/// Most bisections between a strip the target missed and one that folded ([`up_to_target`];
+/// the pin's ops `FOLD_BISECTIONS`).
+pub const FOLD_BISECTIONS: usize = 24;
+
+/// What [`up_to_target`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reach<T> {
+    /// The strip cut at the target.
+    Cut(T),
+    /// No strip that does not fold reaches the target, and none folds: the target is missed.
+    Missed,
+    /// The strip folds before it reaches the target (or so near the fold it can't be built).
+    Folded,
+}
+
+/// The strip up to a target, found by building strips of several lengths (the pin's ops
+/// `ruled_strip::up_to_target`): `attempt(length)` builds the strip `length` long and cuts it
+/// at the target, `Ok(Some(cut))` where the target cuts it, `Ok(None)` where the target misses
+/// it (wholly or in part), `Err(e)` where it fails, `folds(&e)` telling a strip that folds
+/// over itself.
+///
+/// The first strip is `reach` long. While it folds it is halved ([`halved_length`], at most
+/// [`FOLD_HALVINGS`] times); the first that does not fold is taken if the target cuts it. One
+/// that the target misses short of a strip that folded is lengthened again by bisection
+/// between the two ([`length_between`], at most [`FOLD_BISECTIONS`] times). So only a target
+/// the strip reaches before it folds is accepted.
+///
+/// Unlike the pin, a strip that fails in the bisection for a reason `folds` does not name is
+/// not taken as folding: its error is passed on. A caller whose strips fail to build when
+/// nearly folded (the far edge shrinking to a point) names that failure in `folds`.
+///
+/// # Errors
+///
+/// The first error of `attempt` that is not a fold.
+pub fn up_to_target<T, E>(
+    reach: f64,
+    mut attempt: impl FnMut(f64) -> Result<Option<T>, E>,
+    folds: impl Fn(&E) -> bool,
+) -> Result<Reach<T>, E> {
+    let mut length = reach;
+    let mut fold_at = None;
+    let mut found = None;
+    for _ in 0..FOLD_HALVINGS {
+        match attempt(length) {
+            Ok(cut) => {
+                found = Some(cut);
+                break;
+            }
+            Err(e) if folds(&e) => {
+                fold_at = Some(length);
+                length = halved_length(length);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(cut) = found else {
+        return Ok(Reach::Folded);
+    };
+    Ok(match (cut, fold_at) {
+        (Some(cut), _) => Reach::Cut(cut),
+        (None, None) => Reach::Missed,
+        (None, Some(mut hi)) => {
+            let mut lo = length;
+            for _ in 0..FOLD_BISECTIONS {
+                let mid = length_between(lo, hi);
+                match attempt(mid) {
+                    Ok(Some(cut)) => return Ok(Reach::Cut(cut)),
+                    Ok(None) => lo = mid,
+                    Err(e) if folds(&e) => hi = mid,
+                    Err(e) => return Err(e),
+                }
+            }
+            Reach::Folded
+        }
+    })
 }

@@ -106,6 +106,51 @@ pub(crate) fn run(
     Ok(out)
 }
 
+/// The ball of a vertex or the tube of an edge alone, at its reach whatever its width
+/// ([`crate::tube_clearance`]); nothing for a face or an entity the body lacks.
+pub(crate) fn one(
+    body: &Brep,
+    entity: Entity,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Found, CheckError> {
+    let res = body.resolution();
+    let mut out = Found {
+        list: Vec::new(),
+        undecided: Vec::new(),
+    };
+    match entity {
+        Entity::Vertex(v) => {
+            if let Some(vx) = body.vertex(v) {
+                ball(
+                    body,
+                    v,
+                    reach(vx.accuracy(), res),
+                    res,
+                    budget,
+                    stop,
+                    &mut out,
+                )?;
+            }
+        }
+        Entity::Edge(e) => {
+            if let Some(e) = body.edge(e) {
+                tube(
+                    body,
+                    e,
+                    reach(e.accuracy(), res),
+                    res,
+                    budget,
+                    stop,
+                    &mut out,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
 /// What a search proved of two pieces against an allowance.
 #[derive(Debug, Clone, Copy)]
 enum Contact {

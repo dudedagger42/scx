@@ -261,6 +261,24 @@ pub fn sweep(pieces: &[Piece], dir: UnitVec3, reach: &Extent3d) -> Result<Vec<Sw
     Ok(out)
 }
 
+/// One curve over `span` swept along the unit `dir` with no run-on, where its sweep is a
+/// quadric strip: a line's plane strip ([`sweep`]'s, `u` along `dir` without end and `v`
+/// over the line's run across it), or an arc's cylinder strip when its axis runs exactly
+/// along `dir` (`u` over its angles, `v` without end). `None` for any other curve, whose
+/// sweep is an extrusion, and for a line of no length or along `dir`.
+#[must_use]
+pub fn exact_strip(curve: &Curve, span: Extent1d, dir: UnitVec3) -> Option<Swept> {
+    match curve {
+        Curve::Line(_) => line_strip(
+            curve.point(span.min()),
+            curve.point(span.max()),
+            dir.as_vec(),
+        ),
+        Curve::Circle(c) => arc_strip(c, span, dir),
+        _ => None,
+    }
+}
+
 /// The line from `a` to `b` swept along the unit `dir`: the plane through `a` whose `u` runs
 /// along `dir` and `v` along the line's part square to it, over `v` in `[0, length]` and every
 /// `u`; its normal `dir x v` is the line's left. `None` for no length, a line within 1e-9

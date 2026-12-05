@@ -193,6 +193,12 @@ pub enum MeshRefusal {
         /// The shell's least triangle.
         triangle: TriangleId,
     },
+    /// A triangle that repeats an earlier one (the same vertices, the same way round) with
+    /// other corner normals: the repeat cannot be taken out without losing one of them.
+    RepeatedNormals {
+        /// The later triangle.
+        triangle: TriangleId,
+    },
     /// A facet corner whose index is past the positions given.
     IndexOutOfRange {
         /// The corner.
@@ -245,6 +251,7 @@ impl MeshError {
             Self::Refused(MeshRefusal::InsideOut { .. }) => "inside_out",
             Self::Refused(MeshRefusal::TooManyTriangles { .. }) => "too_many_triangles",
             Self::Refused(MeshRefusal::IndexOutOfRange { .. }) => "index_out_of_range",
+            Self::Refused(MeshRefusal::RepeatedNormals { .. }) => "repeated_normals",
             Self::Unsupported(MeshCause::FlatTriangle { .. }) => "flat_triangle",
             Self::Unsupported(MeshCause::FoldedFace { .. }) => "folded_face",
             Self::Defect(MeshDefect::FitExceeded { .. }) => "fit_exceeded",
@@ -333,6 +340,12 @@ impl fmt::Display for MeshError {
                 write!(
                     f,
                     "the shell of {triangle}: faces the wrong way for its nesting"
+                )
+            }
+            Self::Refused(MeshRefusal::RepeatedNormals { triangle }) => {
+                write!(
+                    f,
+                    "{triangle}: repeats an earlier triangle with other corner normals"
                 )
             }
             Self::Refused(MeshRefusal::IndexOutOfRange { at }) => {

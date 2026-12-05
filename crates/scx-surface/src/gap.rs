@@ -174,6 +174,11 @@ impl Aim {
         }
     }
 
+    /// Whether a bracket under the allowance is wider than the width asked of a straddling one.
+    fn loose(self, b: Bracket) -> bool {
+        matches!(self, Self::Decide { allowance, width } if b.upper <= allowance && b.width() > width)
+    }
+
     /// The upper bound at or under which a bracket from zero meets the aim.
     fn reach(self) -> f64 {
         match self {
@@ -217,6 +222,10 @@ pub enum Short {
     /// A search inside the gap's (the nearest point of a NURBS surface) failed: the
     /// kernel's own fault.
     Defect(&'static str),
+    /// A seam reaches a side of a NURBS surface collapsed to a point where the net does not
+    /// prove the normal has a limit along it (its `S_t` or `S_st × S_t` may vanish there):
+    /// the seam's angle at that point is not bounded by the proof ([`seam_angle`]).
+    DegenerateApex,
 }
 
 impl fmt::Display for Short {
@@ -228,6 +237,9 @@ impl fmt::Display for Short {
                 "the pieces that keep the bracket open cannot be cut finer in floating point",
             ),
             Self::Defect(what) => write!(f, "the search failed inside: {what}"),
+            Self::DegenerateApex => f.write_str(
+                "the seam reaches a collapsed side whose normal the net does not prove has a limit",
+            ),
         }
     }
 }
@@ -273,7 +285,7 @@ impl GapError {
                 ..
             } => ErrorKind::Cancelled,
             Self::Undecided {
-                why: Short::Precision,
+                why: Short::Precision | Short::DegenerateApex,
                 ..
             }
             | Self::Procedural => ErrorKind::Unsupported,
@@ -302,6 +314,10 @@ impl GapError {
                 ..
             } => "gap_precision",
             Self::Undecided {
+                why: Short::DegenerateApex,
+                ..
+            } => "gap_degenerate_apex",
+            Self::Undecided {
                 why: Short::Defect(_),
                 ..
             } => "gap_defect",
@@ -320,6 +336,7 @@ impl fmt::Display for GapError {
                     Short::Exhausted(_) => "the budget ran out",
                     Short::Stopped => "it was stopped",
                     Short::Precision => "floating point cannot cut finer",
+                    Short::DegenerateApex => "a collapsed side's normal has no proved limit",
                     Short::Defect(reason) => reason,
                 };
                 write!(
@@ -359,7 +376,16 @@ fn jets3(p: Point3<Ivl>, d1: Vec3<Ivl>, d2: Vec3<Ivl>) -> [Jet2; 3] {
 trait Field {
     type Mark: Copy;
     fn at(&self, t: f64, budget: &mut Budget, stop: &Stop) -> Result<(Bracket, Self::Mark), Short>;
-    fn over(&self, a: (f64, Self::Mark), b: (f64, Self::Mark)) -> f64;
+    /// An upper bound on `d` over the piece `[a, b]` (infinite where none is proved), or
+    /// why the field cannot bound it: a field whose bound does work of its own charges
+    /// `budget` and polls `stop`.
+    fn over(
+        &self,
+        a: (f64, Self::Mark),
+        b: (f64, Self::Mark),
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<f64, Short>;
     /// As [`Field::at`] at `t` strictly between the evaluated points `a` and `b`, whose
     /// marks a field with a search of its own at a point may start that search from.
     fn between(
@@ -455,11 +481,16 @@ fn search_from<F: Field, C: AsRef<[f64]>>(
             marks.push((t, m));
         }
         for (&a, &b) in marks.iter().zip(marks.iter().skip(1)) {
-            heap.push(Piece {
-                upper: field.over(a, b),
-                a,
-                b,
-            });
+            let upper = field
+                .over(a, b, budget, stop)
+                .map_err(|why| GapError::Undecided {
+                    reached: Bracket {
+                        lower: lower.0,
+                        upper: f64::INFINITY,
+                    },
+                    why,
+                })?;
+            heap.push(Piece { upper, a, b });
         }
     }
     loop {
@@ -498,7 +529,7 @@ fn search_from<F: Field, C: AsRef<[f64]>>(
         }
         upper_pts = upper_pts.max(bm.upper);
         for (x, y) in [(p.a, (m, mark)), ((m, mark), p.b)] {
-            let upper = field.over(x, y);
+            let upper = field.over(x, y, budget, stop).map_err(undecided)?;
             if upper > lower.0 {
                 heap.push(Piece { upper, a: x, b: y });
             }
@@ -968,7 +999,14 @@ impl Field for ToSurface<'_> {
         Ok((bracket_of(&self.kind.dist(&self.src.loc(Ivl::from(t)))), ()))
     }
 
-    fn over(&self, (a, ()): (f64, ()), (b, ()): (f64, ())) -> f64 {
+    fn over(&self, a: (f64, ()), b: (f64, ()), _: &mut Budget, _: &Stop) -> Result<f64, Short> {
+        Ok(self.piece(a, b))
+    }
+}
+
+impl ToSurface<'_> {
+    /// [`Field::over`]'s bound, which does no work to charge.
+    fn piece(&self, (a, ()): (f64, ()), (b, ()): (f64, ())) -> f64 {
         let h = b - a;
         let d = |t: Ivl| self.kind.dist(&self.src.loc(t));
         match (d(Ivl::from(a)), d(Ivl::from(b)), d(Ivl::new(a, b))) {
@@ -1456,7 +1494,14 @@ impl Field for PcurveField<'_> {
         ))
     }
 
-    fn over(&self, (a, ga): (f64, Ivl), (b, gb): (f64, Ivl)) -> f64 {
+    fn over(&self, a: (f64, Ivl), b: (f64, Ivl), _: &mut Budget, _: &Stop) -> Result<f64, Short> {
+        Ok(self.piece(a, b))
+    }
+}
+
+impl PcurveField<'_> {
+    /// [`Field::over`]'s bound, which does no work to charge.
+    fn piece(&self, (a, ga): (f64, Ivl), (b, gb): (f64, Ivl)) -> f64 {
         let i = Ivl::new(a, b);
         if let Some(lift) = &self.lift {
             let bound = round_up(vector_bound(lift.jets(i), (ga, gb), b - a) + lift.pad);
@@ -1515,6 +1560,9 @@ impl Field for PcurveField<'_> {
 /// parameter), to `aim`, one budget unit per point evaluated. It is also an upper bound on
 /// the edge's gap from the face the pcurve lies in.
 ///
+/// On a NURBS surface the gap is bounded in closed form over each of the pcurve's pieces
+/// (`compose`, `PF109`, `PF524`), and only what has no closed form is searched.
+///
 /// On a procedural surface that is not exactly its net (the pin's lift through an
 /// approximate or offset net), the gap is its net's widened by
 /// [`Procedural::bound`](crate::Procedural::bound) on both sides, which holds where the
@@ -1532,40 +1580,6 @@ pub fn pcurve_edge_gap(
     aim: Aim,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Bracket, GapError> {
-    edge_gap(surface, pcurve, curve, over, aim, budget, stop, false)
-}
-
-/// As [`pcurve_edge_gap`], for a fit's span being certified (PF109): on a NURBS surface each
-/// piece of the search inside one polynomial piece of the pcurve, the curve and the surface
-/// is first bounded in closed form ([`compose`]), which closes on a fit's own error with no
-/// jets. Other callers keep the search's own bounds.
-///
-/// # Errors
-///
-/// As [`pcurve_edge_gap`].
-pub fn fitted_pcurve_gap(
-    surface: &Surface,
-    pcurve: &Curve2,
-    curve: &Curve,
-    over: &Extent1d,
-    aim: Aim,
-    budget: &mut Budget,
-    stop: &Stop,
-) -> Result<Bracket, GapError> {
-    edge_gap(surface, pcurve, curve, over, aim, budget, stop, true)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn edge_gap(
-    surface: &Surface,
-    pcurve: &Curve2,
-    curve: &Curve,
-    over: &Extent1d,
-    aim: Aim,
-    budget: &mut Budget,
-    stop: &Stop,
-    closed: bool,
 ) -> Result<Bracket, GapError> {
     let aim = aim.check()?;
     let (lo, hi) = range(over)?;
@@ -1605,41 +1619,27 @@ fn edge_gap(
                 return Ok(b);
             }
         }
-        let closed_form = closed && compose::composes(pcurve, curve);
         let field = nurbs::PcurveOnNurbs {
             n,
             pcurve,
             curve,
             net: pad,
-            kept: nurbs::kept_in(n, pcurve),
-            closed: closed_form,
-            steep: Default::default(),
+            kept: nurbs::kept_in(n, pcurve, pad.is_some()),
         };
-        let mut cuts = cuts_at_breaks(lo, hi, &breaks, curve, aim.reach());
-        if closed_form {
-            // The closed form takes one polynomial piece of everything: the edge cut at every
-            // knot of its own and where the pcurve crosses the surface's, each part whole.
-            // That starts the search where it is no more parts than the cuts above; on a
-            // surface of many knots (a fitted ramp) a smooth run over several cells is one
-            // piece to the jets, and it is cut only where the surface is not C1.
-            let mut whole = knots3(curve);
-            whole.extend(&breaks);
-            whole.extend(compose::crossings(
-                n,
-                pcurve,
-                &whole,
-                (lo, hi),
-                compose::Lines::All,
-            ));
-            let whole = cuts_in(lo, hi, &whole, |_, _| 1);
-            if whole.len() <= cuts.len() {
-                cuts = whole;
-            } else {
-                let at = compose::crossings(n, pcurve, &breaks, (lo, hi), compose::Lines::Creased);
-                breaks.extend(at);
-                cuts = cuts_at_breaks(lo, hi, &breaks, curve, aim.reach());
+        let cells = compose::PcurveOnCells(&field);
+        if cells.composes() {
+            let cuts = cuts_in(lo, hi, &breaks, |_, _| 1);
+            let found = cells
+                .gap(&cuts, aim, budget, stop)
+                .map_err(|(reached, why)| GapError::Undecided { reached, why })?;
+            if found.left.is_empty() {
+                return Ok(found.bracket);
             }
+            // The rest by the search, the closed form's bracket counted.
+            let given = Some((lo, found.bracket));
+            return distance(search_from(&field, &found.left, given, aim, budget, stop));
         }
+        let cuts = cuts_at_breaks(lo, hi, &breaks, curve, aim.reach());
         return distance(search(&field, &cuts, aim, budget, stop));
     }
     // A first pass for a pcurve that is the edge's curve through the surface's own chart:
@@ -1766,7 +1766,14 @@ impl Field for Nearest<'_> {
 
     /// `-` a lower bound on `d` over the piece: the chord bound on `q = d^2` from below,
     /// `min q >= min(q(a), q(b)) - h^2/8 sup |q''|`, and the box's distance, the larger.
-    fn over(&self, (a, ()): (f64, ()), (b, ()): (f64, ())) -> f64 {
+    fn over(&self, a: (f64, ()), b: (f64, ()), _: &mut Budget, _: &Stop) -> Result<f64, Short> {
+        Ok(self.piece(a, b))
+    }
+}
+
+impl Nearest<'_> {
+    /// [`Field::over`]'s bound, which does no work to charge.
+    fn piece(&self, (a, ()): (f64, ()), (b, ()): (f64, ())) -> f64 {
         let h = b - a;
         let (qi, di) = self.q(Ivl::new(a, b));
         let ends = self.q(Ivl::from(a)).0.f.lo.min(self.q(Ivl::from(b)).0.f.lo);
@@ -2026,7 +2033,14 @@ impl Field for CurveCurve<'_> {
 
     /// The smallest of three correspondences' bounds: `s` linear between the ends'
     /// nearest parameters (where `b` has no knot between them), and `s` held at either.
-    fn over(&self, (ta, sa): (f64, f64), (tb, sb): (f64, f64)) -> f64 {
+    fn over(&self, a: (f64, f64), b: (f64, f64), _: &mut Budget, _: &Stop) -> Result<f64, Short> {
+        Ok(self.piece(a, b))
+    }
+}
+
+impl CurveCurve<'_> {
+    /// [`Field::over`]'s bound, which does no work to charge.
+    fn piece(&self, (ta, sa): (f64, f64), (tb, sb): (f64, f64)) -> f64 {
         let h = tb - ta;
         let aj = self.a.jet_over::<Ivl, 2>(Ivl::new(ta, tb), Approach::Above);
         let a = jets3(aj.point, aj.d[0], aj.d[1]);

@@ -4,6 +4,7 @@
 
 use super::blend::BlendDefinition;
 use super::read::{Fields, R, boolean, fixed, float, floats, list, nest, tagged, unknown_kind};
+use super::sweep::SweepDefinition;
 use crate::Value;
 
 /// A right-handed frame by an origin and two axes (z is `x_axis` × `y_axis`). The same record
@@ -257,6 +258,12 @@ pub enum Surface {
         /// The definition.
         definition: Box<BlendDefinition>,
     },
+    /// A screw-swept wall by its definition (a thread's flank, a coil): a label for its form,
+    /// the wall's net.
+    Sweep {
+        /// The definition.
+        definition: Box<SweepDefinition>,
+    },
 }
 
 impl Surface {
@@ -371,6 +378,14 @@ impl Surface {
                 Ok(Self::Blend {
                     definition: Box::new(
                         f.req("definition", |v| BlendDefinition::read(v, depth + 1))?,
+                    ),
+                })
+            }
+            "sweep" => {
+                let f = Fields::of(obj, &["definition", "kind"])?;
+                Ok(Self::Sweep {
+                    definition: Box::new(
+                        f.req("definition", |v| SweepDefinition::read(v, depth + 1))?,
                     ),
                 })
             }

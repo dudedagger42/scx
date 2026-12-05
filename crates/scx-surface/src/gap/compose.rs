@@ -1,53 +1,77 @@
 // Written for solidcorex. Apache-2.0.
-//! A pcurve's gap over one polynomial piece in closed form (PF109).
+//! A pcurve's gap on a NURBS surface in closed form (PF109, PF524).
 //!
-//! Over `[a, b]` inside one span of the pcurve and one of the edge's curve, with the
-//! pcurve's values over `[a, b]` inside one knot cell of a NURBS surface (their hull past a
-//! knot line by a [`SLIVER`] of the cell at most), `S(p(t))` is a polynomial in `t` (a ratio of two on a
-//! rational surface), and so is `S(p(t)) - C(t)`. Its Bernstein coefficients over `[a, b]`
-//! are built in interval arithmetic, every rounding enclosed:
+//! Inside one span of the pcurve and one knot cell of the surface, `S(p(t))` is a polynomial
+//! in `t` (a ratio of two on a rational surface). Its Bernstein coefficients over the span
+//! are built once, in interval arithmetic, every rounding enclosed:
 //!
-//! - each curve's piece over `[a, b]` from its blossom, `f(a, .., a, b, .., b)` by de Boor's
-//!   algorithm with those arguments (Ramshaw 1989), on the homogeneous points where rational;
+//! - the pcurve's piece over `[a, b]` from its blossom, `f(a, .., a, b, .., b)` by de Boor's
+//!   algorithm with those arguments (Ramshaw 1989);
 //! - the surface's piece over its knot cell from its blossom in each direction, the pcurve
 //!   mapped into the cell's `[0, 1]` (an end cell continued past the domain, the surface's
 //!   own extension there, as the search reads it);
 //! - `B_i^m(s(t))` as `C(m, i) s^i (1 - s)^(m-i)` by Bernstein products, and `S(p(t))` as
-//!   `sum_i B_i^m(s) sum_j Q_ij B_j^n(r)` (Farin, *Curves and Surfaces for CAGD*, §5);
-//! - the difference over the common denominator `W(p(t)) c(t)`, the two of one degree.
+//!   `sum_i B_i^m(s) sum_j Q_ij B_j^n(r)` (Farin, *Curves and Surfaces for CAGD*, §5).
 //!
-//! A pcurve fitted along a knot line, or cut where it crosses one ([`crossings`]), is a
-//! rounding on both sides of it. Where the hull is `x` past the cell, `S` is another cell's
-//! polynomial, and the two agree on the line between: with `L` a bound of `|S_u|` (or
-//! `|S_v|`) over the whole net ([`steepest`]), `S` there is within `L x` of its value on the
-//! line, and this cell's polynomial, continued so little, within `2 L x`. So `3 L x` is added
-//! for each direction.
+//! **Several cells.** Where the pcurve's control hull meets more than one cell, each has its
+//! own polynomial over the whole piece ([`Node`]). At every `t` the surface is the polynomial
+//! of a cell `p(t)` lies in, so the largest of the cells' bounds holds. A periodic direction
+//! is taken in by whole periods, and a cell there is one of the period's copies. A cell the
+//! pcurve's part proves to miss is dropped, so the polynomials continued past their cells
+//! count only beside the line the pcurve crosses.
 //!
-//! With every denominator coefficient `d_k` positive, `D(t) = sum_k (d_k B_k / sum d B)
-//! (N_k / d_k)` is a convex combination, so `|D| <= max_k |N_k| / d_k` over `[a, b]`
-//! (Farouki and Rajan 1987). No subdivision: where the pcurve is the curve's own (an iso
-//! line, a curve made on the surface) the coefficients are the rounding, and a fitted
-//! pcurve's are within a few times its error, closing on it as the piece shrinks. `None`
-//! where any piece crosses a knot, the pcurve leaves a periodic direction's domain, a weight
-//! is not proved positive, or the degree passes [`MOST`]: the search's own bound decides.
+//! **The edge's curve** over the same piece ([`curve_piece`]): a line and one span of a NURBS
+//! curve exactly; a circle or an ellipse as its Taylor polynomial about the piece's middle,
+//! within `sup |C^(6)| h^6 / 720`; a polynomial NURBS curve across its knots as a cubic
+//! within a proved distance ([`across`]). An intersection curve has hundreds of knots to one
+//! span of its pcurve, and no part between two of them is worth a polynomial of its own. A
+//! part with one that is still open is cut there ([`Node::cut`]).
+//!
+//! **The bound.** `D = S(p) - C = (S_w c - C_w W) / (W c)`. With every denominator coefficient
+//! `d_k` positive, `D(t) = sum_k (d_k B_k / sum d B) (N_k / d_k)` is a convex combination, so
+//! `|D| <= max_k |N_k| / d_k` (Farouki and Rajan 1987), and the first and last ratios are `D`
+//! at the ends, a lower bound of the gap where the end lies in the cell. The bound closes on
+//! the gap at the second order as a piece is halved. Halving is de Casteljau's algorithm at
+//! the middle, or the edge's knot nearest it, on the coefficients already built, the largest bound first, until the aim is
+//! met: no point of the surface is evaluated and no piece is built again.
+//!
+//! What has no such form goes back to the search ([`Closed::left`]): a piece whose pcurve
+//! meets more than [`CELLS`] cells however it is cut, or is outside a procedural surface's
+//! net box, and a part whose enclosure is as wide as the bracket it should close.
 
 // `!(x > 0.0)` is the test that refutes a NaN too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+use std::f64::consts::FRAC_1_SQRT_2;
+
 use scx_curve::{Curve, Curve2};
-use scx_num::interval::{Ivl, round_up};
-use scx_num::math::Point2;
+use scx_num::budget::{Budget, Stop};
+use scx_num::certified::gamma;
+use scx_num::interval::{Ivl, round_down, round_up};
 use scx_nurbs::bezier::binomial;
+use scx_nurbs::{Approach, NurbsCurve};
 use scx_nurbs_surface::{NurbsSurface, ParamAxis};
+
+use super::nurbs::{PcurveOnNurbs, kept_to};
+use super::{Aim, Bracket, Field, Short, norm};
 
 /// The largest degree of the composed difference.
 const MOST: usize = 40;
 
-/// How far past a knot cell a piece's parameters may reach, as a share of the cell: the
-/// rounding of a fit along a knot line or of a cut at one, far below any real crossing. What
-/// is past is added to the bound (module docs), so this only says when the closed form is
-/// worth its work.
-const SLIVER: f64 = 1e-11;
+/// The most cells of the surface one piece is composed over.
+const CELLS: usize = 4;
+
+/// How often a piece whose pcurve meets more than [`CELLS`] cells is cut in two for fewer.
+const CUTS: u32 = 5;
+
+/// How often a part is halved at most: a part this deep is not closing.
+const DEPTH: u32 = 30;
+
+/// The halvings allowed for each piece built, and for the whole: past them what is left
+/// goes to the search. A bound that closes takes a handful.
+const HALVINGS: u64 = 64;
 
 /// A polynomial over `[0, 1]` by its Bernstein coefficients, of degree one less than their
 /// count.
@@ -113,185 +137,6 @@ impl Scaled {
     }
 }
 
-/// The span of `knots` (degree `p`) holding `[lo, hi]` with no knot strictly inside it, an
-/// end span continued past the domain: the index `s` with `knots[s] < knots[s + 1]`.
-fn span(knots: &[f64], p: usize, lo: f64, hi: f64) -> Option<usize> {
-    let last = knots.len().checked_sub(p + 2)?;
-    if last < p || !(lo <= hi) {
-        return None;
-    }
-    for s in p..=last {
-        let (Some(&a), Some(&b)) = (knots.get(s), knots.get(s + 1)) else {
-            return None;
-        };
-        // A span reaches past its ends only at the domain's ends.
-        if a < b && (s == p || a <= lo) && (s == last || hi <= b) {
-            return Some(s);
-        }
-    }
-    None
-}
-
-/// The cell of `knots` (degree `p`) holding the middle of `[lo, hi]`, and how far the range
-/// reaches past it into a neighbour; an end cell continues past the domain, unless `ends` says
-/// the direction repeats there. `None` where it reaches past by more than a [`SLIVER`].
-fn cell(knots: &[f64], p: usize, (lo, hi): (f64, f64), ends: bool) -> Option<(usize, f64)> {
-    let last = knots.len().checked_sub(p + 2)?;
-    if last < p || !(lo <= hi) {
-        return None;
-    }
-    let mid = lo + 0.5 * (hi - lo);
-    let s = (p..=last)
-        .filter(|&s| matches!((knots.get(s), knots.get(s + 1)), (Some(a), Some(b)) if a < b))
-        .reduce(|s, next| {
-            if knots.get(next).is_some_and(|&a| a <= mid) {
-                next
-            } else {
-                s
-            }
-        })?;
-    let (a, b) = (*knots.get(s)?, *knots.get(s + 1)?);
-    let (first, end) = (*knots.get(p)?, *knots.get(last + 1)?);
-    let below = if a > first || ends { a - lo } else { 0.0 };
-    let above = if b < end || ends { hi - b } else { 0.0 };
-    let past = round_up(below.max(above).max(0.0));
-    (past <= SLIVER * (b - a)).then_some((s, past))
-}
-
-/// A bound of `|S_u|` (or `|S_v|`) over the domain, from the differences of the control net:
-/// `S = N / W` with `N` taken from the first control point, so
-/// `|S_u| <= (max |N_u| + max |S| max |W_u|) / min W`. `None` where a weight is not positive
-/// or the surface is not continuous (a knot of multiplicity past the degree).
-pub(super) fn steepest(n: &NurbsSurface<3>, axis: ParamAxis) -> Option<f64> {
-    let (p, knots) = (n.degree(axis), n.knots(axis));
-    let (pts, ws, wp) = (n.points(), n.weights(), n.weighted_points());
-    let o = pts.get(0, 0)?.map(Ivl::from);
-    let at = |i: usize, j: usize| -> Option<([Ivl; 3], Ivl)> {
-        let w = Ivl::from(ws.map_or(Some(1.0), |w| w.get(i, j).copied())?);
-        let q = match wp {
-            Some(h) => h.get(i, j)?,
-            None => pts.get(i, j)?,
-        };
-        let mut q = q.map(Ivl::from);
-        for (x, o) in q.iter_mut().zip(o) {
-            *x = *x - o * w;
-        }
-        Some((q, w))
-    };
-    let size = |q: [Ivl; 3]| {
-        let m = q.map(|x| Ivl::from(x.mag()));
-        (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt().hi
-    };
-    let (mut slope, mut turn, mut far, mut least) = (0.0_f64, 0.0_f64, 0.0_f64, f64::INFINITY);
-    for i in 0..pts.nrows() {
-        for j in 0..pts.ncols() {
-            let (q, w) = at(i, j)?;
-            if !(w.lo > 0.0) {
-                return None;
-            }
-            least = least.min(w.lo);
-            far = far.max((Ivl::from(size(q)) / w).hi);
-            let (k, next) = match axis {
-                ParamAxis::U => (i, at(i + 1, j)),
-                ParamAxis::V => (j, at(i, j + 1)),
-            };
-            let Some((q1, w1)) = next else {
-                continue;
-            };
-            let run = Ivl::from(*knots.get(k + p + 1)?) - Ivl::from(*knots.get(k + 1)?);
-            if !(run.lo > 0.0) {
-                return None;
-            }
-            let per = Ivl::from(p as f64) / run;
-            let d = [q1[0] - q[0], q1[1] - q[1], q1[2] - q[2]];
-            slope = slope.max((Ivl::from(size(d)) * per).hi);
-            turn = turn.max((Ivl::from((w1 - w).mag()) * per).hi);
-        }
-    }
-    let l = ((Ivl::from(slope) + Ivl::from(far) * Ivl::from(turn)) / Ivl::from(least)).hi;
-    l.is_finite().then_some(l)
-}
-
-/// Which of a surface's knot lines [`crossings`] looks for.
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Lines {
-    /// Every one: each side of it is another polynomial.
-    All,
-    /// Those of a multiplicity of the degree or more, where the surface need not be C1.
-    Creased,
-}
-
-/// The parameters in `[lo, hi]` at which `pcurve` crosses a knot line of `n`, for the search
-/// to cut at: between two of `breaks` where its ends lie on either side of the line, by
-/// bisection to the last double. One crossed and recrossed between two breaks is not found:
-/// the search's halving closes on it.
-pub(super) fn crossings(
-    n: &NurbsSurface<3>,
-    pcurve: &Curve2,
-    breaks: &[f64],
-    (lo, hi): (f64, f64),
-    lines: Lines,
-) -> Vec<f64> {
-    let mut ts = vec![lo];
-    ts.extend(breaks.iter().copied().filter(|&t| lo < t && t < hi));
-    ts.push(hi);
-    ts.sort_by(f64::total_cmp);
-    ts.dedup();
-    let uv: Vec<Point2> = ts.iter().map(|&t| pcurve.point(t)).collect();
-    let mut out = Vec::new();
-    for axis in [ParamAxis::U, ParamAxis::V] {
-        let of = |q: &Point2| match axis {
-            ParamAxis::U => q.x,
-            ParamAxis::V => q.y,
-        };
-        let least = match lines {
-            Lines::All => 1,
-            Lines::Creased => n.degree(axis),
-        };
-        let knots: Vec<f64> = n
-            .knot_vector(axis)
-            .breakpoints()
-            .filter(|&(_, m)| m >= least)
-            .map(|(k, _)| k)
-            .collect();
-        for (t, q) in ts.windows(2).zip(uv.windows(2)) {
-            let (&[a, b], [qa, qb]) = (t, q) else {
-                continue;
-            };
-            let (x, y) = (of(qa), of(qb));
-            let (least, most) = (x.min(y), x.max(y));
-            let from = knots.partition_point(|&k| k <= least);
-            for w in knots.get(from..).unwrap_or_default().windows(2) {
-                let &[k, next] = w else {
-                    continue;
-                };
-                // An end on the line to rounding is the cut already.
-                let near = SLIVER * (next - k);
-                if k >= most {
-                    break;
-                }
-                if k - least <= near || most - k <= near {
-                    continue;
-                }
-                let (mut a, mut b) = (a, b);
-                loop {
-                    let m = a + 0.5 * (b - a);
-                    if !(a < m && m < b) {
-                        break;
-                    }
-                    if (of(&pcurve.point(m)) < k) == (x < k) {
-                        a = m;
-                    } else {
-                        b = m;
-                    }
-                }
-                out.push(a);
-            }
-        }
-    }
-    out
-}
-
 /// The blossom of span `s` of a B-spline of degree `p` (control values `pts`) at `args`,
 /// by de Boor's algorithm, one argument a level.
 fn blossom<const K: usize>(
@@ -352,62 +197,76 @@ fn hull(x: &[Ivl]) -> (f64, f64) {
         })
 }
 
-/// A curve's piece over `[a, b]` as homogeneous Bernstein forms `(w x, w y, w z)` and `w`;
-/// `None` where `[a, b]` crosses a knot or the curve is not a line or a NURBS curve.
-fn curve_piece(curve: &Curve, (a, b): (Ivl, Ivl), lo: f64, hi: f64) -> Option<([Poly; 3], Poly)> {
-    match curve {
-        Curve::Line(l) => {
-            let ends = [a, b].map(|t| l.point_over(t));
-            let c = |k: usize| -> Option<Poly> {
-                ends.iter()
-                    .map(|p| [p.x, p.y, p.z].get(k).copied())
-                    .collect()
-            };
-            Some(([c(0)?, c(1)?, c(2)?], vec![one(); 2]))
-        }
-        Curve::Nurbs(n) => {
-            let p = n.degree();
-            let knots = n.knots();
-            let s = span(knots, p, lo, hi)?;
-            let pts: Vec<[Ivl; 4]> = match (n.weighted_points(), n.weights()) {
-                (Some(h), Some(w)) => h
-                    .iter()
-                    .zip(w)
-                    .map(|(q, &w)| [q[0], q[1], q[2], w].map(Ivl::from))
-                    .collect(),
-                _ => n
-                    .points()
-                    .iter()
-                    .map(|q| [q[0], q[1], q[2], 1.0].map(Ivl::from))
-                    .collect(),
-            };
-            let bern = piece(knots, p, s, &pts, (a, b))?;
-            Some((
-                [column(&bern, 0)?, column(&bern, 1)?, column(&bern, 2)?],
-                column(&bern, 3)?,
-            ))
-        }
-        _ => None,
+/// The span of a NURBS curve over `[a, b]`, an end span continued past the domain; `None`
+/// where a knot lies strictly inside.
+fn one_span(knots: &[f64], p: usize, a: f64, b: f64) -> Option<usize> {
+    let (s, e) = spans(knots, p, a, b)?;
+    (s == e).then_some(s)
+}
+
+/// The knot of a polynomial NURBS curve strictly between `a` and `b` that is nearest the
+/// middle; `None` for any other curve, or with none there.
+fn knot_between(curve: &Curve, (a, b): (Ivl, Ivl)) -> Option<f64> {
+    let Curve::Nurbs(n) = curve else {
+        return None;
+    };
+    if n.weights().is_some() {
+        return None;
     }
+    let (knots, m) = (n.knots(), 0.5 * a.lo + 0.5 * b.hi);
+    let i = knots.partition_point(|&k| k < m);
+    [i.checked_sub(1), Some(i)]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| knots.get(i).copied())
+        .filter(|&k| a.hi < k && k < b.lo)
+        .min_by(|x, y| (x - m).abs().total_cmp(&(y - m).abs()))
+}
+
+/// The first and the last span `[a, b]` meets in more than an end, the end spans continued
+/// past the domain.
+fn spans(knots: &[f64], p: usize, a: f64, b: f64) -> Option<(usize, usize)> {
+    let last = knots.len().checked_sub(p + 2)?;
+    if last < p || !(a < b) {
+        return None;
+    }
+    let s = knots.partition_point(|&k| k <= a).saturating_sub(1);
+    let e = knots.partition_point(|&k| k < b).saturating_sub(1);
+    Some((s.clamp(p, last), e.clamp(p, last)))
+}
+
+/// The Bernstein coefficients over `ab` of span `s` of a NURBS curve of degree `p`, its
+/// control values the `coords` of each index.
+fn span_piece<const K: usize>(
+    knots: &[f64],
+    p: usize,
+    s: usize,
+    coords: impl Fn(usize) -> Option<[f64; K]>,
+    ab: (Ivl, Ivl),
+) -> Option<Vec<[Ivl; K]>> {
+    let first = s.checked_sub(p)?;
+    let pts = (first..=s)
+        .map(|i| Some(coords(i)?.map(Ivl::from)))
+        .collect::<Option<Vec<_>>>()?;
+    piece(knots.get(first..=s + p + 1)?, p, p, &pts, ab)
 }
 
 /// The pcurve's piece over `[a, b]` as Bernstein forms of `u` and `v`; `None` for a
 /// rational pcurve, one crossing a knot, or a kind other than a line or a NURBS curve.
-fn pcurve_piece(pcurve: &Curve2, (a, b): (Ivl, Ivl), lo: f64, hi: f64) -> Option<[Poly; 2]> {
+fn pcurve_piece(pcurve: &Curve2, (a, b): (f64, f64)) -> Option<[Poly; 2]> {
+    let ab = (Ivl::from(a), Ivl::from(b));
     match pcurve {
         Curve2::Line(_) => {
-            let ends = [a, b].map(|t| pcurve.point_over(t));
+            let ends = [ab.0, ab.1].map(|t| pcurve.point_over(t));
             Some([
                 ends.iter().map(|p| p.x).collect(),
                 ends.iter().map(|p| p.y).collect(),
             ])
         }
         Curve2::Nurbs(n) if n.weights().is_none() => {
-            let p = n.degree();
-            let knots = n.knots();
-            let s = span(knots, p, lo, hi)?;
-            let pts: Vec<[Ivl; 2]> = n.points().iter().map(|q| q.map(Ivl::from)).collect();
-            let bern = piece(knots, p, s, &pts, (a, b))?;
+            let (p, knots) = (n.degree(), n.knots());
+            let s = one_span(knots, p, a, b)?;
+            let bern = span_piece(knots, p, s, |i| n.points().get(i).copied(), ab)?;
             Some([column(&bern, 0)?, column(&bern, 1)?])
         }
         _ => None,
@@ -431,7 +290,7 @@ fn basis_of(x: &[Ivl], m: usize) -> Option<Vec<Scaled>> {
         .map(|i| {
             let mut p = xs.get(i)?.times(ys.get(m - i)?)?;
             let c = binomial(m, i)?;
-            for o in &mut p.c {
+            for o in p.c.iter_mut().take(p.len) {
                 *o = o.times_point(c);
             }
             Some(p)
@@ -447,109 +306,844 @@ fn cell_net(n: &NurbsSurface<3>, (su, sv): (usize, usize)) -> Option<Vec<Vec<[Iv
     let ends = |k: &[f64], s: usize| Some((Ivl::from(*k.get(s)?), Ivl::from(*k.get(s + 1)?)));
     let (cu, cv) = (ends(ku, su)?, ends(kv, sv)?);
     let (pts, ws, wp) = (n.points(), n.weights(), n.weighted_points());
-    let row = |i: usize| -> Option<Vec<[Ivl; 4]>> {
-        (0..pts.ncols())
-            .map(|j| {
-                let w = ws.map_or(Some(1.0), |w| w.get(i, j).copied())?;
-                let p = match wp {
-                    Some(h) => *h.get(i, j)?,
-                    None => *pts.get(i, j)?,
-                };
-                Some([p[0], p[1], p[2], w].map(Ivl::from))
-            })
-            .collect()
+    let point = |i: usize, j: usize| -> Option<[f64; 4]> {
+        let w = ws.map_or(Some(1.0), |w| w.get(i, j).copied())?;
+        let [x, y, z] = match wp {
+            Some(h) => *h.get(i, j)?,
+            None => *pts.get(i, j)?,
+        };
+        Some([x, y, z, w])
     };
     let first = su.checked_sub(m)?;
-    let mut rows: Vec<[Ivl; 4]> = Vec::with_capacity(su + 1);
     let mut by_row: Vec<Vec<[Ivl; 4]>> = Vec::with_capacity(m + 1);
     for i in first..=su {
-        by_row.push(piece(kv, q, sv, &row(i)?, cv)?);
+        by_row.push(span_piece(kv, q, sv, |j| point(i, j), cv)?);
     }
     let mut net: Vec<Vec<[Ivl; 4]>> = vec![Vec::with_capacity(q + 1); m + 1];
     for j in 0..=q {
-        rows.clear();
-        rows.resize(first, [Ivl::from(0.0); 4]);
-        for r in &by_row {
-            rows.push(*r.get(j)?);
-        }
-        for (i, x) in piece(ku, m, su, &rows, cu)?.into_iter().enumerate() {
+        let column: Vec<[Ivl; 4]> = by_row
+            .iter()
+            .map(|r| r.get(j).copied())
+            .collect::<Option<_>>()?;
+        let knots = ku.get(first..=su + m + 1)?;
+        for (i, x) in piece(knots, m, m, &column, cu)?.into_iter().enumerate() {
             net.get_mut(i)?.push(x);
         }
     }
     Some(net)
 }
 
-/// Whether [`composed_bound`] can take an edge of these kinds at all: the curve a line or a
-/// NURBS curve, the pcurve a line or a polynomial NURBS curve. Asked once an edge, so an
-/// edge of any other kind (a circle) builds no piece only to drop it.
-pub(super) fn composes(pcurve: &Curve2, curve: &Curve) -> bool {
-    matches!(curve, Curve::Line(_) | Curve::Nurbs(_))
-        && match pcurve {
-            Curve2::Line(_) => true,
-            Curve2::Nurbs(n) => n.weights().is_none(),
-            _ => false,
-        }
+/// The middle of two values.
+fn middle(a: Ivl, b: Ivl) -> Ivl {
+    (a + b).times_point(0.5)
 }
 
-/// A bound of `|S(p(t)) - C(t)|` over `[a, b]` from the Bernstein coefficients of the
-/// difference (module docs), rounded up; `None` where they cannot be built. `kept` says which
-/// parameters the search holds to the domain, and `steep` is [`steepest`] in a direction.
-pub(super) fn composed_bound(
-    n: &NurbsSurface<3>,
-    pcurve: &Curve2,
+/// The Bernstein coefficients of a polynomial over the two parts of its piece, by
+/// de Casteljau's algorithm: `mix` is the value between two at the cut.
+fn parted<const K: usize>(
+    c: &[[Ivl; K]],
+    mix: &impl Fn(Ivl, Ivl) -> Ivl,
+) -> (Vec<[Ivl; K]>, Vec<[Ivl; K]>) {
+    let mut d = c.to_vec();
+    let mut left = Vec::with_capacity(d.len());
+    for done in 0..d.len() {
+        left.extend(d.first().copied());
+        let mut prev: Option<&mut [Ivl; K]> = None;
+        for x in d.iter_mut().take(c.len() - done) {
+            if let Some(p) = prev {
+                for (a, &b) in p.iter_mut().zip(x.iter()) {
+                    *a = mix(*a, b);
+                }
+            }
+            prev = Some(x);
+        }
+    }
+    (left, d)
+}
+
+/// The Bernstein coefficients over `x` in `[a, b]` of `sum_k c_k x^k`: the blossom, the
+/// `k`-th elementary symmetric function of the arguments over `C(n, k)` for `x^k`.
+fn from_powers(c: &[[Ivl; 3]], (a, b): (Ivl, Ivl)) -> Option<Vec<[Ivl; 3]>> {
+    let n = c.len().checked_sub(1)?;
+    (0..=n)
+        .map(|j| {
+            let mut e = vec![Ivl::from(0.0); n + 1];
+            *e.first_mut()? = one();
+            for i in 0..n {
+                let x = if i < n - j { a } else { b };
+                symmetric(&mut e, x, |p, q| p + q, |p, q| p * q);
+            }
+            let mut out = [Ivl::from(0.0); 3];
+            for (k, (&ek, ck)) in e.iter().zip(c).enumerate() {
+                let f = ek / Ivl::from(binomial(n, k)?);
+                for (o, &x) in out.iter_mut().zip(ck) {
+                    *o = *o + x * f;
+                }
+            }
+            Some(out)
+        })
+        .collect()
+}
+
+/// The elementary symmetric functions `e_0, e_1, ..` of some arguments with one more, `x`.
+fn symmetric<T: Copy>(e: &mut [T], x: T, add: impl Fn(T, T) -> T, mul: impl Fn(T, T) -> T) {
+    let mut below = None;
+    for v in e.iter_mut() {
+        let was = *v;
+        if let Some(b) = below {
+            *v = add(was, mul(x, b));
+        }
+        below = Some(was);
+    }
+}
+
+/// The edge's curve over a piece by its Bernstein coefficients there.
+struct CurvePiece {
+    /// The points, times their weights where there are any.
+    points: Vec<[Ivl; 3]>,
+    /// The weights' coefficients (one without).
+    weights: Option<Vec<Ivl>>,
+    /// The curve is within this of the polynomial.
+    off: f64,
+}
+
+/// The edge's curve over the piece between the parameters `a` and `b` (each a double or the
+/// middle of two, enclosed); `None` for a rational curve across a knot, or another kind.
+fn curve_piece(curve: &Curve, (a, b): (Ivl, Ivl)) -> Option<CurvePiece> {
+    let exact = |points| CurvePiece {
+        points,
+        weights: None,
+        off: 0.0,
+    };
+    match curve {
+        Curve::Line(l) => Some(exact(
+            [a, b]
+                .map(|t| l.point_over(t))
+                .map(|p| [p.x, p.y, p.z])
+                .to_vec(),
+        )),
+        Curve::Circle(_) | Curve::Ellipse(_) => turned(curve, (a, b)),
+        Curve::Nurbs(n) => {
+            let (p, knots) = (n.degree(), n.knots());
+            let (s, e) = spans(knots, p, a.lo, b.hi)?;
+            let (points, weights) = (n.points(), n.weights());
+            let (Some(h), Some(w)) = (n.weighted_points(), weights) else {
+                if s < e {
+                    return across(n, curve, (s, e), (a, b));
+                }
+                return Some(exact(span_piece(
+                    knots,
+                    p,
+                    s,
+                    |i| points.get(i).copied(),
+                    (a, b),
+                )?));
+            };
+            if s < e {
+                return None;
+            }
+            let at = |i: usize| {
+                let &[x, y, z] = h.get(i)?;
+                Some([x, y, z, *w.get(i)?])
+            };
+            let c = span_piece(knots, p, s, at, (a, b))?;
+            Some(CurvePiece {
+                points: c.iter().map(|&[x, y, z, _]| [x, y, z]).collect(),
+                weights: Some(c.iter().map(|&[.., w]| w).collect()),
+                off: 0.0,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A circle or an ellipse over `[a, b]` as its Taylor polynomial of degree five about a
+/// double `m` near the middle: `C = O + A cos t + B sin t` has `C^(k+4) = C^(k)` from the
+/// first on and `C^(3) = -C'`, and `|C^(6)| = |C' sin + C'' cos| <= sqrt(|C'(m)|^2 +
+/// |C''(m)|^2)`, so it is within that times `h^6 / 720`, `h` the farther end from `m`.
+fn turned(curve: &Curve, (a, b): (Ivl, Ivl)) -> Option<CurvePiece> {
+    let m = 0.5 * a.lo + 0.5 * b.hi;
+    let jet = curve.jet_over::<Ivl, 2>(Ivl::from(m), Approach::Above);
+    let [d1, d2] = jet.d.map(|d| [d.x, d.y, d.z]);
+    let minus = |d: [Ivl; 3]| d.map(|x| Ivl::from(0.0) - x);
+    let mut f = 1.0;
+    let mut powers = vec![[jet.point.x, jet.point.y, jet.point.z]];
+    for (d, k) in [d1, d2, minus(d1), minus(d2), d1]
+        .into_iter()
+        .zip([1.0, 2.0, 3.0, 4.0, 5.0])
+    {
+        f *= k;
+        powers.push(d.map(|x| x / Ivl::from(f)));
+    }
+    let x = (a - Ivl::from(m), b - Ivl::from(m));
+    let h = Ivl::from(x.0.mag().max(x.1.mag()));
+    let (h2, r) = (h * h, norm(d1).mag());
+    let top = norm([Ivl::from(r), Ivl::from(norm(d2).mag()), Ivl::from(0.0)]);
+    Some(CurvePiece {
+        points: from_powers(&powers, x)?,
+        weights: None,
+        off: (top * h2 * h2 * h2 / Ivl::from(720.0)).hi,
+    })
+}
+
+/// The degree of the polynomial a spline is read as across its knots.
+const READ: usize = 3;
+
+/// A polynomial NURBS curve over `[a, b]` across the knots between its spans `s` and `e`: a
+/// polynomial `q` of degree `d <= 3` near it, and the distance between them ([`apart`]).
+fn across(
+    n: &NurbsCurve<3>,
     curve: &Curve,
-    (a, b): (f64, f64),
-    kept: [bool; 2],
-    steep: impl Fn(ParamAxis) -> Option<f64>,
-) -> Option<f64> {
-    if !(a < b) {
+    (s, e): (usize, usize),
+    (a, b): (Ivl, Ivl),
+) -> Option<CurvePiece> {
+    let d = n.degree().min(READ);
+    let (m, h) = (0.5 * a.lo + 0.5 * b.hi, 0.5 * (b.hi - a.lo));
+    if !(h > 0.0) {
         return None;
     }
-    let ab = (Ivl::from(a), Ivl::from(b));
-    let [u, v] = pcurve_piece(pcurve, ab, a, b)?;
-    let (m, q) = (n.degree(ParamAxis::U), n.degree(ParamAxis::V));
-    let (ku, kv) = (n.knots(ParamAxis::U), n.knots(ParamAxis::V));
-    let mut pad = 0.0_f64;
-    let mut home = |axis, knots, p, x: &[Ivl], kept: bool| -> Option<usize> {
-        let (lo, hi) = hull(x);
-        // A periodic direction repeats past its domain, not continuing its end piece; one
-        // held to its domain stands at the end there.
-        let repeats = n.period(axis).is_some();
-        let (dl, dh) = n.knot_vector(axis).ends();
-        if repeats && !kept && !(dl <= lo && hi <= dh) {
+    let c = interpolant(curve, (m, h), d)?;
+    let (off, rounding) = apart(n, (s, e), (m, h), &c)?;
+    let x = |t: Ivl| (t - Ivl::from(m)) / Ivl::from(h);
+    let c: Vec<[Ivl; 3]> = c.iter().map(|v| v.map(Ivl::from)).collect();
+    Some(CurvePiece {
+        points: from_powers(&c, (x(a), x(b)))?,
+        weights: None,
+        off: round_up(off + rounding),
+    })
+}
+
+/// How far a polynomial NURBS curve is from `q = sum_k c_k x^k`, `x = (t - m) / h`, over its
+/// spans `s` to `e`: at most the sum of the two lengths, the second for the rounding of the
+/// first.
+///
+/// `q` is the interpolant at the piece's `d + 1` Chebyshev points, but any would do: a
+/// polynomial of degree at most the curve's is in the curve's own spline space, its control
+/// points there its blossom at the knots, `Q_i = q(t_(i+1), .., t_(i+p))` (Ramshaw 1989). The
+/// difference of the curve and `q` is then the spline of the control points' differences, and
+/// over the spans at most the largest among those they read.
+///
+/// **The rounding.** The doubles `c_k`, `m` and `h` are `q` as they are, so only the
+/// differences are rounded: the point's coordinate less the sum over `k` of `c_k` times
+/// `e_k(x_(i+1), .., x_(i+p)) / C(p, k)`. A product of `k` of the `x` passes at most `2 k`
+/// roundings in them, `k` in the products and `p` in the sums of `e_k`, two in the factor,
+/// one by `c_k` and `d + 1` in the sum over `k`. So each coordinate is within
+/// `gamma(4 d + p + 4)` times the sum of the terms' sizes, `|P_i| + sum_k |c_k| X^k` with `X`
+/// the largest `|x|`; the four more are for those sizes' own rounding.
+fn apart(
+    n: &NurbsCurve<3>,
+    (s, e): (usize, usize),
+    (m, h): (f64, f64),
+    c: &[[f64; 3]],
+) -> Option<(f64, f64)> {
+    let p = n.degree();
+    let over = (0..c.len())
+        .map(|k| Some(1.0 / binomial(p, k)?))
+        .collect::<Option<Vec<f64>>>()?;
+    let x: Vec<f64> = n
+        .knots()
+        .get((s + 1).checked_sub(p)?..=e + p)?
+        .iter()
+        .map(|&k| (k - m) / h)
+        .collect();
+    let (mut off, mut most) = (0.0_f64, 0.0_f64);
+    for (q, args) in n
+        .points()
+        .get(s.checked_sub(p)?..=e)?
+        .iter()
+        .zip(x.windows(p))
+    {
+        let mut sym = [1.0, 0.0, 0.0, 0.0];
+        let mut far = 0.0_f64;
+        for &x in args {
+            symmetric(&mut sym, x, |p, q| p + q, |p, q| p * q);
+            far = far.max(x.abs());
+        }
+        let mut apart = *q;
+        let mut size = q.map(f64::abs);
+        let mut power = 1.0;
+        for ((ck, &ek), &ok) in c.iter().zip(&sym).zip(&over) {
+            let f = ek * ok;
+            for ((o, z), &v) in apart.iter_mut().zip(&mut size).zip(ck) {
+                *o -= v * f;
+                *z += v.abs() * power;
+            }
+            power *= far;
+        }
+        let [x, y, z] = apart;
+        let sq = x * x + y * y + z * z;
+        let [x, y, z] = size;
+        let size = x + y + z;
+        // `max` would drop a NaN.
+        if !(sq.is_finite() && size.is_finite()) {
             return None;
         }
-        let (s, past) = cell(knots, p, (lo, hi), repeats)?;
-        if past > 0.0 {
-            pad = (Ivl::from(pad) + Ivl::from(3.0) * Ivl::from(steep(axis)?) * Ivl::from(past)).hi;
-        }
-        Some(s)
+        off = off.max(sq);
+        most = most.max(size);
+    }
+    let off = off.sqrt();
+    let rounding = gamma(4 * READ + p + 8) * most + gamma(8) * off + UNDERFLOW;
+    Some((off, rounding))
+}
+
+/// Above what a length from squares below the normal doubles can lose.
+const UNDERFLOW: f64 = 1e-150;
+
+/// The powers' coefficients in `x = (t - m) / h` of the polynomial of degree `d` through the
+/// curve's points at the `d + 1` Chebyshev points of `[-1, 1]`, in doubles.
+fn interpolant(curve: &Curve, (m, h): (f64, f64), d: usize) -> Option<Vec<[f64; 3]>> {
+    let x: &[f64] = match d {
+        1 => &[-FRAC_1_SQRT_2, FRAC_1_SQRT_2],
+        2 => &[-0.866_025_403_784_438_6, 0.0, 0.866_025_403_784_438_6],
+        _ => &[
+            -0.923_879_532_511_286_7,
+            -0.382_683_432_365_089_8,
+            0.382_683_432_365_089_8,
+            0.923_879_532_511_286_7,
+        ],
     };
-    let (su, sv) = (
-        home(ParamAxis::U, ku, m, &u, kept[0])?,
-        home(ParamAxis::V, kv, q, &v, kept[1])?,
-    );
-    // The curve's piece last of the pieces: the cell's tests above are the cheaper.
-    let (cxyz, cw) = curve_piece(curve, ab, a, b)?;
-    if (u.len() - 1) * (m + q) + cw.len() > MOST {
+    // Newton's divided differences, then Horner's scheme into powers.
+    let mut f: Vec<[f64; 3]> = x
+        .iter()
+        .map(|x| curve.point(m + h * x).to_array())
+        .collect();
+    for r in 1..=d {
+        for i in (r..=d).rev() {
+            let (below, w) = (*f.get(i - 1)?, x.get(i)? - x.get(i - r)?);
+            for (o, b) in f.get_mut(i)?.iter_mut().zip(below) {
+                *o = (*o - b) / w;
+            }
+        }
+    }
+    let mut c = vec![[0.0; 3]; d + 1];
+    for (fi, xi) in f.iter().zip(x).rev() {
+        let mut below = *fi;
+        for v in &mut c {
+            for (o, b) in v.iter_mut().zip(&mut below) {
+                let was = *o;
+                *o = *b - xi * was;
+                *b = was;
+            }
+        }
+    }
+    Some(c)
+}
+
+/// One direction of a surface's knot cell: its span, the whole periods it is moved by, and
+/// whether the surface stops being its polynomial below and above it (an end cell is
+/// continued past the domain of a direction without a period).
+#[derive(Clone, Copy)]
+struct Cell {
+    span: usize,
+    shift: Ivl,
+    below: bool,
+    above: bool,
+}
+
+/// The cells along `axis` that values in `[lo, hi]` lie in; `None` for more than [`CELLS`],
+/// or a range as wide as the period.
+///
+/// `kept` is the domain where the pcurve's values keep to it (a fitted seam is on the cut to
+/// the rounding of a parameter, [`super::nurbs::kept_in`]): the end cell on its side is then
+/// continued by that rounding, and the surface is not taken round to the other side.
+fn cells(
+    n: &NurbsSurface<3>,
+    axis: ParamAxis,
+    (lo, hi): (f64, f64),
+    kept: Option<Ivl>,
+) -> Option<Vec<Cell>> {
+    if !(lo.is_finite() && hi.is_finite()) {
         return None;
     }
-    let local = |x: &[Ivl], k: &[f64], s: usize| -> Option<Poly> {
-        let (lo, hi) = (Ivl::from(*k.get(s)?), Ivl::from(*k.get(s + 1)?));
-        let w = hi - lo;
-        Some(x.iter().map(|&c| (c - lo) / w).collect())
+    let (da, db) = n.knot_vector(axis).ends();
+    let mut out = Vec::new();
+    let Some(period) = n
+        .period(axis)
+        .filter(|_| kept.is_none() && !(da <= lo && hi <= db))
+    else {
+        cells_at(n, axis, (lo, hi), None, &mut out)?;
+        return Some(out);
     };
-    let (bu, bv) = (
-        basis_of(&local(&u, ku, su)?, m)?,
-        basis_of(&local(&v, kv, sv)?, q)?,
+    if !(hi - lo < period) {
+        return None;
+    }
+    // The whole periods that bring the range into the domain, one more on either side for
+    // the rounding.
+    let first = ((lo - da) / period).floor() - 1.0;
+    for i in 0..4_u8 {
+        let shift = Ivl::from(first + f64::from(i)).mul_ulp(Ivl::from(period));
+        let t = Ivl::new(lo, hi).sub_ulp(shift);
+        if t.hi >= da && t.lo <= db {
+            cells_at(n, axis, (t.lo, t.hi), Some(shift), &mut out)?;
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// As [`cells`], of one copy of the domain: all of a direction (`shift` `None`), its end
+/// cells continued, or one period's, each cell ending at its knots.
+fn cells_at(
+    n: &NurbsSurface<3>,
+    axis: ParamAxis,
+    (lo, hi): (f64, f64),
+    shift: Option<Ivl>,
+    out: &mut Vec<Cell>,
+) -> Option<()> {
+    let (knots, p) = (n.knots(axis), n.degree(axis));
+    let (da, db) = n.knot_vector(axis).ends();
+    let last = knots.len().checked_sub(p + 2)?;
+    // Every span whose closed cell meets the range; where the range has a width, a cell it
+    // meets at one end alone is left to its neighbour.
+    let wide = lo < hi;
+    let from = knots
+        .partition_point(|&k| if wide { k <= lo } else { k < lo })
+        .saturating_sub(1)
+        .clamp(p, last);
+    for s in from..=last {
+        let (&a, &b) = (knots.get(s)?, knots.get(s + 1)?);
+        if !(a < b) {
+            continue;
+        }
+        let (below, above) = (shift.is_some() || a > da, shift.is_some() || b < db);
+        if below && (hi < a || (wide && hi <= a)) {
+            break;
+        }
+        if above && (b < lo || (wide && b <= lo)) {
+            continue;
+        }
+        if out.len() == CELLS {
+            return None;
+        }
+        out.push(Cell {
+            span: s,
+            shift: shift.unwrap_or_default(),
+            below,
+            above,
+        });
+    }
+    Some(())
+}
+
+/// A part of a piece on one cell of the surface.
+struct Node {
+    /// A bound of the gap over the part, where the pcurve is in the cell.
+    upper: f64,
+    /// How much of `upper` may be the enclosures' width, which halving does not take away.
+    blur: f64,
+    /// The part's ends.
+    ends: (Ivl, Ivl),
+    /// `S(p(t))` by the cell's polynomial: homogeneous Bernstein coefficients over the part.
+    surface: Vec<[Ivl; 4]>,
+    /// The pcurve in the cell's `[0, 1]^2`, where its hull leaves it on a side at which the
+    /// surface is another polynomial.
+    uv: Option<Vec<[Ivl; 2]>>,
+    /// Those sides, below and above in each direction.
+    sides: [(bool, bool); 2],
+    depth: u32,
+}
+
+impl PartialEq for Node {
+    fn eq(&self, o: &Self) -> bool {
+        self.cmp(o) == Ordering::Equal
+    }
+}
+impl Eq for Node {}
+impl PartialOrd for Node {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Node {
+    /// The larger bound first, then the earlier part: deterministic.
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.upper
+            .total_cmp(&o.upper)
+            .then_with(|| o.ends.0.lo.total_cmp(&self.ends.0.lo))
+    }
+}
+
+impl Node {
+    /// Whether the part's pcurve is proved outside the cell, and else whether each of its
+    /// ends is proved inside.
+    fn place(&self) -> Option<[bool; 2]> {
+        let mut inside = [true; 2];
+        let Some(uv) = &self.uv else {
+            return Some(inside);
+        };
+        for (k, &(below, above)) in self.sides.iter().enumerate() {
+            let x = column(uv, k).unwrap_or_default();
+            let (lo, hi) = hull(&x);
+            if (below && hi < 0.0) || (above && lo > 1.0) {
+                return None;
+            }
+            for (i, e) in inside.iter_mut().zip([x.first(), x.last()]) {
+                *i &= e.is_some_and(|e| (!below || e.lo >= 0.0) && (!above || e.hi <= 1.0));
+            }
+        }
+        Some(inside)
+    }
+
+    /// Sets the bound of the gap over the part, the surface within `pad` of its net, and
+    /// gives the largest lower bound at its ends; `None` where the pcurve misses the cell,
+    /// and an infinite bound where the weights are not proved positive. `Err` where the
+    /// curve has no polynomial here.
+    fn judge(&mut self, curve: &Curve, pad: f64) -> Result<Option<f64>, NoForm> {
+        let Some(inside) = self.place() else {
+            return Ok(None);
+        };
+        let c = curve_piece(curve, self.ends).ok_or(NoForm)?;
+        let d = difference(&self.surface, &c).ok_or(NoForm)?;
+        let pad = round_up(pad + c.off);
+        let mut lower = 0.0_f64;
+        (self.upper, self.blur) = (0.0, 0.0);
+        let last = d.len().saturating_sub(1);
+        for (k, (v, w)) in d.iter().enumerate() {
+            if !(w.lo > 0.0) {
+                self.upper = f64::INFINITY;
+                return Ok(Some(lower));
+            }
+            let g = norm(*v) / *w;
+            self.upper = self.upper.max(g.mag());
+            self.blur = self.blur.max(g.hi - g.lo);
+            let [first, end] = inside;
+            if (k == 0 && first) || (k == last && end) {
+                lower = lower.max(round_down(g.lo - pad));
+            }
+        }
+        self.upper = round_up(self.upper + pad);
+        if self.upper.is_nan() {
+            self.upper = f64::INFINITY;
+        }
+        Ok(Some(lower))
+    }
+
+    /// The part cut in two, not yet judged: at the edge's knot nearest the middle where
+    /// there is one inside, else at the middle. A part smaller than the spans beside a knot
+    /// is no nearer one polynomial for being halved, and is one on each side of the knot.
+    fn cut(self, curve: &Curve) -> [Self; 2] {
+        let (a, b) = self.ends;
+        match knot_between(curve, self.ends) {
+            Some(k) => {
+                let k = Ivl::from(k);
+                let (x, y) = ((b - k) / (b - a), (k - a) / (b - a));
+                self.cut_at(k, &|p, q| p * x + q * y)
+            }
+            None => self.cut_at(middle(a, b), &middle),
+        }
+    }
+
+    /// The part cut at `m`, where the value between two is their `mix`.
+    fn cut_at(self, m: Ivl, mix: &impl Fn(Ivl, Ivl) -> Ivl) -> [Self; 2] {
+        let (sa, sb) = parted(&self.surface, mix);
+        let (ua, ub) = match self.uv.as_deref().map(|uv| parted(uv, mix)) {
+            Some((a, b)) => (Some(a), Some(b)),
+            None => (None, None),
+        };
+        let half = |ends, surface, uv| Self {
+            upper: f64::INFINITY,
+            blur: 0.0,
+            ends,
+            surface,
+            uv,
+            sides: self.sides,
+            depth: self.depth + 1,
+        };
+        [
+            half((self.ends.0, m), sa, ua),
+            half((m, self.ends.1), sb, ub),
+        ]
+    }
+}
+
+/// The edge's curve has no polynomial over a part.
+struct NoForm;
+
+/// `S_w c - C_w W` and `W c` in the scaled Bernstein form of the sum of the two degrees.
+fn difference(surface: &[[Ivl; 4]], c: &CurvePiece) -> Option<Vec<([Ivl; 3], Ivl)>> {
+    let (ns, nc) = (
+        surface.len().checked_sub(1)?,
+        c.points.len().checked_sub(1)?,
     );
-    let net = cell_net(n, (su, sv))?;
-    // N(t) = sum_i B_i(s) sum_j Q_ij B_j(r), per homogeneous coordinate; the `B_i` are of
-    // one degree and the `B_j` of one, so every sum is of one degree.
+    let binomials = |n: usize| -> Option<Vec<f64>> { (0..=n).map(|k| binomial(n, k)).collect() };
+    let (bs, bc) = (binomials(ns)?, binomials(nc)?);
+    // The curve's terms once, scaled.
+    let terms: Vec<([Ivl; 3], Ivl)> = match &c.weights {
+        Some(w) => c.points.iter().zip(w).map(|(p, &w)| (*p, w)).collect(),
+        None => c.points.iter().map(|p| (*p, one())).collect(),
+    };
+    let terms: Vec<([Ivl; 3], Ivl)> = terms
+        .iter()
+        .zip(&bc)
+        .map(|((p, w), &b)| (p.map(|x| x.times_point(b)), w.times_point(b)))
+        .collect();
+    let zero = Ivl::from(0.0);
+    let mut out = vec![([zero; 3], zero); ns + nc + 1];
+    for (i, (s, &b)) in surface.iter().zip(&bs).enumerate() {
+        let [x, y, z, w] = s.map(|x| x.times_point(b));
+        for ((v, d), (p, cw)) in out.get_mut(i..)?.iter_mut().zip(&terms) {
+            for ((o, s), &c) in v.iter_mut().zip([x, y, z]).zip(p) {
+                *o = *o + (s * *cw - w * c);
+            }
+            *d = *d + w * *cw;
+        }
+    }
+    Some(out)
+}
+
+/// What [`PcurveOnCells::gap`] found: the bracket over the pieces in closed form, and the
+/// parts of the edge that are not.
+pub(super) struct Closed {
+    pub(super) bracket: Bracket,
+    pub(super) left: Vec<[f64; 2]>,
+}
+
+/// The gap of the search's `PcurveOnNurbs`, piece by piece of the pcurve in closed form.
+pub(super) struct PcurveOnCells<'a>(pub(super) &'a PcurveOnNurbs<'a>);
+
+/// The homogeneous Bernstein nets of the cells met so far.
+type Nets = Vec<((usize, usize), Vec<Vec<[Ivl; 4]>>)>;
+
+impl PcurveOnCells<'_> {
+    /// Whether the edge has a closed form at all: the curve a line, a circle, an ellipse or a
+    /// NURBS curve, the pcurve a line or a polynomial NURBS curve, and the difference of no
+    /// more than degree [`MOST`]. Asked once an edge, so an edge of any other kind builds no
+    /// piece only to drop it.
+    pub(super) fn composes(&self) -> bool {
+        let curve = match self.0.curve {
+            Curve::Line(_) => 1,
+            Curve::Circle(_) | Curve::Ellipse(_) => 5,
+            Curve::Nurbs(n) => n.degree(),
+            _ => return false,
+        };
+        let pcurve = match self.0.pcurve {
+            Curve2::Line(_) => 1,
+            Curve2::Nurbs(n) if n.weights().is_none() => n.degree(),
+            _ => return false,
+        };
+        let surface = self.0.n.degree(ParamAxis::U) + self.0.n.degree(ParamAxis::V);
+        pcurve * surface + curve <= MOST
+    }
+
+    /// The largest gap over the pieces between consecutive `cuts`, to `aim`: cut at every
+    /// knot of the pcurve, and of the curve where it is rational or not C1. A unit of the
+    /// budget for each piece built and each halving.
+    pub(super) fn gap(
+        &self,
+        cuts: &[f64],
+        aim: Aim,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Closed, (Bracket, Short)> {
+        let pad = self.0.net.map_or(0.0, |p| p.bound);
+        let mut out = Closed {
+            bracket: Bracket {
+                lower: 0.0,
+                upper: 0.0,
+            },
+            left: Vec::new(),
+        };
+        let mut heap = BinaryHeap::new();
+        let mut nets = Nets::new();
+        let mut todo: Vec<(f64, f64, u32)> = cuts
+            .iter()
+            .zip(cuts.iter().skip(1))
+            .rev()
+            .map(|(&a, &b)| (a, b, 0))
+            .collect();
+        let unbounded = |lower| Bracket {
+            lower,
+            upper: f64::INFINITY,
+        };
+        let mut built = 1;
+        while let Some((a, b, depth)) = todo.pop() {
+            let short = |why| (unbounded(out.bracket.lower), why);
+            stop.check().map_err(|_| short(Short::Stopped))?;
+            budget.charge(1).map_err(|e| short(Short::Exhausted(e)))?;
+            built += 1;
+            if let Some(lower) = self.build((a, b), pad, &mut nets, &mut heap) {
+                out.bracket.lower = out.bracket.lower.max(lower);
+                continue;
+            }
+            let m = a + (b - a) / 2.0;
+            if depth < CUTS && a < m && m < b {
+                todo.extend([(m, b, depth + 1), (a, m, depth + 1)]);
+            } else {
+                out.left.push([a, b]);
+            }
+        }
+        let mut halvings = HALVINGS * built;
+        let mut spare = built;
+        loop {
+            let top = heap.peek().map_or(0.0, |x: &Node| x.upper);
+            out.bracket.upper = top.max(out.bracket.lower);
+            // Part of the edge without a bound is cut further even where the aim is met by a
+            // lower bound: the caller may go on with the upper one.
+            let met = out.bracket.upper.is_finite() && aim.met(out.bracket);
+            // A bound under the allowance is recorded as it is, so it is narrowed a little more,
+            // where the budget has the two units a halving takes. What is met stays met:
+            // whatever stops the narrowing gives the bracket found.
+            let narrow = spare > 0
+                && budget.remaining() >= 2
+                && out.left.is_empty()
+                && aim.loose(out.bracket);
+            if met && !narrow {
+                return Ok(out);
+            }
+            let Some(node) = heap.pop() else {
+                return Ok(out);
+            };
+            // Where half of what is open is the enclosure's width, halving will not close it.
+            let blurred = 2.0 * node.blur > node.upper - out.bracket.lower;
+            if blurred || node.depth >= DEPTH || halvings == 0 {
+                if met {
+                    return Ok(out);
+                }
+                out.left.push(part(&node, cuts));
+                continue;
+            }
+            halvings -= 1;
+            spare -= u64::from(met);
+            // What went to the search has no bound here.
+            let now = if out.left.is_empty() {
+                out.bracket
+            } else {
+                unbounded(out.bracket.lower)
+            };
+            // An end beside a cell's line is proved in no cell, and gives no lower bound: the
+            // gap at the part's middle is read on the surface itself.
+            if node.place().is_some_and(|[a, b]| !a && !b) {
+                let [a, b] = part(&node, cuts);
+                let (at, _) = self
+                    .0
+                    .at(a + (b - a) / 2.0, budget, stop)
+                    .map_err(|w| (now, w))?;
+                out.bracket.lower = out.bracket.lower.max(at.lower);
+            }
+            stop.check().map_err(|_| (now, Short::Stopped))?;
+            budget.charge(1).map_err(|e| (now, Short::Exhausted(e)))?;
+            let was = node.upper;
+            for mut half in node.cut(self.0.curve) {
+                match half.judge(self.0.curve, pad) {
+                    Ok(None) => {}
+                    Ok(Some(lower)) => {
+                        half.upper = half.upper.min(was);
+                        out.bracket.lower = out.bracket.lower.max(lower);
+                        heap.push(half);
+                    }
+                    Err(NoForm) if met => return Ok(out),
+                    Err(NoForm) => out.left.push(part(&half, cuts)),
+                }
+            }
+        }
+    }
+
+    /// Judges the piece `[a, b]` on every cell its pcurve meets, pushes its parts, and gives
+    /// the largest lower bound at its ends; `None` where it is not composed, nothing pushed.
+    fn build(
+        &self,
+        ab: (f64, f64),
+        pad: f64,
+        nets: &mut Nets,
+        heap: &mut BinaryHeap<Node>,
+    ) -> Option<f64> {
+        let [u, v] = pcurve_piece(self.0.pcurve, ab)?;
+        let (hu, hv) = (hull(&u), hull(&v));
+        let [ku, kv] = self.0.kept;
+        if self.0.net.is_some_and(|p| {
+            let on = |(lo, hi), kept| kept_to(Ivl::new(lo, hi), kept);
+            !p.holds(on(hu, ku), on(hv, kv))
+        }) {
+            return None;
+        }
+        let us = cells(self.0.n, ParamAxis::U, hu, ku)?;
+        let vs = cells(self.0.n, ParamAxis::V, hv, kv)?;
+        if us.len() * vs.len() > CELLS {
+            return None;
+        }
+        let (m, q) = (self.0.n.degree(ParamAxis::U), self.0.n.degree(ParamAxis::V));
+        let along = |x: &[Ivl], axis: ParamAxis, cells: &[Cell], degree: usize| {
+            cells
+                .iter()
+                .map(|c| {
+                    let x = self.in_cell(x, axis, c)?;
+                    let basis = basis_of(&x, degree)?;
+                    Some((*c, x, basis))
+                })
+                .collect::<Option<Vec<_>>>()
+        };
+        let us = along(&u, ParamAxis::U, &us, m)?;
+        let vs = along(&v, ParamAxis::V, &vs, q)?;
+        let mut lower = 0.0_f64;
+        let mut parts = Vec::with_capacity(us.len() * vs.len());
+        for (cu, lu, bu) in &us {
+            for (cv, lv, bv) in &vs {
+                let net = net_of(nets, self.0.n, (cu.span, cv.span))?;
+                let sides = [(cu.below, cu.above), (cv.below, cv.above)];
+                let leaves = [lu, lv].into_iter().zip(sides).any(|(x, (below, above))| {
+                    let (lo, hi) = hull(x);
+                    (below && !(lo >= 0.0)) || (above && !(hi <= 1.0))
+                });
+                let mut node = Node {
+                    upper: f64::INFINITY,
+                    blur: 0.0,
+                    ends: (Ivl::from(ab.0), Ivl::from(ab.1)),
+                    surface: composed(net, bu, bv)?,
+                    uv: leaves.then(|| lu.iter().zip(lv).map(|(&x, &y)| [x, y]).collect()),
+                    sides,
+                    depth: 0,
+                };
+                if let Some(at) = node.judge(self.0.curve, pad).ok()? {
+                    lower = lower.max(at);
+                    parts.push(node);
+                }
+            }
+        }
+        heap.extend(parts);
+        Some(lower)
+    }
+
+    /// Values along `axis` mapped so that the cell is `[0, 1]`.
+    fn in_cell(&self, x: &[Ivl], axis: ParamAxis, c: &Cell) -> Option<Poly> {
+        let knots = self.0.n.knots(axis);
+        let (lo, hi) = (
+            Ivl::from(*knots.get(c.span)?),
+            Ivl::from(*knots.get(c.span + 1)?),
+        );
+        let w = hi - lo;
+        Some(x.iter().map(|&t| (t.sub_ulp(c.shift) - lo) / w).collect())
+    }
+}
+
+/// The part of the edge a node covers, in doubles around its ends.
+fn part(node: &Node, cuts: &[f64]) -> [f64; 2] {
+    let (lo, hi) = (cuts.first(), cuts.last());
+    [
+        node.ends.0.lo.max(lo.copied().unwrap_or(f64::NEG_INFINITY)),
+        node.ends.1.hi.min(hi.copied().unwrap_or(f64::INFINITY)),
+    ]
+}
+
+/// The cell's net, built when first met.
+fn net_of<'a>(
+    nets: &'a mut Nets,
+    n: &NurbsSurface<3>,
+    cell: (usize, usize),
+) -> Option<&'a [Vec<[Ivl; 4]>]> {
+    let met = nets.iter().position(|(c, _)| *c == cell);
+    if met.is_none() {
+        nets.push((cell, cell_net(n, cell)?));
+    }
+    let at = met.unwrap_or(nets.len() - 1);
+    nets.get(at).map(|(_, net)| net.as_slice())
+}
+
+/// `S(p(t)) = sum_i B_i(s) sum_j Q_ij B_j(r)` by its homogeneous Bernstein coefficients. The
+/// `B_i` are of one degree and the `B_j` of one, so every sum is of one degree.
+fn composed(net: &[Vec<[Ivl; 4]>], bu: &[Scaled], bv: &[Scaled]) -> Option<Vec<[Ivl; 4]>> {
     let (iu, jv) = (bu.first()?.len, bv.first()?.len);
-    let mut sn = [Scaled::zero(iu + jv - 1)?; 4];
-    for (bi, row) in bu.iter().zip(&net) {
-        for (c, out) in sn.iter_mut().enumerate() {
+    let mut s = [Scaled::zero(iu + jv - 1)?; 4];
+    for (bi, row) in bu.iter().zip(net) {
+        for (c, out) in s.iter_mut().enumerate() {
             let mut inner = Scaled::zero(jv)?;
             for (bj, x) in bv.iter().zip(row) {
                 inner.add_times(bj, *x.get(c)?)?;
@@ -557,34 +1151,17 @@ pub(super) fn composed_bound(
             out.add_times(&bi.times(&inner)?, one())?;
         }
     }
-    let [sx, sy, sz, sw] = &sn;
-    let cw = Scaled::of(&cw)?;
-    // D = (S_w c - C_w W) / (W c), each coordinate: all of one degree.
-    let num = [sx, sy, sz]
-        .into_iter()
-        .zip(&cxyz)
-        .map(|(s, c)| {
-            let mut d = s.times(&cw)?;
-            d.add_times(&Scaled::of(c)?.times(sw)?, Ivl::from(-1.0))?;
-            Some(d)
+    let degree = iu + jv - 2;
+    let [x, y, z, w] = &s;
+    (x.coeffs().iter().zip(y.coeffs()))
+        .zip(z.coeffs().iter().zip(w.coeffs()))
+        .enumerate()
+        .map(|(k, ((&x, &y), (&z, &w)))| {
+            let b = Ivl::from(binomial(degree, k)?);
+            Some([x / b, y / b, z / b, w / b])
         })
-        .collect::<Option<Vec<Scaled>>>()?;
-    let den = sw.times(&cw)?;
-    let mut out = 0.0_f64;
-    // The scaled forms' ratio is the Bernstein forms': the binomial cancels.
-    for (k, &w) in den.coeffs().iter().enumerate() {
-        if !(w.lo > 0.0) {
-            return None;
-        }
-        let sq = num.iter().try_fold(Ivl::from(0.0), |acc, p| {
-            let x = Ivl::from(p.coeffs().get(k)?.mag());
-            Some(acc + x * x)
-        })?;
-        let mag = (sq.sqrt() / w).hi;
-        if !mag.is_finite() {
-            return None;
-        }
-        out = out.max(mag);
-    }
-    Some(round_up(out + pad))
+        .collect()
 }
+
+#[cfg(test)]
+mod tests;

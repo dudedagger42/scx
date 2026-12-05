@@ -18,20 +18,24 @@
 //!   patch are asked the same at points of the patch (`MR1q`, 74 §106): a cube less a copy of
 //!   itself raised by less than the resolution would otherwise lose the slab between them, and
 //!   a cube in common with the half-space above a plane a millionth steep through its top's
-//!   middle the wedge between them (research 88 `BB1`).
+//!   middle the wedge between them (research 88 `BB1`). Where one of them is a net read as the
+//!   plane or cylinder it is ([`crate::reading`]), a film no thicker than the net is proved
+//!   within of that is the net's own error, not a solid, and passes (`PF907b`).
 //! - **A body enclosing no volume** ([`encloses_volume`]). Every solid region of a built
 //!   result must enclose a certified volume above the resolution's cube; a region whose
 //!   enclosure cannot leave zero, or stays below it, is
 //!   [`BooleanDefect::NoVolume`]. An empty result (no faces) is a correct answer and passes.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::{Brep, FaceId};
 use scx_mass::{MassError, MassUnsupported, Sign};
 use scx_num::budget::{Budget, Stop};
 use scx_num::consts::EPS_REL;
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
+use scx_ssi::general::SharedRegion;
 use scx_surface::Surface;
 
 use crate::cells::{Labels, Membership, Rule};
@@ -112,35 +116,52 @@ pub(crate) fn thin_at_contacts(
             Some((faces, at, Asked::Lying(tangent)))
         })
     });
-    // A coincident pair is asked at its first piece's centroid and halfway from it to each
-    // of the piece's corners: two planes within coincidence that cross under the piece
+    // A coincident pair is asked at its first polygon's centroid and halfway from it to each
+    // of the corners: two planes within coincidence that cross under the piece
     // (a wedge a millionth steep, research 88 `BB1`) stand apart nowhere near a centroid on
     // their crossing line, and furthest apart at the piece's corners. Two faces on one
-    // surface stand apart nowhere: the centroid alone is asked (a part less itself).
+    // surface stand apart nowhere: the centroid alone is asked (a part less itself). A region
+    // that has no outline of its own is asked at the points beside it that are known.
     let coincident = ff.coincident.iter().flat_map(|c| {
-        let piece = c.overlaps.first().map_or(&[][..], |o| o.on_a.as_slice());
-        let mid = crate::faceface::centroid(piece);
         let surface = ops.a.face(c.faces[0]).map(scx_brep::Face::surface);
         let same =
             surface.is_some_and(|s| ops.b.face(c.faces[1]).is_some_and(|f| f.surface() == s));
-        let corners = if same { &[][..] } else { piece };
-        let toward = corners.iter().map(move |q| {
-            mid.map(|m| scx_num::vector2d::Point2::new(0.5 * (m.x + q.x), 0.5 * (m.y + q.y)))
-        });
-        core::iter::once(mid)
-            .chain(toward)
-            .filter_map(move |uv| Some((c.faces, surface?.point(uv?), Asked::Point)))
+        let at = match c.shared.first() {
+            Some(SharedRegion::Polygon(o)) => across(&o.on_a, same),
+            Some(SharedRegion::InBothFaces(at)) => at.iter().map(|[a, _]| *a).collect(),
+            None => Vec::new(),
+        };
+        at.into_iter()
+            .filter_map(move |uv| Some((c.faces, surface?.point(uv), Asked::Point)))
     });
+    let films: BTreeMap<[FaceId; 2], f64> =
+        ff.coincident.iter().map(|c| (c.faces, c.film)).collect();
     for (faces, at, asked) in touches.chain(tangents).chain(lying).chain(coincident) {
         stop.check()?;
+        let film = films.get(&faces).copied().unwrap_or(0.0);
         let kept = |m| matches!(asked, Asked::Point) && kept(m);
-        if lost_sliver(ops, faces, at, asked, rule, labels, &kept, budget, stop)? {
+        if lost_sliver(
+            ops, faces, at, asked, film, rule, labels, &kept, budget, stop,
+        )? {
             return Err(BooleanError::Refused(
                 BooleanRefusal::ThinnerThanResolution { faces },
             ));
         }
     }
     Ok(())
+}
+
+/// Where in the convex polygon `poly` a coincident pair is asked: its centroid, and unless the
+/// two faces are the `same` surface, halfway from there to each corner.
+fn across(poly: &[Point2], same: bool) -> Vec<Point2> {
+    let Some(mid) = crate::faceface::centroid(poly) else {
+        return Vec::new();
+    };
+    let corners = if same { &[][..] } else { poly };
+    let toward = corners
+        .iter()
+        .map(|q| Point2::new(0.5 * (mid.x + q.x), 0.5 * (mid.y + q.y)));
+    core::iter::once(mid).chain(toward).collect()
 }
 
 /// What a point [`thin_at_contacts`] asks stands for.
@@ -192,13 +213,16 @@ fn may_be_tangent(a: &Surface, b: &Surface, zone: f64) -> bool {
 /// are read first for each way the surfaces could lie (which crosses which, normals with or
 /// against each other): where none loses a solid (a union, or a subtraction that keeps the
 /// rest of the wall, `kept` answering so; at a tangent section it never does) the feet are
-/// not taken.
+/// not taken. Surfaces no farther apart than `film` (beyond rounding) have no sliver between
+/// them: the proved distance of the faces from the surfaces they were read as, 0 for faces
+/// compared as they are.
 #[expect(clippy::too_many_arguments, reason = "the build's read-only context")]
 fn lost_sliver(
     ops: Operands<'_>,
     [fa, fb]: [FaceId; 2],
     at: Point3,
     asked: Asked,
+    film: f64,
     rule: &Rule<'_>,
     labels: Labels<'_>,
     kept: &dyn Fn(Membership) -> bool,
@@ -306,7 +330,9 @@ fn lost_sliver(
     let coords = [at.x, at.y, at.z]
         .into_iter()
         .fold(0.0_f64, |m, c| m.max(c.abs()));
-    if s.abs() <= EPS_REL * size + COORD_ROUNDINGS * f64::EPSILON * coords {
+    // What a net was proved within of the surface it was read as says no more than that of
+    // a film beside it, so `film` (0 for surfaces compared as they are) passes too.
+    if s.abs() <= film + EPS_REL * size + COORD_ROUNDINGS * f64::EPSILON * coords {
         return Ok(false);
     }
     Ok(lost(s, na.dot(nb) > 0.0))

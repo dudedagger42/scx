@@ -539,8 +539,9 @@ fn held_setbacks(blend: &Blend, st: &scx_surface::blend::Station) -> [f64; 2] {
 /// built"): the trace is the round of that one radius, so its setbacks match each other at
 /// every station and drift from the size asked away from where the wedge was read. This
 /// replaces `BL17c`'s held setbacks for equal sizes on purpose (row `BL54a`). The rim is
-/// one closed edge, so it is read at its widest wedge, not opposite its seam (row `BL54b`):
-/// the size holds there, and the setbacks grow from it everywhere else.
+/// one closed edge, so it is read at its narrowest wedge, not opposite its seam (pin #25530;
+/// it was read at its widest before, row `BL54b`): the size holds there, and the setbacks
+/// shrink from it everywhere else.
 #[test]
 fn an_equal_chamfer_keeps_its_offsets_where_the_wedge_varies() {
     let (body, rim, _) = tilted_bar();
@@ -573,15 +574,16 @@ fn an_equal_chamfer_keeps_its_offsets_where_the_wedge_varies() {
         least = least.min(a);
         most = most.max(a);
     }
-    // the size holds at the widest wedge and grows where the wedge narrows
-    assert!(least > 1.0 - 1e-9 && most > 1.0, "{least}..{most}");
+    // the size holds at the narrowest wedge and shrinks where the wedge opens
+    assert!(most < 1.0 + 1e-9 && least < 1.0, "{least}..{most}");
     assert!(most - least > 1e-2, "{least}..{most}");
 }
 
 /// Unequal sizes where the wedge varies take fixed offsets that do not fold (row `BL54b`):
 /// on this rim the narrowest wedge's offsets would put the second setback past the edge at
-/// 110 degrees. The rim is one closed edge, so the chamfer is measured at its widest wedge,
-/// wherever its seam lies, and every station keeps both setbacks positive. This replaces
+/// 110 degrees. The rim is one closed edge, so the chamfer is measured at its narrowest
+/// wedge, wherever its seam lies (pin #25530), then moved up to the least wedge at which no
+/// station folds, and every station keeps both setbacks positive. This replaces
 /// `BL17c`'s held setbacks for unequal sizes on purpose; held setbacks themselves are still
 /// checked here on the same supports and spine.
 #[test]

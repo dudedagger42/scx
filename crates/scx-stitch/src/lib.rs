@@ -31,6 +31,7 @@ mod points;
 mod rebase;
 mod report;
 mod single;
+mod sliver;
 mod stitch;
 
 pub use error::{

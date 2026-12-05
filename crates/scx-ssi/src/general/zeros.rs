@@ -487,6 +487,82 @@ fn restrict1(c: &[f64], a: f64, b: f64) -> Vec<f64> {
     p
 }
 
+/// The restriction of `g` to its edge `k` (`s = 0`, `s = 1`, `t = 0`, `t = 1`) and its
+/// quotient off that edge, whose rows run from the edge inward.
+///
+/// With the edge as the first row and `d` the distance from it, `g = g0 + d h` exactly, where
+/// `g0` is the edge's restriction and `h`'s coefficients are `n / (i + 1) (b_{i+1} - b_0)`
+/// (degree `n` across the edge). `None` at degree 0 across it.
+fn quotient(g: &Bounded, k: usize) -> Option<(Vec<f64>, Bounded)> {
+    let turned;
+    let oriented = match k {
+        0 | 1 => g,
+        _ => {
+            turned = transpose(g)?;
+            &turned
+        }
+    };
+    let (n, m) = oriented.f.degrees();
+    if n == 0 {
+        return None;
+    }
+    let rows: Vec<Vec<f64>> = (0..=n).map(|i| row(&oriented.f, i)).collect();
+    let rows: Vec<Vec<f64>> = if k == 1 || k == 3 {
+        rows.into_iter().rev().collect()
+    } else {
+        rows
+    };
+    let first = rows.first()?;
+    let mut h = Vec::with_capacity(n * (m + 1));
+    for (i, r) in rows.iter().skip(1).enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let f = n as f64 / (i + 1) as f64;
+        for (x, y) in r.iter().zip(first) {
+            h.push(f * (x - y));
+        }
+    }
+    let max_h = h.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
+    #[allow(clippy::cast_precision_loss)]
+    let err = up(2.0 * n as f64 * oriented.err + gamma(4) * max_h);
+    let h = Bounded {
+        f: Bernstein2::new(n - 1, m, h).ok()?,
+        err,
+    };
+    Some((first.clone(), h))
+}
+
+/// `g` divided by the distance from its edge `k`, where it is zero along that edge to its
+/// rounding: the edge is one point in space (a pole), and the quotient's zeros are the curves
+/// beside it. The flag says whether the quotient has a zero on the edge, where a curve runs to
+/// the pole. `None` where the quotient is zero along the edge too (`g` touches zero at the
+/// pole): `g` is then read as it is.
+pub(super) fn off_pole(g: &Bounded, k: usize) -> Option<(Bounded, bool)> {
+    let (first, h) = quotient(g, k)?;
+    if first.iter().any(|x| x.abs() > g.err) {
+        return None;
+    }
+    let edge = Bounded {
+        f: Bernstein2::new(0, h.f.degrees().1, row(&h.f, 0)).ok()?,
+        err: h.err,
+    };
+    if edge.f.coefficients().iter().all(|x| x.abs() <= h.err) {
+        return None;
+    }
+    let runs = strict_sign(&edge).is_none();
+    let (n, m) = h.f.degrees();
+    let inward = if k == 1 || k == 3 {
+        let rows = (0..=n).rev().flat_map(|i| row(&h.f, i)).collect();
+        Bounded {
+            f: Bernstein2::new(n, m, rows).ok()?,
+            err: h.err,
+        }
+    } else {
+        h
+    };
+    let quotient = if k < 2 { inward } else { transpose(&inward)? };
+    Some((quotient, runs))
+}
+
 /// The row `i` (fixed first parameter index) of a 2D coefficient array.
 fn row(b: &Bernstein2, i: usize) -> Vec<f64> {
     let (_, dv) = b.degrees();
@@ -1026,43 +1102,13 @@ impl<R: Rules> Cell<'_, R> {
     /// an eighth of the tolerance in space (the surfaces then meet at a small angle along
     /// the rim, or the curve leaves it: refused as before).
     ///
-    /// With the edge as the first row and `d` the distance from it, `g = g0 + d h` exactly,
-    /// where `g0` is the edge's restriction and `h`'s coefficients are
-    /// `n / (i + 1) (b_{i+1} - b_0)` (degree `n` across the edge). A zero at `d` has
+    /// With `g0` the edge's restriction and `h` the quotient off it ([`quotient`]), a zero at
+    /// `d` has
     /// `d |h| <= |g0| + err`, so `d <= (max |g0| + err) / min |h|`. The window a segment's
     /// root is taken at its end within is a quarter of the tolerance; an eighth keeps
     /// every zero on the square's other edges inside it.
     fn rim_span(&self, q: &Square, k: usize) -> Option<RimSpan> {
-        let oriented = match k {
-            0 | 1 => q.g.clone(),
-            _ => transpose(&q.g)?,
-        };
-        let (n, m) = oriented.f.degrees();
-        if n == 0 {
-            return None;
-        }
-        let rows: Vec<Vec<f64>> = (0..=n).map(|i| row(&oriented.f, i)).collect();
-        let rows: Vec<Vec<f64>> = if k == 1 || k == 3 {
-            rows.into_iter().rev().collect()
-        } else {
-            rows
-        };
-        let first = rows.first()?;
-        let mut h = Vec::with_capacity(n * (m + 1));
-        for (i, r) in rows.iter().skip(1).enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let f = n as f64 / (i + 1) as f64;
-            for (x, y) in r.iter().zip(first) {
-                h.push(f * (x - y));
-            }
-        }
-        let max_h = h.iter().fold(0.0_f64, |a, x| a.max(x.abs()));
-        #[allow(clippy::cast_precision_loss)]
-        let err = up(2.0 * n as f64 * oriented.err + gamma(4) * max_h);
-        let h = Bounded {
-            f: Bernstein2::new(n - 1, m, h).ok()?,
-            err,
-        };
+        let (first, h) = quotient(&q.g, k)?;
         let sign = strict_sign(&h)?;
         let r = range(&h);
         let least = if sign > 0 { r.lo } else { -r.hi };
@@ -1073,7 +1119,7 @@ impl<R: Rules> Cell<'_, R> {
         } else {
             (self.j.get(1).copied()?, self.uv.y_length())
         };
-        let strip = (((Ivl::from(g0) + Ivl::from(oriented.err)) / Ivl::from(least))
+        let strip = (((Ivl::from(g0) + Ivl::from(q.g.err)) / Ivl::from(least))
             * Ivl::from(side)
             * Ivl::from(len)
             * Ivl::from(jac))
@@ -2162,7 +2208,7 @@ fn path_bend(n: &NurbsSurface<3>, uv: [Ivl; 2], d: [Ivl; 2], dd: [Ivl; 2]) -> Op
 }
 
 /// How many times [`derivative_bounds`] halves a box whose weights are not proved positive.
-const WEIGHT_SPLITS: u32 = 6;
+pub(super) const WEIGHT_SPLITS: u32 = 6;
 
 /// [`derivative_bounds`]' norms over `b`, before rounding up, halving `b` across its wider
 /// side (relative to `whole`) where the weights are not proved positive, `depth` times at
@@ -2188,20 +2234,26 @@ fn jet_bounds(
         Err(NurbsSurfaceError::Enclosure(EnclosureCause::WeightsNotPositive { .. }))
             if depth > 0 =>
         {
-            let [u, v] = b;
-            let rel = |x: Ivl, w: Ivl| (x.hi - x.lo) / (w.hi - w.lo).max(f64::MIN_POSITIVE);
-            let halves = if rel(u, whole[0]) >= rel(v, whole[1]) {
-                let m = u.mid();
-                [[Ivl::new(u.lo, m), v], [Ivl::new(m, u.hi), v]]
-            } else {
-                let m = v.mid();
-                [[u, Ivl::new(v.lo, m)], [u, Ivl::new(m, v.hi)]]
-            };
+            let halves = weight_halves(b, whole);
             let ([au, av], ad) = jet_bounds(n, halves[0], whole, depth - 1)?;
             let ([bu, bv], bd) = jet_bounds(n, halves[1], whole, depth - 1)?;
             Some(([au.max(bu), av.max(bv)], ad.max(bd)))
         }
         Err(_) => None,
+    }
+}
+
+/// `b` halved across its wider side, relative to `whole`: the split of a box whose weights
+/// the enclosure cannot prove positive.
+pub(super) fn weight_halves(b: [Ivl; 2], whole: [Ivl; 2]) -> [[Ivl; 2]; 2] {
+    let [u, v] = b;
+    let rel = |x: Ivl, w: Ivl| (x.hi - x.lo) / (w.hi - w.lo).max(f64::MIN_POSITIVE);
+    if rel(u, whole[0]) >= rel(v, whole[1]) {
+        let m = u.mid();
+        [[Ivl::new(u.lo, m), v], [Ivl::new(m, u.hi), v]]
+    } else {
+        let m = v.mid();
+        [[u, Ivl::new(v.lo, m)], [u, Ivl::new(m, v.hi)]]
     }
 }
 

@@ -33,6 +33,7 @@ mod block;
 mod cavity;
 mod cone;
 mod cylinder;
+mod editable;
 mod error;
 mod extrude;
 mod face;
@@ -60,6 +61,7 @@ mod sweep;
 mod sweep_general;
 mod sweep_revolved;
 mod sweep_screw;
+mod sweep_selected;
 mod sweep_solid;
 mod sweep_turn;
 mod torus;
@@ -69,23 +71,24 @@ pub use block::{BlockFaces, block};
 pub use cavity::{CavityFaces, CavityFault, block_with_cavity};
 pub use cone::{ConeFaces, cone};
 pub use cylinder::{CylinderFaces, cylinder};
+pub use editable::{Editable, EditableError, EditableUnsupported, editable_sheet};
 pub use error::{Defect, Dimension, MakeError, Refusal, Unsupported};
 pub use extrude::{ExtrudeFaces, Span, extrude};
 pub use face::{Bound, face};
 pub use face_nurbs::nurbs_sheet;
 pub use frames::{
     Corner, FrameError, G1_TANGENTS, MAX_PIECES, MAX_TURNS, Path, Piece, PieceFault, Rotation,
-    Station, Stop, frames,
+    Station, Stop, corner_turn, frames, is_smooth_joint, smooth_within,
 };
 pub use nurbs_solid::{NurbsSolidFaces, NurbsSolidFault, nurbs_solid};
 pub use patch::{
     AcrossFace, CORNER_TOLERANCE, CoonsCurve, CoonsData, CoonsFaces, Corners, CurvatureJump,
     CurvedFaces, G1_ANGLE, GordonFaces, GordonFit, HeldGordonFaces, HeldLoftFaces, InnerJoin,
-    LoftCurvesFaces, MAX_CURVES, MAX_SIDES, MIN_CURVES, MIN_SIDES, NSidedFaces, Neighbour,
-    OuterJoin, PatchError, PatchRefusal, PatchSide, PatchUnsupported, TWIST_TOLERANCE, Tangency,
-    TangentFaces, chain_side, coons, coons_bicubic, coons_chamfer, cross_derivative,
-    fit_cross_ends, gordon, gordon_across, loft_curves, loft_curves_across, n_sided,
-    n_sided_curvature, n_sided_tangent,
+    LoftCurvesFaces, MAX_CURVES, MAX_SIDES, MAX_STRENGTH, MIN_CURVES, MIN_SIDES, MIN_STRENGTH,
+    NSidedFaces, Neighbour, OuterJoin, PatchError, PatchRefusal, PatchSide, PatchUnsupported,
+    TWIST_TOLERANCE, Tangency, TangentFaces, chain_side, coons, coons_bicubic, coons_chamfer,
+    cross_derivative, fit_cross_ends, gordon, gordon_across, loft_curves, loft_curves_across,
+    n_sided, n_sided_curvature, n_sided_tangent,
 };
 pub use polyhedron::{PolyhedronFaces, PolyhedronFault, polyhedron};
 pub use prism::{PrismFaces, prism};
@@ -107,9 +110,11 @@ pub use spline_body::{
 };
 pub use sweep::{
     LawFault, MAX_SKIN_STATIONS, MIN_SKIN_STATIONS, Needed, Orientation, PathFrame, Placement,
-    Rail, RailFault, RailFit, Rails, Shape, SweepFaces, fractions, placement_at, placements, sweep,
+    Rail, RailFault, RailFit, RailGuide, Rails, Shape, SweepFaces, fractions, placement_at,
+    placement_at_corner, placements, profile_reach, sweep, sweep_path,
 };
 pub use sweep_general::{Steady, sweep_solid_pieces};
+pub use sweep_selected::{Selection, sweep_selected};
 pub use sweep_solid::{
     Motion, Route, SweepSolidError, SweepSolidRefusal, SweepSolidUnsupported, Swept, sweep_solid,
 };

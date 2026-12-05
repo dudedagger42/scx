@@ -19,9 +19,10 @@
 //! **The result contract.** Operations do not run it (04, 27 Nov); this test applies
 //! `scx_check::contract` to every solid scx builds.
 //!
-//! **Refusals.** Walls that meet below the end are refused at their exact height with the
-//! point; angles at or past 90 degrees are refused; the solid just below the meeting height
-//! builds with its closed-form volume (`t_taper_refusals`).
+//! **Events.** Walls that meet below the end go on in stages (research 88, make-primitives
+//! slice 3): the dumbbell past its neck, a chamfer that vanishes, a V notch that splits the
+//! section and a rounded corner that closes before the ridge each build with their closed
+//! form. Angles at or past 90 degrees are refused (`t_taper_refusals`).
 //!
 //! **Findings.** A pin answer that contradicts truth must be covered by a
 //! `pin_defects::taper` entry naming the case and the quantity, with its reason. An entry
@@ -161,6 +162,90 @@ fn dumbbell() -> Vec<Segment> {
         p(4.0, 4.0),
         p(0.0, 4.0),
     ])
+}
+
+/// The dumbbell's volume to `h`: below the neck (closing at 0.5) the region moved in, above
+/// it two 3 x 3 squares closing at their apexes at 2.
+fn dumbbell_volume(h: f64) -> f64 {
+    let below = |h: f64| 34.0 * h - 34.0 * h * h / 2.0 + 4.0 * h * h * h / 3.0;
+    if h <= 0.5 {
+        return below(h);
+    }
+    let s = 3.0 - 2.0 * (h.min(2.0) - 0.5);
+    below(0.5) + 2.0 * (27.0 - s * s * s) / 6.0
+}
+
+/// The 10 x 4 rectangle with a 0.5 chamfer at (10, 4).
+fn chamfered() -> Vec<Segment> {
+    polygon(&[
+        p(0.0, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 3.5),
+        p(9.5, 4.0),
+        p(0.0, 4.0),
+    ])
+}
+
+/// The chamfered rectangle at 45 degrees to its ridge at 2. The chamfer closes at
+/// `d0 = 0.5 sqrt 2 / (2 tan 22.5)`; the section at `d` is `(10 - 2d)(4 - 2d)` less the cut
+/// corner, whose legs shrink linearly to 0 at `d0`. Its area is quadratic on each side of
+/// `d0`, so the prismatoid formula is exact per piece.
+fn chamfered_volume() -> f64 {
+    let d0 = 0.5 * 2f64.sqrt() / (2.0 * tan(22.5));
+    let area = |d: f64| {
+        let c = if d < d0 { 0.5 * (1.0 - d / d0) } else { 0.0 };
+        (10.0 - 2.0 * d) * (4.0 - 2.0 * d) - c * c / 2.0
+    };
+    prismatoid(d0, area) + prismatoid(2.0 - d0, |z| area(d0 + z))
+}
+
+/// A V notch from the top whose tip, 1 above the base, meets it at `d = 1 / (1 + sqrt 10)`.
+fn notched() -> Vec<Segment> {
+    polygon(&[
+        p(0.0, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 4.0),
+        p(6.0, 4.0),
+        p(5.0, 1.0),
+        p(4.0, 4.0),
+        p(0.0, 4.0),
+    ])
+}
+
+/// The V notch to 1. Below the split at `s = 1 / (1 + sqrt 10)` the section's area is
+/// `A0 - P d + K d^2` (`K`, the sum of `cot(a/2)` over the interior angles `a`); above it
+/// two mirror-image quadrilaterals go on, each by the same formula from its own section at
+/// `s`. No other event comes before 1.
+fn notched_volume() -> f64 {
+    let r = 10f64.sqrt();
+    let s = 1.0 / (1.0 + r);
+    let piece = |a: f64, per: f64, k: f64, h: f64| a * h - per * h * h / 2.0 + k * h * h * h / 3.0;
+    let below = piece(37.0, 26.0 + 2.0 * r, 1.0 + 2.0 * (r - 1.0) / 3.0, s);
+    // the left part at s: bottom y = s from x = s to 5, top y = 4 - s from x = s to `xt`
+    let hgt = 4.0 - 2.0 * s;
+    let xt = (12.0 + s - r * s) / 3.0;
+    let area = hgt * ((5.0 - s) + (xt - s)) / 2.0;
+    let per = (5.0 - s) + hgt + (xt - s) + hgt * r / 3.0;
+    below + 2.0 * piece(area, per, 2.0 + 2.0 * r / 3.0, 1.0 - s)
+}
+
+/// The 10 x 4 rectangle with its (10, 4) corner rounded at radius 1: the arc closes at 1,
+/// then the ridge at 2.
+fn rounded() -> Vec<Segment> {
+    vec![
+        Segment::line(p(0.0, 0.0), p(10.0, 0.0)),
+        Segment::line(p(10.0, 0.0), p(10.0, 3.0)),
+        Segment::arc(p(9.0, 3.0), p(10.0, 3.0), p(9.0, 4.0), Sense::Forward),
+        Segment::line(p(9.0, 4.0), p(0.0, 4.0)),
+        Segment::line(p(0.0, 4.0), p(0.0, 0.0)),
+    ]
+}
+
+/// The rectangle's hip roof to 2 less the rounded corner's missing area
+/// `(1 - pi/4)(1 - d)^2` below 1.
+fn rounded_volume() -> f64 {
+    let roof = |h: f64| 40.0 * h - 14.0 * h * h + 4.0 * h * h * h / 3.0;
+    roof(2.0) - (1.0 - PI / 4.0) / 3.0
 }
 
 fn taper_scx(r: &Region, span: [f64; 2], deg: f64, corner: Corner) -> Result<Built, TaperError> {
@@ -501,7 +586,7 @@ fn cases() -> Vec<Case> {
             wants: vec![volume(PI * 4.0 * 2.0 / 3.0), faces(2, Who::Scx)],
             scx: || {
                 let b = build(circle(2.0), vec![], 10.0, 45.0, Corner::Extend)?;
-                if b.faces.end.is_some() {
+                if !b.faces.ends.is_empty() {
                     return Err("an end cap on a solid that closes".into());
                 }
                 Ok(b)
@@ -520,7 +605,7 @@ fn cases() -> Vec<Case> {
             scx: || {
                 let tri = polygon(&[p(0.0, 0.0), p(4.0, 0.0), p(0.0, 3.0)]);
                 let b = build(tri, vec![], 5.0, 45.0, Corner::Extend)?;
-                if b.faces.end.is_some() {
+                if !b.faces.ends.is_empty() {
                     return Err("an end cap on a solid that closes".into());
                 }
                 Ok(b)
@@ -633,6 +718,113 @@ fn cases() -> Vec<Case> {
             ))),
         },
         Case {
+            // Past the neck: two squares go on; the bulbs' sides by the neck are one face
+            // each, so 10 walls, the base and the two ends.
+            name: "dumbbell-past-the-neck",
+            wants: vec![volume(dumbbell_volume(1.2)), faces(13, Who::Scx)],
+            scx: || build(dumbbell(), vec![], 1.2, 45.0, Corner::Extend),
+            pin: Ok(pin_call!(pin_taper(
+                &pin_polygon(&[
+                    [0.0, 0.0],
+                    [4.0, 0.0],
+                    [4.0, 1.5],
+                    [6.0, 1.5],
+                    [6.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 4.0],
+                    [6.0, 4.0],
+                    [6.0, 2.5],
+                    [4.0, 2.5],
+                    [4.0, 4.0],
+                    [0.0, 4.0],
+                ]),
+                1.2,
+                45.0,
+                Pk::Curvature,
+            ))),
+        },
+        Case {
+            // To the squares' apexes: no end cap.
+            name: "dumbbell-to-the-apexes",
+            wants: vec![volume(dumbbell_volume(2.0)), faces(11, Who::Scx)],
+            scx: || build(dumbbell(), vec![], 2.0, 45.0, Corner::Extend),
+            pin: Ok(pin_call!(pin_taper(
+                &pin_polygon(&[
+                    [0.0, 0.0],
+                    [4.0, 0.0],
+                    [4.0, 1.5],
+                    [6.0, 1.5],
+                    [6.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 4.0],
+                    [6.0, 4.0],
+                    [6.0, 2.5],
+                    [4.0, 2.5],
+                    [4.0, 4.0],
+                    [0.0, 4.0],
+                ]),
+                2.0,
+                45.0,
+                Pk::Curvature,
+            ))),
+        },
+        Case {
+            // The chamfer's wall closes at d0, then the hip roof at 2.
+            name: "chamfer-vanishes",
+            wants: vec![volume(chamfered_volume()), faces(6, Who::Scx)],
+            scx: || build(chamfered(), vec![], 2.0, 45.0, Corner::Extend),
+            pin: Ok(pin_call!(pin_taper(
+                &pin_polygon(&[[0.0, 0.0], [10.0, 0.0], [10.0, 3.5], [9.5, 4.0], [0.0, 4.0]]),
+                2.0,
+                45.0,
+                Pk::Curvature,
+            ))),
+        },
+        Case {
+            // The notch's tip meets the base: two parts go on, each with its end cap.
+            name: "v-notch-splits",
+            wants: vec![volume(notched_volume()), faces(10, Who::Scx)],
+            scx: || {
+                let b = build(notched(), vec![], 1.0, 45.0, Corner::Extend)?;
+                if b.faces.ends.len() != 2 {
+                    return Err(format!("{} end caps, not 2", b.faces.ends.len()));
+                }
+                Ok(b)
+            },
+            pin: Ok(pin_call!(pin_taper(
+                &pin_polygon(&[
+                    [0.0, 0.0],
+                    [10.0, 0.0],
+                    [10.0, 4.0],
+                    [6.0, 4.0],
+                    [5.0, 1.0],
+                    [4.0, 4.0],
+                    [0.0, 4.0],
+                ]),
+                1.0,
+                45.0,
+                Pk::Curvature,
+            ))),
+        },
+        Case {
+            // Two events in one span: the arc closes at 1, the ridge at 2.
+            name: "rounded-corner-two-events",
+            wants: vec![volume(rounded_volume()), faces(6, Who::Scx)],
+            scx: || build(rounded(), vec![], 2.0, 45.0, Corner::Extend),
+            pin: Ok(pin_call!(pin_taper(
+                &[
+                    Pc::Line([0.0, 0.0], [10.0, 0.0]),
+                    Pc::Line([10.0, 0.0], [10.0, 3.0]),
+                    Pc::Arc([9.0, 3.0], 1.0, 0.0, FRAC_PI_2),
+                    Pc::Line([9.0, 4.0], [0.0, 4.0]),
+                    Pc::Line([0.0, 4.0], [0.0, 0.0]),
+                ],
+                2.0,
+                45.0,
+                Pk::Curvature,
+            ))),
+        },
+        Case {
             // A descending span (3 down to -1) is the same solid as an ascending one.
             name: "frustum-square-descending-span",
             wants: vec![
@@ -695,11 +887,18 @@ fn judge_scx(c: &Case) -> Vec<String> {
             None => f.push(format!("{}: scx gives no answer", w.what)),
         }
     }
-    // faces by construction: the walls TaperFaces names, plus the caps
-    let named = a.faces.walls.iter().map(Vec::len).sum::<usize>()
-        + a.faces.corners.len()
-        + 1
-        + usize::from(a.faces.end.is_some());
+    // faces by construction: the walls TaperFaces names, plus the caps; a wall that goes on
+    // past an event is one face for several profile pieces, so the faces are counted once
+    let named = a
+        .faces
+        .walls
+        .iter()
+        .flatten()
+        .chain(a.faces.corners.iter().map(|(_, f)| f))
+        .chain(core::iter::once(&a.faces.start))
+        .chain(&a.faces.ends)
+        .collect::<BTreeSet<_>>()
+        .len();
     if named != a.body.faces().len() {
         f.push(format!(
             "faces by construction: {named} named, {} in the body",
@@ -843,23 +1042,9 @@ fn t_taper() {
     );
 }
 
-/// The refusals, by name and at their exact place.
+/// The refusals, by name.
 #[test]
 fn t_taper_refusals() {
-    // the dumbbell's neck closes at 0.5
-    let e = taper_scx(
-        &region(dumbbell(), vec![]),
-        [0.0, 2.0],
-        45.0,
-        Corner::Extend,
-    )
-    .map(|_| ())
-    .expect_err("walls that meet below the end are refused");
-    let TaperError::Refused(TaperRefusal::WallsMeet { at, point, .. }) = e else {
-        panic!("{e:?}");
-    };
-    assert!((at.mm() - 0.5).abs() < 1e-12, "{at:?}");
-    assert!((point.z - 0.5).abs() < 1e-12, "{point:?}");
     // angles at or past a quarter turn, and NaN
     for a in [FRAC_PI_2, -FRAC_PI_2, 2.0, f64::NAN] {
         let e = extrude(

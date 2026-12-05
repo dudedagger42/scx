@@ -128,9 +128,48 @@ fn fold_past_the_radius_of_curvature_is_refused() {
     let e = offset(&s, -2.0).unwrap_err();
     assert!(matches!(e, RevolvedError::Fold { .. }), "{e:?}");
     assert_eq!(e.kind(), ErrorKind::Refused);
-    // A sphere shrunk past its centre folds everywhere.
+    // A sphere shrunk past its centre folds everywhere: a collapse, its radius 2 at most.
     let e = offset(&revolution(&half_ellipse(2.0, 2.0)), -3.0).unwrap_err();
-    assert!(matches!(e, RevolvedError::Fold { .. }), "{e:?}");
+    let RevolvedError::Collapses { radius } = e else {
+        panic!("{e:?}");
+    };
+    assert!((2.0 - 1e-9..3.0).contains(&radius), "{radius}");
+    assert_eq!(e.kind(), ErrorKind::Refused);
+}
+
+/// The pin's WR-567 (`SurfOfRevolution` `OffsetCollapses`) against the closed form: a
+/// sphere's meridian has radius of curvature `r` everywhere, so its offset by `d` collapses
+/// everywhere exactly when `|d| + tol >= r` inward; an oblate spheroid's meridian (semi-axes
+/// 6 and 3) has radii of curvature from `c^2 / a = 1.5` at the rim to `a^2 / c = 12` at the
+/// poles, so it collapses everywhere only past 12, and a fold short of that is no collapse.
+#[test]
+fn an_offset_past_every_centre_of_curvature_collapses_everywhere() {
+    let stop = Stop::new();
+    let whole = |s: &Surface, d: f64, tol: f64| {
+        let mut budget = Budget::new(1_000_000);
+        collapses_everywhere(s, d, tol, &mut budget, &stop).unwrap()
+    };
+    let ball = revolution(&half_ellipse(2.0, 2.0));
+    for d in [-2.5, -3.0, -40.0] {
+        let r = whole(&ball, d, 1e-7).unwrap();
+        assert!((2.0 - 1e-9..-d).contains(&r), "d {d}: {r}");
+    }
+    // At the radius itself the widening by the tolerance decides it: 1e-1 is proved, while
+    // 1e-7 is within the enclosures' width and stays undecided, so no collapse is claimed.
+    assert!(whole(&ball, -2.0, 1e-1).is_some());
+    assert_eq!(whole(&ball, -2.0, 1e-7), None);
+    for d in [-2.0 + 1e-6, -1.0, 0.0, 1.0, 3.0] {
+        assert_eq!(whole(&ball, d, 1e-7), None, "d {d}");
+    }
+    let oblate = revolution(&half_ellipse(6.0, 3.0));
+    for d in [-2.0, -11.0, 2.0] {
+        assert_eq!(whole(&oblate, d, 1e-7), None, "d {d}");
+    }
+    let r = whole(&oblate, -12.5, 1e-7).unwrap();
+    assert!((12.0 - 1e-9..12.5).contains(&r), "{r}");
+    // A surface that is no revolution has no such collapse.
+    let plane = Surface::Plane(crate::Plane::new(scx_num::frame::Frame::WORLD));
+    assert_eq!(whole(&plane, -1.0, 1e-7), None);
 }
 
 #[test]

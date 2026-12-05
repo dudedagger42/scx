@@ -142,6 +142,16 @@ impl Surface {
         Ok(Some([lo.max(0.0), hi.min(PI)]))
     }
 
+    /// A cone proved to hold the normal ([`Surface::normal`]'s sense) at every point over
+    /// `uv`, at once, without splitting: `(axis, half angle)`, the half angle below a quarter
+    /// turn with its rounding (module docs). `None` where no one cone holds them: the box
+    /// holds a point with no normal (a cone's apex, a horn torus's pole) or normals a quarter
+    /// turn apart. A sphere's pole line has one (the radial cone).
+    #[must_use]
+    pub fn normal_cone_over(&self, uv: Extent2d) -> Option<(Vec3, f64)> {
+        self.piece_cone(uv)
+    }
+
     /// The narrowest cone proved to hold the normal of every point over `r`: `(axis, half
     /// angle)`, the half angle below a quarter turn with its rounding (module docs).
     fn piece_cone(&self, r: Extent2d) -> Option<(Vec3, f64)> {

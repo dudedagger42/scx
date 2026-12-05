@@ -25,6 +25,7 @@
 //! certify `2^-42`), and that
 //! [`predicates::orient3d`] and [`predicates::orient3d_exact`] are new.
 
+pub mod affine_fit;
 pub mod banded;
 pub mod budget;
 pub mod cert;
@@ -48,8 +49,12 @@ pub mod jet;
 pub mod limits;
 pub mod math;
 pub mod matrix;
+pub mod mesh_edit;
+pub mod ordered_solve;
 pub mod periodic_extent1d;
 pub mod predicates;
+pub mod qp;
+pub mod regularized;
 pub mod ring;
 pub mod series;
 pub mod small_matrix;

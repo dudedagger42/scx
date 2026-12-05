@@ -16,8 +16,8 @@
 //! A reading below its tolerance is passed over only where [`certify_image`] proves the
 //! trim's image on the surface clears it over the whole trim: its speed against the mapped
 //! box's tolerance (the pin's #23062), its radius over the trim less its zero-speed end
-//! stretches (the pin's WR-560 bound). A trim the bound does not clear is a
-//! [`Finding::TrimShape`].
+//! stretches (the pin's WR-560 bound), and [`certify_stretch`] each stretch to half the
+//! growth line it stands for. A trim the bound does not clear is a [`Finding::TrimShape`].
 //!
 //! **Zero-speed ends.** At an end whose two control points coincide and whose second
 //! derivative does not vanish, the radius vanishes as `|t - t_end|`; within the stretch
@@ -27,24 +27,29 @@
 //!
 //! **Basis.** Each finding is [`Basis::Sampled`], owed [`Owed::TrimShape`]: the pin finds the
 //! minima of the speed and the radius by its global search; here they are read at
-//! [`SAMPLES`] points inside each span and at each knot from both sides. The stretches are
-//! passed over without the pin's certificate of the image over them
-//! (`stretch_clears_on_surface`) and without its edge condition (that the end is a vertex at
-//! which the edge's faces are tangent). The bound itself is certified.
+//! [`SAMPLES`] points inside each span and at each knot from both sides, and the edge
+//! condition of a stretch (the faces' normals parallel at the vertex, [`tangent_end`]) is
+//! read at that one point. The bounds themselves are certified.
+//!
+//! A stretch counts only at an end that is a vertex of the trim's edge at which the edge's
+//! faces are tangent ([`tangent_end`], the rest of the fork's `sm_IsZeroSpeedTangentEnd`):
+//! elsewhere coincident end control points are a kink, and the reading stands.
 //!
 //! The work charged is one unit per reading; the bound runs only on a trim with a reading
 //! below its tolerance, at most once per test.
 
-use scx_brep::{Brep, UseGeom};
+use scx_brep::{Brep, Use, UseGeom};
 use scx_curve::Curve2;
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::{Basis, Owed};
+use scx_num::consts::PARALLEL_ANGLE_RAD;
 use scx_num::domain::Clamp;
+use scx_num::extent1d::Extent1d;
 use scx_num::fmath::hypot;
 use scx_num::math::EFF_ZERO;
 use scx_num::vector2d::Point2;
 use scx_nurbs::{Approach, NurbsCurve};
-use scx_surface::{ImageBound, Surface, certify_image};
+use scx_surface::{ImageBound, Surface, certify_image, certify_stretch};
 
 use crate::error::CheckError;
 use crate::findings::{Finding, TrimFault};
@@ -230,10 +235,56 @@ struct Fault {
     tol: f64,
 }
 
-/// Tests 11 and 13 on the UV trim `trim` on `surface`.
+/// Whether end `end` (0: the start, 1: the end) of the NURBS trim `trim` of the use `u`
+/// (over the edge's `interval`) is a zero-speed tangent end as far as its edge goes (the
+/// edge half of the fork's `sm_IsZeroSpeedTangentEnd`, WR-668; the curve half is
+/// [`stretch`]): the trim's end is the edge's end, and the faces of the edge's uses are
+/// tangent there ([`faces_tangent`]).
+fn tangent_end(u: Use<'_>, trim: &NurbsCurve<2>, interval: Extent1d, end: usize) -> bool {
+    let dom = trim.domain();
+    let near = EFF_ZERO * (1.0 + (dom.max() - dom.min()));
+    let (param, edge_end) = if end == 0 {
+        (dom.min(), interval.min())
+    } else {
+        (dom.max(), interval.max())
+    };
+    (edge_end - param).abs() <= near && faces_tangent(u, edge_end)
+}
+
+/// Whether the faces of the uses of `u`'s edge are tangent at the edge's parameter `t`
+/// (the face loop of the fork's `sm_IsZeroSpeedTangentEnd`): each face's normal at its
+/// use's pcurve point there (taken from below, as the pin) parallel to the first one's
+/// within [`PARALLEL_ANGLE_RAD`] (the pin's `SM_CONTINUITY_ANGLE`), and at least two such
+/// faces. A use with no pcurve is passed over; a normal that cannot be read is `false`.
+fn faces_tangent(u: Use<'_>, t: f64) -> bool {
+    let mut first = None;
+    let mut faces = 0usize;
+    for other in u.edge().uses() {
+        let UseGeom::Pcurve { curve, interval } = other.geom() else {
+            continue;
+        };
+        let p = curve.point(t.clamp(interval.min(), interval.max()));
+        let Some(n) = other.face().surface().normal(p, [Approach::Below; 2]) else {
+            return false;
+        };
+        match first {
+            None => first = Some(n),
+            Some(f) if !scx_num::tol::are_parallel(f.into(), n.into(), PARALLEL_ANGLE_RAD) => {
+                return false;
+            }
+            Some(_) => {}
+        }
+        faces += 1;
+    }
+    faces >= 2
+}
+
+/// Tests 11 and 13 on the UV trim `trim` on `surface`; `tangent(end)` says whether its end
+/// `end` may have a zero-speed stretch ([`tangent_end`]), asked only of an end that has one.
 fn faults(
     trim: &NurbsCurve<2>,
     surface: &Surface,
+    tangent: impl Fn(usize) -> bool,
     budget: &mut Budget,
 ) -> Result<Vec<Fault>, CheckError> {
     let dom = trim.domain();
@@ -291,14 +342,21 @@ fn faults(
         }
     }
     if let Some(rt) = radius_tol.filter(|_| !sharp.is_empty()) {
-        let s = [stretch(trim, l, 0, rt), stretch(trim, l, 1, rt)];
+        let s = [0, 1].map(|end| {
+            let s = stretch(trim, l, end, rt);
+            if s > 0.0 && tangent(end) { s } else { 0.0 }
+        });
         let others = sharp
             .into_iter()
             .filter(|&(t, _)| t - lo > s[0] && hi - t > s[1]);
         if let Some(worst) = least(others) {
+            // The stretches: on the surface, at least half the growth line they stand for.
             let clears = l.is_some()
                 && certify_image(trim, surface, lo + s[0], hi - s[1], ImageBound::Radius(rt))
-                    .is_ok();
+                    .is_ok()
+                && s.iter().enumerate().all(|(end, &len)| {
+                    len <= 0.0 || certify_stretch(trim, surface, end, len, rt).is_ok()
+                });
             if !clears {
                 out.push(finding(TrimFault::Sharp, worst, rt));
             }
@@ -320,26 +378,29 @@ pub(crate) fn run(
             for u in lp.uses() {
                 let UseGeom::Pcurve {
                     curve: Curve2::Nurbs(trim),
-                    ..
+                    interval,
                 } = u.geom()
                 else {
                     continue;
                 };
                 stop.check().map_err(|_| CheckError::Cancelled)?;
                 let edge = u.edge().id();
-                out.extend(faults(trim, surface, budget)?.into_iter().map(|f| {
-                    Finding::TrimShape {
-                        face: face.id(),
-                        edge,
-                        fault: f.kind,
-                        at: f.at,
-                        value: f.value,
-                        tol: f.tol,
-                        basis: Basis::Sampled {
-                            owed: Owed::TrimShape,
-                        },
-                    }
-                }));
+                let tangent = |end| tangent_end(u, trim, *interval, end);
+                out.extend(
+                    faults(trim, surface, tangent, budget)?
+                        .into_iter()
+                        .map(|f| Finding::TrimShape {
+                            face: face.id(),
+                            edge,
+                            fault: f.kind,
+                            at: f.at,
+                            value: f.value,
+                            tol: f.tol,
+                            basis: Basis::Sampled {
+                                owed: Owed::TrimShape,
+                            },
+                        }),
+                );
             }
         }
     }

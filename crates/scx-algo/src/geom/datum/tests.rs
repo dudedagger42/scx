@@ -1,0 +1,630 @@
+// Written for solidcorex. Apache-2.0.
+//! Tests of the free constructions, ported from the pin's `geom/datum/tests.rs`: each closed
+//! form is a plane, line or point worked out by hand, and each refusal is its typed
+//! [`DatumError`].
+
+use super::*;
+use scx_num::fmath;
+use scx_num::tol::MODEL_SIZE_ESTIMATE;
+
+fn v(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+fn p(x: f64, y: f64, z: f64) -> Point3 {
+    Point3::new(x, y, z)
+}
+
+const X: Vec3 = Vec3::X;
+const Y: Vec3 = Vec3::Y;
+const Z: Vec3 = Vec3::Z;
+const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
+
+/// Asserts each component of `actual` is within `eps` of `expected`.
+fn assert_close(actual: Vec3, expected: Vec3, eps: f64) {
+    for (a, e) in actual.to_array().into_iter().zip(expected.to_array()) {
+        assert!(
+            (a - e).abs() <= eps,
+            "{actual:?} is not {expected:?} within {eps:e}"
+        );
+    }
+}
+
+fn assert_at(actual: Point3, expected: Point3, eps: f64) {
+    assert_close(actual.to_vec(), expected.to_vec(), eps);
+}
+
+/// Asserts a construction refused with `want`.
+fn assert_refuses<T: fmt::Debug>(result: Result<T>, want: DatumError) {
+    let err = result.expect_err("the construction should refuse");
+    assert_eq!(err, want);
+}
+
+fn tol() -> Tolerances {
+    Tolerances::of_model(Resolution::DEFAULT, Length::from_mm(MODEL_SIZE_ESTIMATE))
+}
+
+fn tight() -> Tolerances {
+    Tolerances {
+        linear: Length::from_mm(1e-9),
+        reach: Length::from_mm(1e4),
+    }
+}
+
+fn plane_xy() -> Frame {
+    plane_from_axes(ORIGIN, X, Y).expect("the XY plane")
+}
+
+#[test]
+fn two_slanted_planes_meet_in_their_line() {
+    let tol = tol();
+    let a = plane_from_normal(p(10.0, 0.0, 0.0), v(1.0, 1.0, 0.0)).expect("x+y=10");
+    let b = plane_from_normal(p(0.0, 0.0, 6.0), v(0.0, 1.0, 1.0)).expect("y+z=6");
+    let l = planes_meet(&a, &b, &tol).expect("two slanted planes meet");
+    let s = 3f64.sqrt();
+    assert_close(*l.direction, v(1.0 / s, -1.0 / s, 1.0 / s), 1e-15);
+    let on_line = off_line(l.origin, *l.direction, p(10.0, 0.0, 6.0)).expect("a distance");
+    assert!(on_line < 1e-12, "(10,0,6) is {on_line:e} off the line");
+    assert!(a.z().dot(l.origin - a.origin()).abs() < 1e-12);
+    assert!(b.z().dot(l.origin - b.origin()).abs() < 1e-12);
+}
+
+#[test]
+fn parallel_planes_refuse() {
+    let tol = tol();
+    let z20 = plane_from_normal(p(0.0, 0.0, 20.0), Z).expect("z=20");
+    assert_refuses(
+        planes_meet(&plane_xy(), &z20, &tol),
+        DatumError::ParallelPlanes,
+    );
+}
+
+#[test]
+fn planes_a_little_apart_still_meet() {
+    let tol = tol();
+    let xy = plane_xy();
+    // The plane through the origin with its normal turned 0.4 degrees about X.
+    let turn = 0.4f64.to_radians();
+    let tilted =
+        plane_from_normal(ORIGIN, v(0.0, -fmath::sin(turn), fmath::cos(turn))).expect("tilted");
+    let l = planes_meet(&xy, &tilted, &tol).expect("0.4 degrees apart still meet");
+    assert_close(*l.direction, v(1.0, 0.0, 0.0), 1e-15);
+    assert!(l.origin.z.abs() < 1e-12);
+    // A turn of 1e-8 rad moves a point 50 mm away by 5e-7 mm, inside the linear tolerance.
+    let sliver = plane_from_normal(ORIGIN, v(0.0, -1e-8, 1.0)).expect("sliver");
+    assert_refuses(planes_meet(&xy, &sliver, &tol), DatumError::ParallelPlanes);
+}
+
+#[test]
+fn extent_reads_the_box_and_the_reach() {
+    let tol = tol();
+    let box_extent = extent(&[ORIGIN, p(3.0, 4.0, 0.0)], &tol);
+    assert!((box_extent - (5.0 + tol.reach.mm())).abs() < 1e-12);
+    let none = extent(&[], &tol);
+    assert!((none - (tol.linear.mm() + tol.reach.mm())).abs() < 1e-12);
+}
+
+#[test]
+fn three_slanted_planes_meet_at_6_4_2() {
+    let tol = tol();
+    let a = plane_from_normal(p(10.0, 0.0, 0.0), v(1.0, 1.0, 0.0)).expect("x+y=10");
+    let b = plane_from_normal(p(0.0, 0.0, 6.0), v(0.0, 1.0, 1.0)).expect("y+z=6");
+    let c = plane_from_normal(p(8.0, 0.0, 0.0), v(1.0, 0.0, 1.0)).expect("x+z=8");
+    let q = three_planes(&a, &b, &c, &tol).expect("three slanted planes meet");
+    assert_at(q, p(6.0, 4.0, 2.0), 1e-12);
+}
+
+#[test]
+fn three_planes_through_one_line_refuse() {
+    let tol = tol();
+    let xz = plane_from_normal(ORIGIN, Y).expect("XZ");
+    let yz = plane_from_normal(ORIGIN, X).expect("YZ");
+    let diag = plane_from_normal(ORIGIN, v(1.0, -1.0, 0.0)).expect("x=y");
+    assert_refuses(
+        three_planes(&xz, &yz, &diag, &tol),
+        DatumError::ParallelLines,
+    );
+}
+
+#[test]
+fn three_planes_two_parallel_refuse() {
+    let tol = tol();
+    let z5 = plane_from_normal(p(0.0, 0.0, 5.0), Z).expect("z=5");
+    let yz = plane_from_normal(ORIGIN, X).expect("YZ");
+    assert_refuses(
+        three_planes(&plane_xy(), &z5, &yz, &tol),
+        DatumError::ParallelPlanes,
+    );
+}
+
+#[test]
+fn a_line_meets_a_plane() {
+    let tol = tol();
+    let axis = Line::new(ORIGIN, Z).expect("Z axis");
+    let z7 = plane_from_normal(p(0.0, 0.0, 7.0), Z).expect("z=7");
+    let q = line_meets_plane(&axis, &z7, &tol).expect("the axis meets z=7");
+    assert_at(q, p(0.0, 0.0, 7.0), 1e-12);
+}
+
+#[test]
+fn a_line_parallel_to_a_plane_refuses() {
+    let tol = tol();
+    let x_axis = Line::new(ORIGIN, X).expect("X axis");
+    let y10 = plane_from_normal(p(0.0, 10.0, 0.0), Y).expect("y=10");
+    assert_refuses(
+        line_meets_plane(&x_axis, &y10, &tol),
+        DatumError::LineParallelToPlane,
+    );
+}
+
+#[test]
+fn skew_lines_give_their_midpoint_and_gap() {
+    let tol = tol();
+    let x_axis = Line::new(ORIGIN, X).expect("X axis");
+    let y_line = Line::new(p(0.0, 5.0, 3.0), Y).expect("the Y line");
+    let (mid, gap) = lines_closest(&x_axis, &y_line, &tol).expect("skew lines");
+    assert_at(mid, p(0.0, 0.0, 1.5), 1e-12);
+    assert!((gap - 3.0).abs() < 1e-12);
+}
+
+#[test]
+fn parallel_lines_refuse() {
+    let tol = tol();
+    let a = Line::new(ORIGIN, X).expect("X axis");
+    let b = Line::new(p(0.0, 30.0, 0.0), X).expect("X line at y=30");
+    assert_refuses(lines_closest(&a, &b, &tol), DatumError::ParallelLines);
+}
+
+#[test]
+fn skew_edges_span_no_plane() {
+    let tol = tol();
+    let along_x = Line::new(ORIGIN, X).expect("along X");
+    let along_y = Line::new(p(40.0, 0.0, 20.0), Y).expect("along Y");
+    assert_refuses(
+        plane_through_lines(&along_x, &along_y, &tol),
+        DatumError::NotCoplanar,
+    );
+}
+
+#[test]
+fn two_edges_through_a_corner_give_their_plane() {
+    let tol = tol();
+    let along_x = Line::new(ORIGIN, X).expect("along X");
+    let along_y = Line::new(ORIGIN, Y).expect("along Y");
+    let q = plane_through_lines(&along_x, &along_y, &tol).expect("two edges through a corner");
+    assert_close(*q.z(), Z, 1e-15);
+    assert_close(*q.x(), X, 1e-15);
+    assert_at(q.origin(), ORIGIN, 1e-12);
+}
+
+/// Parallel edges that are distinct lines span the plane through both (not in the pin's
+/// tests: the branch of `plane_through_lines` for parallel edges).
+#[test]
+fn parallel_edges_span_their_plane_and_one_line_refuses() {
+    let tol = tol();
+    let a = Line::new(ORIGIN, X).expect("along X");
+    let b = Line::new(p(5.0, 3.0, 0.0), X).expect("along X at y=3");
+    let q = plane_through_lines(&a, &b, &tol).expect("parallel distinct edges");
+    assert_close(*q.z(), Z, 1e-15);
+    assert_close(*q.x(), X, 1e-15);
+    let same = Line::new(p(9.0, 0.0, 0.0), -X).expect("the X axis again");
+    assert_refuses(
+        plane_through_lines(&a, &same, &tol),
+        DatumError::CollinearPoints,
+    );
+}
+
+#[test]
+fn three_box_corners_give_their_plane() {
+    let tol = tol();
+    let q = plane_through_points(
+        p(0.0, 0.0, 20.0),
+        p(40.0, 0.0, 20.0),
+        p(40.0, 30.0, 0.0),
+        &tol,
+    )
+    .expect("three box corners");
+    let s = 13f64.sqrt();
+    assert_close(*q.z(), v(0.0, 2.0 / s, 3.0 / s), 1e-15);
+    assert_close(*q.x(), X, 1e-15);
+    assert_at(q.origin(), p(0.0, 0.0, 20.0), 1e-12);
+    assert!(q.z().dot(p(0.0, 30.0, 0.0) - q.origin()).abs() < 1e-12);
+}
+
+#[test]
+fn collinear_points_refuse() {
+    let tol = tol();
+    let a = p(0.0, 0.0, 0.0);
+    let b = p(10.0, 10.0, 10.0);
+    let c = p(20.0, 20.0, 20.0);
+    assert_refuses(
+        plane_through_points(a, b, c, &tol),
+        DatumError::CollinearPoints,
+    );
+}
+
+#[test]
+fn coincident_points_refuse() {
+    let tol = tol();
+    let a = p(1.0, 2.0, 3.0);
+    let c = p(4.0, 5.0, 6.0);
+    assert_refuses(
+        plane_through_points(a, a, c, &tol),
+        DatumError::CoincidentPoints,
+    );
+    assert_refuses(
+        line_through_points(a, a, &tol),
+        DatumError::CoincidentPoints,
+    );
+    let l = line_through_points(a, c, &tol).expect("two points apart");
+    assert_close(*l.direction, v(1.0, 1.0, 1.0) / 3f64.sqrt(), 1e-15);
+}
+
+#[test]
+fn a_point_on_the_axis_refuses() {
+    let tol = tol();
+    let z_axis = Line::new(ORIGIN, Z).expect("Z axis");
+    assert_refuses(
+        plane_through_line_and_point(&z_axis, p(0.0, 0.0, 50.0), &tol),
+        DatumError::PointOnAxis,
+    );
+    let q = plane_through_line_and_point(&z_axis, p(5.0, 0.0, 0.0), &tol).expect("off the axis");
+    assert_close(*q.z(), Y, 1e-15);
+}
+
+#[test]
+fn the_midplane_of_a_plane_with_itself_is_the_plane() {
+    let tol = tol();
+    let xy = plane_xy();
+    let m = midplane(&xy, &xy, &tol).expect("a plane with itself");
+    assert_at(m.origin(), ORIGIN, 1e-12);
+    assert_close(*m.z(), Z, 1e-15);
+    assert_close(*m.x(), X, 1e-15);
+}
+
+#[test]
+fn the_midplane_of_parallel_planes_is_half_way() {
+    let tol = tol();
+    let z10 = plane_from_normal(p(0.0, 0.0, 10.0), Z).expect("z=10");
+    let m = midplane(&plane_xy(), &z10, &tol).expect("parallel planes");
+    assert_at(m.origin(), p(0.0, 0.0, 5.0), 1e-12);
+    assert_close(*m.z(), Z, 1e-15);
+    assert_close(*m.x(), X, 1e-15);
+}
+
+#[test]
+fn the_midplane_of_meeting_planes_bisects() {
+    let tol = tol();
+    let xz = plane_from_normal(ORIGIN, Y).expect("XZ");
+    let m = midplane(&plane_xy(), &xz, &tol).expect("meeting planes");
+    let s = 2f64.sqrt();
+    assert_close(*m.z(), v(0.0, -1.0 / s, 1.0 / s), 1e-15);
+    assert!(
+        (m.x().dot(X).abs() - 1.0).abs() < 1e-15,
+        "x is {:?}, not along X",
+        m.x()
+    );
+    assert!(m.z().dot(*m.x()).abs() < 1e-15);
+}
+
+#[test]
+fn a_perpendicular_plane_through_a_diagonal() {
+    let tol = tol();
+    let diagonal = Line::new(ORIGIN, v(1.0, 1.0, 0.0)).expect("the diagonal");
+    let q = plane_perpendicular_through_line(&plane_xy(), &diagonal, &tol).expect("square plane");
+    let s = 2f64.sqrt();
+    assert_close(*q.z(), v(1.0 / s, -1.0 / s, 0.0), 1e-15);
+    assert_close(*q.x(), v(1.0 / s, 1.0 / s, 0.0), 1e-15);
+}
+
+#[test]
+fn a_line_square_to_the_plane_refuses() {
+    let tol = tol();
+    let z_axis = Line::new(ORIGIN, Z).expect("Z axis");
+    assert_refuses(
+        plane_perpendicular_through_line(&plane_xy(), &z_axis, &tol),
+        DatumError::LineSquareToPlane,
+    );
+}
+
+/// The plane square to a line through a point (not in the pin's tests).
+#[test]
+fn a_plane_square_to_a_line() {
+    let l = Line::new(ORIGIN, v(0.0, 3.0, 4.0)).expect("a line");
+    let q = plane_square_to_line(&l, p(1.0, 2.0, 3.0)).expect("square to the line");
+    assert_close(*q.z(), v(0.0, 0.6, 0.8), 1e-15);
+    assert_at(q.origin(), p(1.0, 2.0, 3.0), 0.0);
+    assert!(q.x().dot(*q.z()).abs() < 1e-15);
+}
+
+#[test]
+fn xy_turned_30_degrees_about_x() {
+    let turned = plane_at_angle(
+        &plane_xy(),
+        &Line::new(ORIGIN, X).expect("X"),
+        core::f64::consts::FRAC_PI_6,
+    )
+    .expect("a turn about X");
+    assert_close(*turned.z(), v(0.0, -0.5, 3f64.sqrt() / 2.0), 1e-15);
+}
+
+#[test]
+fn xy_turned_about_its_own_normal_is_xy() {
+    let turned =
+        plane_at_angle(&plane_xy(), &Line::new(ORIGIN, Z).expect("Z"), 0.3).expect("about Z");
+    assert_close(*turned.z(), Z, 1e-15);
+}
+
+#[test]
+fn a_turn_is_about_the_world_axis() {
+    let q = plane_new(ORIGIN, Y, X).expect("normal Y, x X");
+    let turned = plane_at_angle(
+        &q,
+        &Line::new(ORIGIN, Z).expect("Z"),
+        core::f64::consts::FRAC_PI_2,
+    )
+    .expect("a quarter turn about Z");
+    assert_close(*turned.z(), v(-1.0, 0.0, 0.0), 1e-15);
+    assert_close(*turned.x(), Y, 1e-15);
+}
+
+/// The origin turns about the axis line, not about the world origin (not in the pin's
+/// tests).
+#[test]
+fn a_turn_moves_the_origin_about_the_axis_line() {
+    let base = plane_new(p(2.0, 0.0, 0.0), Z, X).expect("z=0 at (2,0,0)");
+    let axis = Line::new(p(1.0, 0.0, 0.0), Z).expect("the line x=1 along Z");
+    let turned = plane_at_angle(&base, &axis, core::f64::consts::FRAC_PI_2).expect("a turn");
+    assert_at(turned.origin(), p(1.0, 1.0, 0.0), 1e-15);
+    assert_refuses(
+        plane_at_angle(&base, &axis, f64::NAN),
+        DatumError::NotFinite,
+    );
+}
+
+#[test]
+fn constructors_make_unit_frames() {
+    let q = plane_new(ORIGIN, v(0.0, 0.0, 2.0), v(3.0, 0.0, 1.0)).expect("a frame");
+    assert_close(*q.z(), Z, 1e-15);
+    assert_close(*q.x(), X, 1e-15);
+    let along = plane_new(ORIGIN, Z, v(0.0, 0.0, 4.0));
+    assert_refuses(along, DatumError::NoDirection);
+    assert_refuses(Line::new(ORIGIN, Vec3::ZERO), DatumError::NoDirection);
+    let from_axes = plane_from_axes(ORIGIN, X, -Z).expect("X and -Z");
+    assert_close(*from_axes.z(), Y, 1e-15);
+    // y is normal × x
+    assert_close(*from_axes.y(), -Z, 1e-15);
+}
+
+#[test]
+fn centroid_of_two_points() {
+    let c = centroid(&[ORIGIN, p(2.0, 4.0, 6.0)]).expect("two points");
+    assert_at(c, p(1.0, 2.0, 3.0), 1e-12);
+    assert_refuses(centroid(&[ORIGIN]), DatumError::TooFewPoints);
+}
+
+#[test]
+fn nearest_point_ties_to_the_lowest_index() {
+    let points = [p(1.0, 0.0, 0.0), p(-1.0, 0.0, 0.0), p(0.0, 5.0, 0.0)];
+    let (index, distance) = nearest_point(&points, ORIGIN).expect("three points");
+    assert_eq!(index, 0);
+    assert!((distance - 1.0).abs() < 1e-15);
+    assert_refuses(nearest_point(&[], ORIGIN), DatumError::NoPoints);
+}
+
+#[test]
+fn a_non_finite_coordinate_is_refused() {
+    let tol = tol();
+    assert_refuses(
+        line_through_points(p(f64::NAN, 0.0, 0.0), p(1.0, 0.0, 0.0), &tol),
+        DatumError::NotFinite,
+    );
+    assert_eq!(DatumError::NotFinite.kind(), ErrorKind::Refused);
+    assert_eq!(
+        DatumError::ArcLengthNotSolved.kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+/// The pin's `error/datum.rs` tests: each datum refusal has its kind. A
+/// reference along the axis and a point behind a cone's apex have no datum (refused); an
+/// arc length that does not solve is a valid input scx cannot certify (unsupported, where the
+/// pin called all three degenerate). Every cause has its own stable name.
+#[test]
+fn each_datum_refusal_reads_back_with_its_kind_and_name() {
+    for e in [
+        DatumError::ReferenceAlongAxis,
+        DatumError::BehindApex,
+        DatumError::ParallelPlanes,
+    ] {
+        assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    }
+    assert_eq!(
+        DatumError::PastEnd { fraction: 1.5 }.kind(),
+        ErrorKind::Refused
+    );
+    assert_eq!(DatumError::NotStraight.kind(), ErrorKind::Refused);
+    let all = [
+        DatumError::ParallelPlanes,
+        DatumError::ParallelLines,
+        DatumError::LineParallelToPlane,
+        DatumError::LineSquareToPlane,
+        DatumError::CoincidentPoints,
+        DatumError::CollinearPoints,
+        DatumError::PointOnAxis,
+        DatumError::NotCoplanar,
+        DatumError::NotStraight,
+        DatumError::NotCircular,
+        DatumError::NoAxis,
+        DatumError::NoCentre,
+        DatumError::NotAnalytic,
+        DatumError::PastEnd { fraction: 2.0 },
+        DatumError::ReferenceAlongAxis,
+        DatumError::BehindApex,
+        DatumError::LengthBelowFloor {
+            asked: 1e-9,
+            floor: 1e-6,
+        },
+        DatumError::LengthNotEnclosed { asked: 1e-9 },
+        DatumError::ArcLengthNotSolved,
+        DatumError::NoDirection,
+        DatumError::NoPoints,
+        DatumError::ChainNotConnected { after: 1 },
+        DatumError::NoPieces,
+        DatumError::NotFinite,
+        DatumError::TooFewPoints,
+    ];
+    let mut names: Vec<&str> = all.iter().map(DatumError::name).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), all.len());
+    assert!(all.iter().all(|e| !e.to_string().is_empty()));
+}
+
+/// Three planes through the origin whose normals pass every tilt decision (no pair parallel,
+/// the third not parallel to the first two's line) while their determinant is 7e-13: below
+/// the kernel's `EFF_ZERO`, which a second decision in `intersect_three_planes` would refuse.
+#[test]
+fn three_planes_with_a_small_determinant_meet_in_the_origin() {
+    let tol = tol();
+    let a = plane_from_normal(ORIGIN, Z).expect("a");
+    let b = plane_from_normal(ORIGIN, v(fmath::sin(1e-6), 0.0, fmath::cos(1e-6))).expect("b");
+    let c = plane_from_normal(ORIGIN, v(1.0, 1e-6, 1.0)).expect("c");
+    let q = three_planes(&a, &b, &c, &tol).expect("the planes meet in a point");
+    assert_at(q, ORIGIN, 1e-12);
+}
+
+/// Tilts whose sine times the extent exceeds the linear tolerance are decided by the
+/// tolerance alone: the kernel's own `EFF_ZERO_SQ` and `1e-12` cuts must not refuse them
+/// again.
+#[test]
+fn planes_meet_where_the_tolerance_says_they_meet() {
+    let tol = tight();
+    let a = plane_xy();
+    let b = plane_from_normal(ORIGIN, v(0.0, -5e-13, 1.0)).expect("b");
+    let l = planes_meet(&a, &b, &tol).expect("a tilt of 5e-13 over 1e4 is past 1e-9");
+    assert_close(*l.direction, X, 1e-12);
+    assert_at(l.origin, ORIGIN, 1e-12);
+}
+
+#[test]
+fn a_line_meets_a_plane_at_a_grazing_angle() {
+    let tol = tight();
+    let plane = plane_from_normal(p(0.0, 0.0, 1.0), Z).expect("z=1");
+    let line = Line::new(ORIGIN, v(1.0, 0.0, 5e-13)).expect("a grazing line");
+    let q = line_meets_plane(&line, &plane, &tol).expect("5e-13 over 1e4 is past 1e-9");
+    assert!((q.z - 1.0).abs() < 1e-9, "{q:?}");
+    assert!((q.x / 2e12 - 1.0).abs() < 1e-9, "{q:?}");
+}
+
+#[test]
+fn a_plane_through_points_closer_than_the_kernels_zero_is_accepted() {
+    let tol = tight();
+    let q = plane_through_points(ORIGIN, p(2e-9, 0.0, 0.0), p(0.0, 2e-9, 0.0), &tol)
+        .expect("points 2e-9 apart are past a tolerance of 1e-9");
+    assert_close(*q.z(), Z, 1e-15);
+    assert_close(*q.x(), X, 1e-15);
+}
+
+/// Two planes 10 apart with normals 1e-3 apart (same side) meet far away; the bisector
+/// between them is the one that tends to the parallel midplane: here at x = 0 it is at
+/// `z = 10 cos / (1 + cos)`, just under 5.
+#[test]
+fn the_midplane_of_nearly_parallel_planes_is_between_them() {
+    let tol = tol();
+    let theta = 1e-3f64;
+    let b = plane_from_normal(
+        p(0.0, 0.0, 10.0),
+        v(fmath::sin(theta), 0.0, fmath::cos(theta)),
+    )
+    .expect("b");
+    let m = midplane(&plane_xy(), &b, &tol).expect("the planes meet far away");
+    let (o, n) = (m.origin(), *m.z());
+    let z = o.z + n.x * o.x / n.z;
+    let want = 10.0 * fmath::cos(theta) / (1.0 + fmath::cos(theta));
+    assert!((z - want).abs() < 1e-7, "{z} is not {want}");
+    assert!(n.z > 0.0 && n.x > 0.0, "{n:?}");
+}
+
+/// Planes whose normals face each other keep SolidCraft's rule: the normal is `na - nb`.
+#[test]
+fn the_midplane_of_facing_planes_is_na_minus_nb() {
+    let tol = tol();
+    let theta = 1e-3f64;
+    let b = plane_from_normal(
+        p(0.0, 0.0, 10.0),
+        v(fmath::sin(theta), 0.0, -fmath::cos(theta)),
+    )
+    .expect("b");
+    let m = midplane(&plane_xy(), &b, &tol).expect("the planes meet far away");
+    let want = *(Z - *b.z()).normalized().expect("a direction");
+    assert_close(*m.z(), want, 1e-15);
+}
+
+#[test]
+fn a_plane_through_a_point_keeps_its_base_frame() {
+    // a tilted base: normal (0, 0.6, 0.8), x along X, origin (1,2,3); through (4,5,6) the
+    // origin moves (p - o) . n = 0.6 * 3 + 0.8 * 3 = 4.2 along the normal, to (1, 4.52, 6.36)
+    let base = plane_new(p(1.0, 2.0, 3.0), v(0.0, 0.6, 0.8), v(1.0, 0.0, 0.0)).expect("base");
+    let q = plane_through_point(&base, p(4.0, 5.0, 6.0)).expect("through a point");
+    // the unitised normal, then the dot, the product and the sum on coordinates up to 6
+    let rounding = scx_num::certified::gamma(12) * 6.0;
+    assert!(
+        (q.origin() - p(1.0, 4.52, 6.36)).length() <= rounding,
+        "{:?}",
+        q.origin()
+    );
+    assert_eq!((q.z(), q.x()), (base.z(), base.x()));
+    assert_refuses(
+        plane_through_point(&base, p(f64::NAN, 0.0, 0.0)),
+        DatumError::NotFinite,
+    );
+}
+
+/// Onto a line (the pin's `math` test): the top plane brought onto a line 30 degrees above it
+/// through (1, 2, 3) along (0, cos 30, sin 30) tilts 30 degrees about X (its x axis stays) and
+/// holds the line; onto a line it lies parallel to it only moves, its axes kept; a line square
+/// to it, or within [`PLANE_ONTO_LINE_SQUARE_SIN`] of square, and numbers not finite are
+/// refused.
+#[test]
+fn a_plane_brought_onto_a_line_tilts_the_least_and_holds_it() {
+    let near = |a: Vec3, b: Vec3| (a - b).length() < 1e-12;
+    let (c, s) = (
+        fmath::cos(30f64.to_radians()),
+        fmath::sin(30f64.to_radians()),
+    );
+    let (at, dir) = (p(1.0, 2.0, 3.0), v(0.0, c, s));
+    let dir_unit = unit_or_no_direction(dir).expect("a direction");
+    let top = Frame::WORLD;
+    let f = plane_onto_line(&top, at, dir_unit).expect("a plane");
+    let n = *f.z();
+    assert!(near(*f.x(), X), "{:?}", f.x());
+    assert!(near(*f.y(), dir), "{:?}", f.y());
+    assert!((n.dot(Z) - c).abs() < 1e-12 && n.dot(dir).abs() < 1e-12);
+    assert!((at - f.origin()).dot(n).abs() < 1e-12);
+    assert!((at + dir * 7.0 - f.origin()).dot(n).abs() < 1e-12);
+
+    let f = plane_onto_line(&top, p(0.0, 3.0, 2.0), unit_or_no_direction(X).expect("x"))
+        .expect("a plane");
+    assert_eq!((*f.x(), *f.y()), (X, Y));
+    assert!(
+        near(f.origin().to_vec(), v(0.0, 0.0, 2.0)),
+        "{:?}",
+        f.origin()
+    );
+
+    let tilt = 1e-8;
+    let steep = v(0.0, tilt, (1.0 - tilt * tilt).sqrt());
+    for d in [Z, -Z, steep] {
+        let d = unit_or_no_direction(d).expect("a direction");
+        assert_refuses(plane_onto_line(&top, at, d), DatumError::LineSquareToPlane);
+    }
+    assert_refuses(
+        plane_onto_line(
+            &top,
+            p(f64::NAN, 0.0, 0.0),
+            unit_or_no_direction(X).expect("x"),
+        ),
+        DatumError::NotFinite,
+    );
+}

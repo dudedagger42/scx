@@ -17,7 +17,7 @@
     dead_code
 )]
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
 use scx_brep::Document;
@@ -872,6 +872,143 @@ fn a_band_round_its_axis_with_no_seam_edge_is_its_cylinder() {
     }
 }
 
+/// A wall of radius 5 from z 0 to 10 about z with no seam edge, its rims one closed edge
+/// each, and `windows` through it, each by its corners (angle in degrees, unwrapped, and
+/// height), its sides rulings and arcs about z: an open shell of one face (pin
+/// `topology_tests::wall_file`).
+fn wall_with_windows(windows: &[&[(f64, f64)]]) -> Exchange {
+    let (radius, deg) = (5.0, PI / 180.0);
+    let at = |angle: f64, z: f64| {
+        [
+            radius * fmath::cos(angle * deg),
+            radius * fmath::sin(angle * deg),
+            z,
+        ]
+    };
+    let mut w = W::default();
+    let foot = ring_edge(&mut w, [0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+    let top = ring_edge(
+        &mut w,
+        [0.0, 0.0, 10.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        radius,
+    );
+    // Outward: the foot runs +u, the top -u.
+    let (f, t) = (w.oe(foot, true), w.oe(top, false));
+    let mut bounds = vec![w.bound(&[f], true, true), w.bound(&[t], false, true)];
+    for corners in windows {
+        let vs: Vec<u64> = corners.iter().map(|&(a, z)| w.vertex(at(a, z))).collect();
+        let mut oes = Vec::new();
+        for i in 0..corners.len() {
+            let j = (i + 1) % corners.len();
+            let ((a0, z0), (a1, z1)) = (corners[i], corners[j]);
+            let oe = if a0 == a1 {
+                let e = w.line_edge((vs[i], at(a0, z0)), (vs[j], at(a1, z1)), true);
+                w.oe(e, true)
+            } else {
+                // An arc about z, counter-clockwise from the lower angle.
+                let (lo, hi) = if a0 < a1 { (i, j) } else { (j, i) };
+                let k = w.circle([0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+                let e = w.add(format!("EDGE_CURVE('',#{},#{},#{k},.T.)", vs[lo], vs[hi]));
+                w.oe(e, a0 < a1)
+            };
+            oes.push(oe);
+        }
+        bounds.push(w.bound(&oes, false, true));
+    }
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let surface = w.add(format!("CYLINDRICAL_SURFACE('',#{a},{})", real(radius)));
+    let face = w.face(&bounds, surface, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('windows',(#{open}))"));
+    w.file(&[model])
+}
+
+/// [`wall_with_windows`]'s wall, built as a sheet: its area is the wall's `2 pi r h` less
+/// each window's `r (a1 - a0) (z1 - z0)` (`cut`, each window's angles in degrees and heights).
+#[track_caller]
+fn wall_built(windows: &[&[(f64, f64)]], cut: &[([f64; 2], [f64; 2])]) -> Built {
+    let s = built(&wall_with_windows(windows));
+    assert_eq!(s.kind, SolidOrSheet::Sheet);
+    let holes: f64 = cut
+        .iter()
+        .map(|([a0, a1], [z0, z1])| 5.0 * (a1 - a0) * PI / 180.0 * (z1 - z0))
+        .sum();
+    near(sheet_area(&s), 2.0 * PI * 5.0 * 10.0 - holes);
+    s
+}
+
+/// Pin #25089 (`a_band_whose_windows_together_cover_every_angle_gets_its_seam_through_one`):
+/// two windows overlapping in angle, one from -100 to 100 degrees at z 2 to 4, one from 80 to
+/// 280 at z 6 to 8, so no ruling from rim to rim misses both. The seam runs along a ruling
+/// through one window: from the foot up to it, and on from its top to the rim. The foot, the
+/// top and the window's two arcs are split, and two seam edges are added: 2 + 2 + 6 + 4 + 2
+/// edges and 2 + 2 + 8 + 2 vertices, the pin's counts. Truth: the area less the windows.
+#[test]
+fn a_band_whose_windows_together_cover_every_angle_gets_its_seam_through_one() {
+    let low: &[(f64, f64)] = &[(-100.0, 2.0), (-100.0, 4.0), (100.0, 4.0), (100.0, 2.0)];
+    let high: &[(f64, f64)] = &[(80.0, 6.0), (80.0, 8.0), (280.0, 8.0), (280.0, 6.0)];
+    let s = wall_built(
+        &[low, high],
+        &[([-100.0, 100.0], [2.0, 4.0]), ([80.0, 280.0], [6.0, 8.0])],
+    );
+    assert_eq!(counts(&s), [1, 1, 1, 2 + 2 + 6 + 4 + 2, 2 + 2 + 8 + 2]);
+}
+
+/// Pin #25089 (`a_band_seam_never_crosses_one_window_twice`): a window shaped like a C opening
+/// east, two bars from 210 round to 510 degrees at z 2 to 3 and 6 to 7 joined by its back
+/// from 210 to 240, and a small window from 140 to 220 at z 8 to 9 over the C's gap. A ruling
+/// through both bars would join the C to itself and cut the face in two, so the seam goes
+/// through the C's back or the small window. Truth: the area less the windows.
+#[test]
+fn a_band_seam_never_crosses_one_window_twice() {
+    let c: &[(f64, f64)] = &[
+        (210.0, 2.0),
+        (210.0, 7.0),
+        (510.0, 7.0),
+        (510.0, 6.0),
+        (240.0, 6.0),
+        (240.0, 3.0),
+        (510.0, 3.0),
+        (510.0, 2.0),
+    ];
+    let small: &[(f64, f64)] = &[(140.0, 8.0), (140.0, 9.0), (220.0, 9.0), (220.0, 8.0)];
+    // The C: its two bars and its back.
+    let cut = [
+        ([210.0, 510.0], [2.0, 3.0]),
+        ([210.0, 510.0], [6.0, 7.0]),
+        ([210.0, 240.0], [3.0, 6.0]),
+        ([140.0, 220.0], [8.0, 9.0]),
+    ];
+    let s = wall_built(&[c, small], &cut);
+    assert_eq!(counts(&s)[..3], [1, 1, 1]);
+}
+
+/// Pin #25089 (`a_band_seam_runs_through_two_windows_from_one_to_the_next`): three windows,
+/// each 240 degrees wide and overlapping the next by 120, at z 1 to 2, 4 to 5 and 7 to 8.
+/// Every ruling crosses two of them, so the seam has three edges: foot to the lower window,
+/// window to window, and on to the top. The pin's counts: 2 + 2 + 4 + 4 + 4 + 4 + 3 edges,
+/// 2 + 2 + 12 + 4 vertices. Truth: the area less the windows.
+#[test]
+fn a_band_seam_runs_through_two_windows_from_one_to_the_next() {
+    let w1: &[(f64, f64)] = &[(0.0, 1.0), (0.0, 2.0), (240.0, 2.0), (240.0, 1.0)];
+    let w2: &[(f64, f64)] = &[(120.0, 4.0), (120.0, 5.0), (360.0, 5.0), (360.0, 4.0)];
+    let w3: &[(f64, f64)] = &[(240.0, 7.0), (240.0, 8.0), (480.0, 8.0), (480.0, 7.0)];
+    let s = wall_built(
+        &[w1, w2, w3],
+        &[
+            ([0.0, 240.0], [1.0, 2.0]),
+            ([120.0, 360.0], [4.0, 5.0]),
+            ([240.0, 480.0], [7.0, 8.0]),
+        ],
+    );
+    assert_eq!(
+        counts(&s),
+        [1, 1, 1, 2 + 2 + 4 + 4 + 4 + 4 + 3, 2 + 2 + 12 + 4]
+    );
+}
+
 /// A full circle on one vertex, as an edge.
 fn ring_edge(w: &mut W, c: V, n: V, x: V, r: f64) -> u64 {
     let v = w.vertex([c[0] + r * x[0], c[1] + r * x[1], c[2] + r * x[2]]);
@@ -1397,10 +1534,10 @@ fn ids_in(text: &str) -> Vec<u64> {
 /// A wedge of a cylinder 10 mm in radius and 5 mm high, from -120 to 180 degrees, whose one top
 /// corner is written 8 um off the cylinder and 0.1 um low, under an uncertainty of 0.02 mm. The
 /// gap is inside the uncertainty, but the edge from that corner is a line 8 um skew to every
-/// ruling of the cylinder, so it has no closed-form pcurve there: the build waits by name for
-/// the step-5 pcurve fitter (`PcurveFit`, SP5) and builds nothing, never a pcurve by guess.
+/// ruling of the cylinder, so it has no closed-form pcurve there: its pcurve is fitted, its
+/// certified bound within the uncertainty, as the pin fits it.
 #[test]
-fn a_line_a_hair_skew_to_its_cylinders_ruling_waits_for_the_pcurve_fit() {
+fn a_line_a_hair_skew_to_its_cylinders_ruling_is_fitted() {
     let (r, h): (f64, f64) = (10.0, 5.0);
     let (from, to) = (-2.0 * PI / 3.0, PI);
     let (off, below, past) = (0.008, 1e-4, 1e-4);
@@ -1479,22 +1616,24 @@ fn a_line_a_hair_skew_to_its_cylinders_ruling_waits_for_the_pcurve_fit() {
     ];
     let shell = closed_shell(&mut w, &faces);
     let solid = w.add(format!("MANIFOLD_SOLID_BREP('wedge',#{shell})"));
-    let e = try_built(&w.file_in(&[solid], 2e-2, false)).unwrap_err();
+    let s = try_built(&w.file_in(&[solid], 2e-2, false))
+        .unwrap_or_else(|e| panic!("{e} ({})", e.name()));
+    assert_eq!(s.kind, SolidOrSheet::Solid);
     assert!(
-        matches!(
-            e,
-            BuildError::Pending {
-                waits: Waits::PcurveFit,
-                ..
-            }
-        ),
-        "{e:?}"
+        s.notes.iter().any(|n| matches!(
+            n,
+            Note::Fitted { edge, bound, .. } if *edge == e_q && *bound <= 2e-2
+        )),
+        "{:?}",
+        s.notes
     );
 }
 
 /// A corner written 5 mm off the lines through it, under an uncertainty of 0.1 um, is not
 /// refused for its size: the build raises the vertex's accuracy to the certified gap, which
 /// encloses the 5 mm, records the raise, and notes that it is past the accuracy ratio.
+/// The pin refuses it (`raise_vertex`, 1.5 times the gap past its 1 mm largest tolerance,
+/// an SMLib limit): scx keeps the body, true to its record (more correct).
 #[test]
 fn a_vertex_far_off_its_edges_is_raised_and_noted_not_refused() {
     let off = 5.0;
@@ -1636,30 +1775,257 @@ fn a_full_horn_torus_with_meridian_and_parallel_is_its_closed_form() {
     }
 }
 
-/// Pin #23153 wrote the horn torus as a plain `TOROIDAL_SURFACE` of equal radii too; scx
-/// refuses that surface as self-intersecting by design (`geom_truth`'s horn-or-spindle test)
-/// and reads the horn only from `DEGENERATE_TOROIDAL_SURFACE`, outer part.
-#[test]
-fn a_full_horn_torus_written_as_a_plain_toroidal_surface_is_refused() {
+/// A spike on a disk (the pin's `torus_spike`): the part of a torus whose tube reaches its
+/// axis (major radius `major`, minor radius `minor` no smaller, centre `c`) from the circle a
+/// tube radius below `c` up to the nearest point where the tube meets the axis, its face
+/// bounded by that circle and a `VERTEX_LOOP` there, closed by the disk in the circle. The
+/// torus is a plain `TOROIDAL_SURFACE`, or with `outer` a `DEGENERATE_TOROIDAL_SURFACE` of that
+/// `select_outer`. Built, with no findings.
+fn torus_spike(c: V, major: f64, minor: f64, outer: Option<bool>) -> Built {
+    let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let below = [c[0], c[1], c[2] - minor];
     let mut w = W::default();
-    let f = horn_torus_face(
-        &mut w,
+    let v = w.vertex([c[0] + major, c[1], c[2] - minor]);
+    let k = w.circle(below, z, x, major);
+    let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+    let apex = w.vertex([c[0], c[1], c[2] - (minor * minor - major * major).sqrt()]);
+    let point = w.add(format!("VERTEX_LOOP('',#{apex})"));
+    let point = w.add(format!("FACE_BOUND('',#{point},.T.)"));
+    let a = w.axis(c, z, x);
+    let torus = w.add(torus_entity(a, major, minor, outer));
+    // The torus's normal points out of its tube, into the spike: the face is its other side.
+    let o = w.oe(rim, true);
+    let bound = w.bound(&[o], false, true);
+    let side = w.face(&[point, bound], torus, false);
+    let plane = w.plane(below, z, x);
+    let o = w.oe(rim, false);
+    let bound = w.bound(&[o], false, true);
+    let disk = w.face(&[bound], plane, false);
+    let shell = closed_shell(&mut w, &[side, disk]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('spike',#{shell})"));
+    built(&w.file(&[solid]))
+}
+
+/// The torus entity on the axis placement `a`: plain, or degenerate with `select_outer`.
+fn torus_entity(a: u64, major: f64, minor: f64, outer: Option<bool>) -> String {
+    match outer {
+        Some(outer) => format!(
+            "DEGENERATE_TOROIDAL_SURFACE('',#{a},{},{},{})",
+            real(major),
+            real(minor),
+            if outer { ".T." } else { ".F." }
+        ),
+        None => format!("TOROIDAL_SURFACE('',#{a},{},{})", real(major), real(minor)),
+    }
+}
+
+/// [`torus_spike`] of a horn torus of radius `r`, written plain or (with `degenerate`) as
+/// the `DEGENERATE_TOROIDAL_SURFACE` (outer part) scx writes: its pole at `c`.
+fn horn_torus_spike(c: V, r: f64, degenerate: bool) -> Built {
+    torus_spike(c, r, r, degenerate.then_some(true))
+}
+
+/// Pin `a_horn_torus_face_to_its_pole_has_a_form_that_ends_on_the_pole`: a horn torus face
+/// that reaches its pole, the torus off the origin as far as 1e6, is read as the horn (its
+/// radii equal), its face ending on the pole. The solid has the volume under the tube's
+/// quarter arc, `pi r^3 (5/3 - pi/2)` (truth: the disk's cylinder less the tube's quarter
+/// revolved, Pappus). Both STEP forms of the horn read the same.
+#[test]
+fn a_horn_torus_face_to_its_pole_is_the_spike_under_its_quarter_arc() {
+    let r: f64 = 1.3;
+    let want = PI * r * r * r * (5.0 / 3.0 - 0.5 * PI);
+    for c in [
         [0.0; 3],
-        [0.0, 0.0, 1.0],
-        [1.0, 0.0, 0.0],
-        5.0,
-        0.0,
-        Some(0.0),
-        0.0,
-        false,
-        true,
+        [137.3, 23.7, 17.9],
+        [44.58, -23.18, 17.91],
+        [3.3, 3.3, 3.3],
+        [1e3, 1e3, 1e3],
+        [0.0, 0.0, 1e6],
+    ] {
+        for degenerate in [false, true] {
+            let s = horn_torus_spike(c, r, degenerate);
+            assert_eq!(s.kind, SolidOrSheet::Solid, "{c:?} {degenerate}");
+            assert!(
+                (vol(&s) - want).abs() <= 1e-5 * want,
+                "{c:?} {degenerate}: {} vs {want}",
+                vol(&s)
+            );
+        }
+    }
+}
+
+/// The volume of [`torus_spike`]: the disk's cylinder below the tube, `pi R^2 r`, less the
+/// tube's lower arc from the rim to the apex turned about the axis,
+/// `2 pi int_0^R rho sqrt(r^2 - (R - rho)^2) d rho = 2 pi (R A - B)` with
+/// `A = (R sqrt(r^2 - R^2) + r^2 asin(R / r)) / 2` and `B = (r^3 - (r^2 - R^2)^(3/2)) / 3`.
+fn spike_volume(major: f64, minor: f64) -> f64 {
+    let (big, r) = (major, minor);
+    let root = (r * r - big * big).sqrt();
+    let a = 0.5 * (big * root + r * r * fmath::asin(big / r));
+    let b = (r * r * r - root * root * root) / 3.0;
+    PI * big * big * r - 2.0 * PI * (big * a - b)
+}
+
+/// Pin `a_spindle_torus_a_hair_from_a_horn_ends_its_form_where_its_tube_crosses_the_axis`, and
+/// spindles well past a horn: a torus face whose tube crosses its axis is the apple (the outer
+/// part, its tube arc on the face's side of the axis, PF1067) up to the apex, written plain (the
+/// part by the face's side) or degenerate with `select_outer` true. A hair from a horn
+/// (minor 1e-9 over major) the apex is 5.1e-5 below the centre, not on it. The solid has the
+/// volume [`spike_volume`] (Pappus).
+#[test]
+fn a_spindle_torus_spike_is_its_apple_up_to_the_apex() {
+    let pin = [[0.0; 3], [137.3, 23.7, 17.9], [0.0, 0.0, 1e4]];
+    for (major, minor) in [(1.3, 1.3 + 1e-9), (1.3, 2.0), (0.5, 2.0)] {
+        let want = spike_volume(major, minor);
+        for &c in &pin {
+            for outer in [None, Some(true)] {
+                let s = torus_spike(c, major, minor, outer);
+                assert_eq!(s.kind, SolidOrSheet::Solid, "{c:?} {outer:?}");
+                assert!(
+                    (vol(&s) - want).abs() <= 1e-5 * want,
+                    "{major} {minor} {c:?} {outer:?}: {} vs {want}",
+                    vol(&s)
+                );
+            }
+        }
+    }
+}
+
+/// Half a lemon: the inner part of a spindle torus (centre `c`) from its widest circle, in the
+/// plane of `c`, down to the apex below, closed by the disk in that circle; the torus plain or
+/// degenerate with `select_outer` false. The volume `pi int_0^h (sqrt(r^2 - z^2) - R)^2 dz`,
+/// `h = sqrt(r^2 - R^2)`, is `pi ((r^2 + R^2) h - h^3 / 3 - R (h R + r^2 asin(h / r)))`.
+#[test]
+fn a_face_on_a_spindle_torus_lemon_is_the_lemon() {
+    let (major, minor): (f64, f64) = (0.5, 2.0);
+    let h = (minor * minor - major * major).sqrt();
+    let want = PI
+        * ((minor * minor + major * major) * h
+            - h * h * h / 3.0
+            - major * (h * major + minor * minor * fmath::asin(h / minor)));
+    let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    for c in [[0.0; 3], [137.3, 23.7, 17.9]] {
+        for outer in [None, Some(false)] {
+            let mut w = W::default();
+            let v = w.vertex([c[0] + minor - major, c[1], c[2]]);
+            let k = w.circle(c, z, x, minor - major);
+            let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+            let apex = w.vertex([c[0], c[1], c[2] - h]);
+            let point = w.add(format!("VERTEX_LOOP('',#{apex})"));
+            let point = w.add(format!("FACE_BOUND('',#{point},.T.)"));
+            let a = w.axis(c, z, x);
+            let torus = w.add(torus_entity(a, major, minor, outer));
+            // The torus's normal points into the lemon: the face is its other side.
+            let o = w.oe(rim, false);
+            let bound = w.bound(&[o], false, true);
+            let side = w.face(&[point, bound], torus, false);
+            let plane = w.plane(c, z, x);
+            let o = w.oe(rim, true);
+            let bound = w.bound(&[o], false, true);
+            let disk = w.face(&[bound], plane, true);
+            let shell = closed_shell(&mut w, &[side, disk]);
+            let solid = w.add(format!("MANIFOLD_SOLID_BREP('lemon',#{shell})"));
+            let s = built(&w.file(&[solid]));
+            assert!(
+                (vol(&s) - want).abs() <= 1e-5 * want,
+                "{c:?} {outer:?}: {} vs {want}",
+                vol(&s)
+            );
+        }
+    }
+}
+
+/// The pin's `spindle_torus_band`: a band round a spindle torus (as the round end of a pin),
+/// between its widest circle (its vertex at angle `at`) and the circle 60 degrees down the
+/// tube (its vertex at 0.3 rad), closed by a disk on each, is the apple's band: built, with no
+/// findings, the volume `pi int_0^h (R + sqrt(r^2 - z^2))^2 dz`, `h = r sin(pi / 3)`, which is
+/// `pi ((R^2 + r^2) h - h^3 / 3 + R (h sqrt(r^2 - h^2) + r^2 asin(h / r)))`.
+fn spindle_torus_band(major: f64, minor: f64, at: f64) {
+    let low = -PI / 3.0;
+    let (r_low, z_low) = (major + minor * fmath::cos(low), minor * fmath::sin(low));
+    let mut w = W::default();
+    let ring = |w: &mut W, r: f64, z: f64, at: f64| {
+        let x = [fmath::cos(at), fmath::sin(at), 0.0];
+        let v = w.vertex([r * x[0], r * x[1], z]);
+        let k = w.circle([0.0, 0.0, z], [0.0, 0.0, 1.0], x, r);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let equator = ring(&mut w, major + minor, 0.0, at);
+    let lower = ring(&mut w, r_low, z_low, 0.3);
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(torus_entity(a, major, minor, None));
+    // The band lies below the equator (running -u) and above the lower circle (running +u).
+    let (x, y) = (w.oe(equator, false), w.oe(lower, true));
+    let (bx, by) = (w.bound(&[x], true, true), w.bound(&[y], false, true));
+    let band = w.face(&[bx, by], torus, true);
+    let top = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = w.oe(equator, true);
+    let bx = w.bound(&[x], true, true);
+    let top = w.face(&[bx], top, true);
+    let bottom = w.plane([0.0, 0.0, z_low], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let x = w.oe(lower, false);
+    let bx = w.bound(&[x], true, true);
+    let bottom = w.face(&[bx], bottom, true);
+    let shell = closed_shell(&mut w, &[band, top, bottom]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('pin end',#{shell})"));
+    let s = built(&w.file(&[solid]));
+    let (big, r, h) = (major, minor, -z_low);
+    let want = PI
+        * ((big * big + r * r) * h - h * h * h / 3.0
+            + big * (h * (r * r - h * h).sqrt() + r * r * fmath::asin(h / r)));
+    assert!(
+        (vol(&s) - want).abs() <= 1e-9 * want,
+        "{major} {minor} {at}: {} vs {want}",
+        vol(&s)
     );
-    let shell = closed_shell(&mut w, &[f]);
-    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ring',#{shell})"));
-    let e = try_built(&w.file_in(&[solid], 1e-7, false))
-        .map(|_| ())
-        .unwrap_err();
-    assert_eq!(e.name(), "step_bad_geometry", "{e}");
+}
+
+/// Pin `a_band_round_a_spindle_torus_gets_its_seam_on_a_quarter_line`: the pin end's radii,
+/// both circles' vertices off the quarter lines (at 0.5 and 0.3 rad), so the seam lies on the
+/// form's start line with both circles split there (PF1068); a seam at a vertex left the
+/// widest circle's use across the period's end, where its pcurve fit missed.
+#[test]
+fn a_band_round_a_spindle_torus_is_its_apple_band() {
+    spindle_torus_band(0.84455, 1.905, 0.5);
+}
+
+/// Pin `a_spindle_torus_band_splits_its_circle_just_short_of_a_vertex_near_the_quarter_line`:
+/// a widest circle of radius 100 with its vertex 5e-9 rad round from the quarter line.
+#[test]
+fn a_spindle_torus_band_with_its_vertex_a_hair_off_the_quarter_line_is_its_apple_band() {
+    spindle_torus_band(40.0, 60.0, 5e-9);
+}
+
+/// Pin #23153 wrote the horn torus as a plain `TOROIDAL_SURFACE` of equal radii too; the pin
+/// reads it, its radii equal, as the horn ([`horn_torus_spike`]), and so does scx. Bounded by
+/// its meridian and a parallel, the full horn reads as the degenerate form does (both wait on
+/// the pole split, the ignored full-horn tests): the same surface, not a refusal of its
+/// geometry.
+#[test]
+fn a_full_horn_torus_written_as_a_plain_toroidal_surface_reads_as_the_horn() {
+    let outcome = |degenerate: bool| {
+        let mut w = W::default();
+        let f = horn_torus_face(
+            &mut w,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            5.0,
+            0.0,
+            Some(0.0),
+            0.0,
+            degenerate,
+            true,
+        );
+        let shell = closed_shell(&mut w, &[f]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ring',#{shell})"));
+        try_built(&w.file_in(&[solid], 1e-7, false))
+            .map(|s| vol(&s))
+            .map_err(|e| e.name())
+    };
+    let plain = outcome(false);
+    assert_ne!(plain, Err("step_bad_geometry"));
+    assert_eq!(plain, outcome(true));
 }
 
 /// Pin #23153: a full horn torus bounded by its meridian slit alone, starting at the outer
@@ -1721,7 +2087,6 @@ fn a_full_horn_torus_void_in_a_cube_takes_its_closed_form() {
 /// leaving out both its seams: all of the surface, a closed solid. Truth `2 pi^2 R r^2` and
 /// `4 pi^2 R r`, both face senses.
 #[test]
-#[ignore = "Open #22997: a torus face with no bounds gets no seams, so the body has a face without a loop (face_without_loop)"]
 fn a_ring_torus_with_no_bounds_is_its_closed_form() {
     for same_sense in [true, false] {
         let mut w = W::default();
@@ -1739,7 +2104,6 @@ fn a_ring_torus_with_no_bounds_is_its_closed_form() {
 /// Pin #22997: an unbounded ring torus (R 3, r 1) facing inward, the void of a 10 cube.
 /// Truth `1000 - 6 pi^2`.
 #[test]
-#[ignore = "Open #22997: a torus face with no bounds gets no seams, so the body has a face without a loop (face_without_loop)"]
 fn an_unbounded_inward_ring_torus_is_a_void() {
     let mut w = W::default();
     let none = &mut |_: &mut W, _: f64| Vec::new();
@@ -2026,7 +2390,6 @@ fn two_bound_coil_wire(pitch: f64, spans: usize, scale: f64, z_cut: f64) -> Exch
 /// iso line; where the surface lies off the loops' vertices by more than the uncertainty the
 /// seam still starts at each vertex's foot on the surface.
 #[test]
-#[ignore = "Open #23038: the closed spline surface's trims wait for the pcurve fit (step_waits_pcurve_fit)"]
 fn a_coil_spring_wire_bounded_by_two_closed_edges_and_no_seam_is_its_wire() {
     let mut failed = Vec::new();
     for (pitch, spans, scale, z_cut) in [
@@ -2170,4 +2533,1775 @@ fn a_sphere_face_that_holds_its_frames_pole_reads_as_with_the_pole_outside() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A ball of radius 10 about the origin cut flat at x = 6 (the pin's #25090), the sphere face
+/// bounded by the cut's circle alone, run clockwise about the sphere's outward normal, with no
+/// seam edge, and the flat running it counter-clockwise about its own: its sphere's frame
+/// `frame_z` along `z`, along `x` (where the circle is a latitude and winds) or oblique. With
+/// `closed` the two make the ball less its cap past the cut; the sphere face alone is a sheet.
+fn ball_cut_flat(frame_z: V, closed: bool) -> Exchange {
+    let mut w = W::default();
+    let x = [1.0, 0.0, 0.0];
+    let rr = 8.0;
+    let v = w.vertex([6.0, 0.0, rr]);
+    let k = w.circle([6.0, 0.0, 0.0], x, [0.0, 0.0, 1.0], rr);
+    let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+    let hint = if frame_z == x { [0.0, 0.0, 1.0] } else { x };
+    let a = w.axis([0.0; 3], frame_z, hint);
+    let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},10.)"));
+    let o = w.oe(rim, false);
+    let bx = w.bound(&[o], true, true);
+    let ball = w.face(&[bx], sphere, true);
+    let item = if closed {
+        let plane = w.plane([6.0, 0.0, 0.0], x, [0.0, 0.0, 1.0]);
+        let o = w.oe(rim, true);
+        let bx = w.bound(&[o], true, true);
+        let flat = w.face(&[bx], plane, true);
+        let shell = closed_shell(&mut w, &[ball, flat]);
+        w.add(format!("MANIFOLD_SOLID_BREP('cut',#{shell})"))
+    } else {
+        let shell = w.add(format!("OPEN_SHELL('',(#{ball}))"));
+        w.add(format!("SHELL_BASED_SURFACE_MODEL('cut',(#{shell}))"))
+    };
+    w.file(&[item])
+}
+
+/// The pin's #25090 (`complete_sphere_outside`, `patch_beside`, `plane_settled`): the ball
+/// cut flat is the ball less its cap, in every frame. The flat's loop is proved the right way
+/// round, so the sphere face's clockwise loop bounds the rest of the sphere: its sphere is
+/// seated with the axis into the cap and the face gets its seam to the lower pole. Before, a
+/// frame whose axis the circle does not wind round read the face as the cap turned over, a
+/// solid of the cap alone with no finding. Volume `4/3 pi 1000 - pi 16 (30 - 4) / 3`, area
+/// `4 pi 100 - 2 pi 10 4 + pi 64`.
+#[test]
+fn a_ball_cut_flat_is_the_ball_less_its_cap() {
+    let cap = PI * 16.0 * 26.0 / 3.0;
+    let want_v = 4.0 / 3.0 * PI * 1000.0 - cap;
+    let want_a = 400.0 * PI - 80.0 * PI + 64.0 * PI;
+    for frame_z in [
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        [0.48, 0.6, 0.64],
+        [0.0, -0.6, 0.8],
+    ] {
+        let s = built(&ball_cut_flat(frame_z, true));
+        assert_eq!(s.kind, SolidOrSheet::Solid, "{frame_z:?}");
+        assert!(
+            s.findings.list.is_empty(),
+            "{frame_z:?}: {:?}",
+            s.findings.list
+        );
+        assert!(s.raised.is_empty(), "{frame_z:?}: {:?}", s.raised);
+        assert!(
+            (vol(&s) - want_v).abs() < 1e-6 * want_v,
+            "{frame_z:?}: {}",
+            vol(&s)
+        );
+        assert!(
+            (sheet_area(&s) - want_a).abs() < 1e-6 * want_a,
+            "{frame_z:?}: {}",
+            sheet_area(&s)
+        );
+    }
+}
+
+/// With no face beside it to settle the loop's way round, the sphere face is left as read,
+/// as the pin leaves it: alone as a sheet, its loop not winding round its sphere's axis, it is
+/// the cap (`2 pi 10 4`).
+#[test]
+fn a_ball_cut_flat_with_no_flat_is_left_as_read() {
+    let s = built(&ball_cut_flat([0.0, 0.0, 1.0], false));
+    assert_eq!(s.kind, SolidOrSheet::Sheet);
+    near(sheet_area(&s), 80.0 * PI);
+}
+
+/// The pin's #15046: a ball written as two faces on one sphere sharing one loop, the cap past
+/// x = 6 and the rest round it, each loop as it bounds its own face (the rest's clockwise about
+/// the outward normal). The rest faces the same way on the same sphere, so it is completed
+/// into the sphere less the cap: the whole ball, `4/3 pi 1000` and `4 pi 100`. Before, it read
+/// as the cap turned over.
+#[test]
+fn a_ball_as_a_cap_and_the_rest_round_it_is_the_whole_ball() {
+    for frame_z in [[0.0, 0.0, 1.0], [0.48, 0.6, 0.64]] {
+        let mut w = W::default();
+        let x = [1.0, 0.0, 0.0];
+        let v = w.vertex([6.0, 0.0, 8.0]);
+        let k = w.circle([6.0, 0.0, 0.0], x, [0.0, 0.0, 1.0], 8.0);
+        let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"));
+        let a = w.axis([0.0; 3], frame_z, x);
+        let sphere = w.add(format!("SPHERICAL_SURFACE('',#{a},10.)"));
+        let o = w.oe(rim, false);
+        let bx = w.bound(&[o], true, true);
+        let rest = w.face(&[bx], sphere, true);
+        let o = w.oe(rim, true);
+        let bx = w.bound(&[o], true, true);
+        let cap = w.face(&[bx], sphere, true);
+        let shell = closed_shell(&mut w, &[rest, cap]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+        let s = built(&w.file(&[solid]));
+        assert_eq!(s.kind, SolidOrSheet::Solid, "{frame_z:?}");
+        assert!(
+            s.findings.list.is_empty(),
+            "{frame_z:?}: {:?}",
+            s.findings.list
+        );
+        let (want_v, want_a) = (4.0 / 3.0 * PI * 1000.0, 400.0 * PI);
+        assert!(
+            (vol(&s) - want_v).abs() < 1e-6 * want_v,
+            "{frame_z:?}: {}",
+            vol(&s)
+        );
+        assert!(
+            (sheet_area(&s) - want_a).abs() < 1e-6 * want_a,
+            "{frame_z:?}: {}",
+            sheet_area(&s)
+        );
+    }
+}
+
+/// A ring (major radius 10, tube 2, about `z`) written as two faces on its torus sharing one
+/// loop: the patch `u0 <= u <= u0 + pi/2`, `v0 <= v <= v0 + pi/2` (angles), bounded by two
+/// arcs round the axis and two round the tube, its loop counter-clockwise about the outward
+/// normal, and the rest round it, the same loop run back. With `closed` the two make a solid;
+/// else the rest alone is a sheet.
+fn ring_patch(u0: f64, v0: f64, closed: bool) -> Exchange {
+    use core::f64::consts::FRAC_PI_2;
+    let (big, r) = (10.0, 2.0);
+    let at = |a: f64, b: f64| -> V {
+        let rho = big + r * fmath::cos(b);
+        [rho * fmath::cos(a), rho * fmath::sin(a), r * fmath::sin(b)]
+    };
+    let (u1, v1) = (u0 + FRAC_PI_2, v0 + FRAC_PI_2);
+    let mut w = W::default();
+    let [a, b, c, d] = [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)].map(|p| w.vertex(p));
+    let ring = |w: &mut W, v: f64| {
+        w.circle(
+            [0.0, 0.0, r * fmath::sin(v)],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            big + r * fmath::cos(v),
+        )
+    };
+    let tube = |w: &mut W, u: f64| {
+        let radial = [fmath::cos(u), fmath::sin(u), 0.0];
+        w.circle(
+            [big * fmath::cos(u), big * fmath::sin(u), 0.0],
+            [fmath::sin(u), -fmath::cos(u), 0.0],
+            radial,
+            r,
+        )
+    };
+    let k = ring(&mut w, v0);
+    let e1 = w.add(format!("EDGE_CURVE('',#{a},#{b},#{k},.T.)"));
+    let k = tube(&mut w, u1);
+    let e2 = w.add(format!("EDGE_CURVE('',#{b},#{c},#{k},.T.)"));
+    let k = ring(&mut w, v1);
+    let e3 = w.add(format!("EDGE_CURVE('',#{d},#{c},#{k},.T.)"));
+    let k = tube(&mut w, u0);
+    let e4 = w.add(format!("EDGE_CURVE('',#{a},#{d},#{k},.T.)"));
+    let ax = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{ax},10.,2.)"));
+    let oes = [
+        w.oe(e4, true),
+        w.oe(e3, true),
+        w.oe(e2, false),
+        w.oe(e1, false),
+    ];
+    let bx = w.bound(&oes, true, true);
+    let rest = w.face(&[bx], torus, true);
+    let item = if closed {
+        let oes = [
+            w.oe(e1, true),
+            w.oe(e2, true),
+            w.oe(e3, false),
+            w.oe(e4, false),
+        ];
+        let bx = w.bound(&oes, true, true);
+        let patch = w.face(&[bx], torus, true);
+        let shell = closed_shell(&mut w, &[patch, rest]);
+        w.add(format!("MANIFOLD_SOLID_BREP('ring',#{shell})"))
+    } else {
+        let shell = w.add(format!("OPEN_SHELL('',(#{rest}))"));
+        w.add(format!("SHELL_BASED_SURFACE_MODEL('ring',(#{shell}))"))
+    };
+    w.file(&[item])
+}
+
+/// The pin's #17930 (`complete_outsides`, `widest_free`, `torus_seams`): a ring written as a
+/// patch and the rest round it is the whole ring, wherever the patch lies. The rest's loop
+/// runs clockwise and the patch beside it, on the same torus facing the same way, settles
+/// that: it gets the torus's two seams through the middle of the widest stretches of `u` and
+/// `v` its loop leaves free, and its loop becomes a hole. Before, the rest read as the patch
+/// turned over and the solid was refused, its volume enclosure holding zero. Volume and area
+/// `2 pi^2 10 4` and `4 pi^2 20`.
+#[test]
+fn a_ring_as_a_patch_and_the_rest_round_it_is_the_whole_ring() {
+    let want_v = 2.0 * PI * PI * 10.0 * 4.0;
+    let want_a = 4.0 * PI * PI * 20.0;
+    for (u0, v0) in [(0.0, 0.0), (3.0, 1.5), (5.5, 4.0)] {
+        let s = built(&ring_patch(u0, v0, true));
+        assert_eq!(s.kind, SolidOrSheet::Solid, "{u0} {v0}");
+        assert!(
+            (vol(&s) - want_v).abs() < 1e-6 * want_v,
+            "{u0} {v0}: {}",
+            vol(&s)
+        );
+        assert!(
+            (sheet_area(&s) - want_a).abs() < 1e-6 * want_a,
+            "{u0} {v0}: {}",
+            sheet_area(&s)
+        );
+    }
+}
+
+/// With no face beside it to settle the loop's way round, the rest is left as read, as the
+/// pin leaves it: alone as a sheet it is the patch, `2 (pi/2) (10 pi/2 + 2)`.
+#[test]
+fn a_ring_rest_with_no_patch_is_left_as_read() {
+    let s = built(&ring_patch(0.0, 0.0, false));
+    assert_eq!(s.kind, SolidOrSheet::Sheet);
+    near(sheet_area(&s), PI * (5.0 * PI + 2.0));
+}
+
+/// A corner of the square sheet [`touching_holes`] writes, or a point of its own.
+#[derive(Clone, Copy)]
+enum Pt {
+    Corner(usize),
+    At(V),
+}
+
+/// A square sheet, 10 on a side in z = 0, with triangular holes, each written as a bound of
+/// its own, clockwise about +z, through the corners it names: such a hole touches the outer
+/// loop there.
+fn touching_holes(holes: &[[Pt; 3]]) -> Exchange {
+    let mut w = W::default();
+    let p = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ];
+    let v: Vec<(u64, V)> = p.iter().map(|&q| (w.vertex(q), q)).collect();
+    let outer: Vec<u64> = (0..4)
+        .map(|k| {
+            let e = w.line_edge(v[k], v[(k + 1) % 4], true);
+            w.oe(e, true)
+        })
+        .collect();
+    let mut bounds = vec![w.bound(&outer, true, true)];
+    for hole in holes {
+        let at: Vec<(u64, V)> = hole
+            .iter()
+            .map(|pt| match *pt {
+                Pt::Corner(k) => v[k],
+                Pt::At(q) => (w.vertex(q), q),
+            })
+            .collect();
+        let oes: Vec<u64> = (0..3)
+            .map(|k| {
+                let e = w.line_edge(at[k], at[(k + 1) % 3], true);
+                w.oe(e, true)
+            })
+            .collect();
+        bounds.push(w.bound(&oes, false, true));
+    }
+    let plane = w.plane([5.0, 5.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let face = w.face(&bounds, plane, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{open}))"));
+    w.file(&[model])
+}
+
+/// Holes written as bounds of their own that touch the outer loop at one corner each (one,
+/// then two at two corners) are one loop through each corner twice, as ISO 10303-42 and the
+/// kernel have such a face: the sheet is the square less the holes (21/2 and 9), and says so.
+#[test]
+fn holes_that_touch_the_outer_loop_at_a_vertex_are_one_loop_with_it() {
+    let first = [
+        Pt::Corner(0),
+        Pt::At([2.0, 5.0, 0.0]),
+        Pt::At([5.0, 2.0, 0.0]),
+    ];
+    let second = [
+        Pt::Corner(1),
+        Pt::At([6.0, 2.0, 0.0]),
+        Pt::At([9.0, 5.0, 0.0]),
+    ];
+    for holes in [vec![first], vec![first, second]] {
+        let s = try_built(&touching_holes(&holes)).unwrap_or_else(|e| panic!("{e} ({})", e.name()));
+        assert_eq!(s.kind, SolidOrSheet::Sheet);
+        let n = holes.len();
+        assert_eq!(counts(&s), [1, 1, 1, 4 + 3 * n, 4 + 2 * n]);
+        let face = s.body.faces().next().unwrap();
+        assert_eq!(face.loops().count(), 1);
+        let want = 100.0 - [10.5, 9.0].iter().take(n).sum::<f64>();
+        let got = sheet_area(&s);
+        assert!((got - want).abs() < 1e-9 * want, "{got} against {want}");
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| matches!(n, Note::LoopsJoined { .. }))
+        );
+    }
+}
+
+/// A hole that touches the outer loop at two corners cuts the face in two, which is two faces
+/// and not one loop: it is left as written, and the face is refused as before.
+#[test]
+fn a_hole_touching_the_outer_loop_twice_is_left_as_written() {
+    let hole = [Pt::Corner(0), Pt::At([5.0, 3.0, 0.0]), Pt::Corner(1)];
+    let got = try_built(&touching_holes(&[hole])).map(|b| b.notes);
+    assert!(
+        matches!(&got, Err(e) if e.name() == "vertex_on_two_loops"),
+        "{got:?}"
+    );
+}
+
+/// One face of `surface` bounded by a slit alone: an arc of the circle about `c` (normal `z`,
+/// `x` its start direction, radius `r`) from angle `t0` to `t1` (one vertex when they are a
+/// turn apart), out and back, closed as a solid with `same_sense`.
+#[allow(clippy::too_many_arguments)]
+fn slit_face(
+    c: V,
+    z: V,
+    x: V,
+    r: f64,
+    [t0, t1]: [f64; 2],
+    surface: &dyn Fn(&mut W) -> u64,
+    same_sense: bool,
+) -> Result<Built, BuildError> {
+    let mut w = W::default();
+    let y = [
+        z[1] * x[2] - z[2] * x[1],
+        z[2] * x[0] - z[0] * x[2],
+        z[0] * x[1] - z[1] * x[0],
+    ];
+    let p = |t: f64| {
+        let (ct, st) = (fmath::cos(t), fmath::sin(t));
+        [
+            c[0] + r * (ct * x[0] + st * y[0]),
+            c[1] + r * (ct * x[1] + st * y[1]),
+            c[2] + r * (ct * x[2] + st * y[2]),
+        ]
+    };
+    let va = w.vertex(p(t0));
+    let vb = if (t1 - t0 - 2.0 * PI).abs() < 1e-12 {
+        va
+    } else {
+        w.vertex(p(t1))
+    };
+    let k = w.circle(c, z, x, r);
+    let e = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{k},.T.)"));
+    let (o1, o2) = (w.oe(e, true), w.oe(e, false));
+    let bound = w.bound(&[o1, o2], true, true);
+    let s = surface(&mut w);
+    let face = w.face(&[bound], s, same_sense);
+    let shell = closed_shell(&mut w, &[face]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('slit',#{shell})"));
+    try_built(&w.file(&[solid]))
+}
+
+fn torus_10_2(w: &mut W) -> u64 {
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    w.add(format!("TOROIDAL_SURFACE('',#{a},10.,2.)"))
+}
+
+fn sphere_5(w: &mut W) -> u64 {
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    w.add(format!("SPHERICAL_SURFACE('',#{a},5.)"))
+}
+
+/// The pin's `complete_slits` (#21218): a face bounded by a slit alone, out along an arc and
+/// straight back, is the whole of its closed surface. On a ring torus (R 10, r 2) the slit
+/// lies on a circle round the tube (part of it, or all of it on one vertex) or round the axis
+/// (on the top, or the outer equator): the circle is closed and the other circle through the
+/// slit's start is the second seam. On a sphere (r 5) the slit lies on part of a meridian, run
+/// on to both poles, or on a great circle off every meridian, the sphere seated on it. Truth:
+/// `2 pi^2 R r^2` and `4/3 pi r^3`, both face senses, no findings. Before, the sphere's built
+/// with no volume and the torus's sign was undecided.
+#[test]
+fn a_face_bounded_by_a_slit_alone_is_its_whole_closed_surface() {
+    let u: f64 = 0.3;
+    let radial = [fmath::cos(u), fmath::sin(u), 0.0];
+    let tangent = [-fmath::sin(u), fmath::cos(u), 0.0];
+    let on_ring = [10.0 * radial[0], 10.0 * radial[1], 0.0];
+    let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let half = 0.5f64.sqrt();
+    let torus = 2.0 * PI * PI * 10.0 * 4.0;
+    let ball = 4.0 / 3.0 * PI * 125.0;
+    #[allow(clippy::type_complexity)]
+    let cases: [(&str, V, V, V, f64, [f64; 2], &dyn Fn(&mut W) -> u64, f64); 7] = [
+        (
+            "tube arc",
+            on_ring,
+            tangent,
+            radial,
+            2.0,
+            [0.2, 1.4],
+            &torus_10_2,
+            torus,
+        ),
+        (
+            "whole tube circle",
+            on_ring,
+            tangent,
+            radial,
+            2.0,
+            [0.2, 0.2 + 2.0 * PI],
+            &torus_10_2,
+            torus,
+        ),
+        (
+            "arc round the top",
+            [0.0, 0.0, 2.0],
+            z,
+            x,
+            10.0,
+            [0.4, 2.0],
+            &torus_10_2,
+            torus,
+        ),
+        (
+            "arc round the outer equator",
+            [0.0; 3],
+            z,
+            x,
+            12.0,
+            [0.4, 2.0],
+            &torus_10_2,
+            torus,
+        ),
+        (
+            "part of a meridian",
+            [0.0; 3],
+            [0.0, -1.0, 0.0],
+            x,
+            5.0,
+            [0.3, 1.0],
+            &sphere_5,
+            ball,
+        ),
+        (
+            "a meridian to its pole",
+            [0.0; 3],
+            [0.0, -1.0, 0.0],
+            x,
+            5.0,
+            [0.3, 0.5 * PI],
+            &sphere_5,
+            ball,
+        ),
+        (
+            "a great circle off the meridians",
+            [0.0; 3],
+            [0.0, -half, half],
+            x,
+            5.0,
+            [0.2, 1.1],
+            &sphere_5,
+            ball,
+        ),
+    ];
+    for (label, c, n, x, r, ts, surface, want) in cases {
+        for same_sense in [true, false] {
+            let s = slit_face(c, n, x, r, ts, surface, same_sense)
+                .unwrap_or_else(|e| panic!("{label} {same_sense}: {e} ({})", e.name()));
+            assert!(
+                s.findings.list.is_empty(),
+                "{label} {same_sense}: {:?}",
+                s.findings.list
+            );
+            assert!(
+                (vol(&s) - want).abs() <= 1e-9 * want,
+                "{label} {same_sense}: {} vs {want}",
+                vol(&s)
+            );
+        }
+    }
+}
+
+/// A slit off its surface's seam lines (on a sphere, an arc of a small circle, no great
+/// circle) bounds no whole surface the build can close: it waits for a seam
+/// (`step_waits_seamless`), as the pin refuses it ("a face bounded by a slit off its
+/// surface's seam lines"), never a body of no volume.
+#[test]
+fn a_slit_off_its_surfaces_seam_lines_waits_for_a_seam() {
+    let e = slit_face(
+        [0.0, 0.0, 3.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0],
+        4.0,
+        [0.2, 1.4],
+        &sphere_5,
+        true,
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(
+        matches!(
+            e,
+            BuildError::Pending {
+                waits: Waits::Seamless,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+}
+
+/// The control points of the octagon of radius 5 at height `z`, its first three repeated at
+/// the end, as exporters write a closed uniform cubic.
+fn wrapped_octagon(z: f64) -> Vec<V> {
+    let octagon: Vec<V> = (0..8)
+        .map(|k| f64::from(k) * PI / 4.0)
+        .map(|t| [5.0 * fmath::cos(t), 5.0 * fmath::sin(t), z])
+        .collect();
+    octagon
+        .iter()
+        .chain(octagon.iter().take(3))
+        .copied()
+        .collect()
+}
+
+/// The area the closed uniform cubic on `wrapped_octagon` bounds: `1/2 int (x y' - y x') dt`
+/// over its eight spans, each a cubic, so 3-point Gauss-Legendre is exact.
+fn octagon_spline_area() -> f64 {
+    let p = wrapped_octagon(0.0);
+    let gauss = [
+        (-(0.6f64.sqrt()), 5.0 / 9.0),
+        (0.0, 8.0 / 9.0),
+        (0.6f64.sqrt(), 5.0 / 9.0),
+    ];
+    let mut area = 0.0;
+    for i in 0..8 {
+        let q = &p[i..i + 4];
+        for (x, wt) in gauss {
+            let t = 0.5 * (x + 1.0);
+            let s = 1.0 - t;
+            let b = [
+                s * s * s / 6.0,
+                (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0,
+                (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
+                t * t * t / 6.0,
+            ];
+            let d = [
+                -s * s / 2.0,
+                (9.0 * t * t - 12.0 * t) / 6.0,
+                (-9.0 * t * t + 6.0 * t + 3.0) / 6.0,
+                t * t / 2.0,
+            ];
+            let at = |c: usize, w: &[f64; 4]| (0..4).map(|j| w[j] * q[j][c]).sum::<f64>();
+            area += 0.5 * wt * 0.5 * (at(0, &b) * at(1, &d) - at(1, &b) * at(0, &d));
+        }
+    }
+    area
+}
+
+/// A closed uniform cubic on `wrapped_octagon(z)` (unclamped knots 0..14, as written) and the
+/// edge round it from its domain's start, `(P0 + 4 P1 + P2) / 6`.
+fn octagon_edge(w: &mut W, z: f64) -> u64 {
+    let knots = (0..15)
+        .map(|k| real(f64::from(k)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ones = vec!["1"; 15].join(",");
+    let pts: Vec<u64> = wrapped_octagon(z).iter().map(|p| w.pt(*p)).collect();
+    let k = w.add(format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.T.,.F.,({ones}),({knots}),.UNSPECIFIED.)",
+        list(&pts)
+    ));
+    let o = wrapped_octagon(z);
+    let v = w.vertex([
+        (o[0][0] + 4.0 * o[1][0] + o[2][0]) / 6.0,
+        (o[0][1] + 4.0 * o[1][1] + o[2][1]) / 6.0,
+        z,
+    ]);
+    w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+}
+
+/// The ruled spline between `rows` of `wrapped_octagon`'s control points, closed in v.
+fn octagon_ruled(w: &mut W, rows: [Vec<V>; 2]) -> u64 {
+    let knots = (0..15)
+        .map(|k| real(f64::from(k)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ones = vec!["1"; 15].join(",");
+    let rows: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let pts: Vec<u64> = r.iter().map(|p| w.pt(*p)).collect();
+            format!("({})", list(&pts))
+        })
+        .collect();
+    w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',1,3,({}),.RULED_SURF.,.F.,.T.,.F.,(2,2),({ones}),(0.,1.),({knots}),.UNSPECIFIED.)",
+        rows.join(",")
+    ))
+}
+
+/// Pin `a_spline_closed_in_v_without_a_seam_gets_one`: a prism over a closed periodic cubic
+/// (an octagon's uniform B-spline, written unclamped with `v_closed` .T.) from z = 0 to 4,
+/// its side a ruled spline closed in v bounded by the two closed curves without a seam edge,
+/// closed by two planar caps. Built, with no findings: the side gets its seam, and the
+/// volume is the curve's area (Green, exact Gauss) times 4.
+#[test]
+fn a_spline_closed_in_v_without_a_seam_is_the_prism() {
+    let mut w = W::default();
+    let (bottom, top) = (octagon_edge(&mut w, 0.0), octagon_edge(&mut w, 4.0));
+    let surface = octagon_ruled(&mut w, [wrapped_octagon(0.0), wrapped_octagon(4.0)]);
+    // The side's normal points in: same_sense .F.; outward, the bottom curve runs
+    // counter-clockwise about +z, the top clockwise.
+    let (x, y) = (w.oe(bottom, true), w.oe(top, false));
+    let (bx, by) = (w.bound(&[x], true, true), w.bound(&[y], false, true));
+    let side = w.face(&[bx, by], surface, false);
+    let plane_b = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = w.oe(bottom, false);
+    let bx = w.bound(&[x], true, true);
+    let cap_b = w.face(&[bx], plane_b, false);
+    let plane_t = w.plane([0.0, 0.0, 4.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = w.oe(top, true);
+    let bx = w.bound(&[x], true, true);
+    let cap_t = w.face(&[bx], plane_t, true);
+    let shell = closed_shell(&mut w, &[side, cap_b, cap_t]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('prism',#{shell})"));
+    let s = built(&w.file(&[solid]));
+    assert_eq!(counts(&s)[2..], [3, 3, 2]);
+    let want = 4.0 * octagon_spline_area();
+    assert!(
+        (vol(&s) - want).abs() <= 1e-9 * want,
+        "{} vs {want}",
+        vol(&s)
+    );
+}
+
+/// Pin `a_spline_cone_closed_in_v_gets_a_seam_to_its_apex`: a cone as a B-spline surface
+/// closed in v whose first u row collapses to its apex, bounded by its base curve alone and a
+/// planar cap. Built, with no findings: the surface is taken with u and v exchanged so its
+/// apex is a pole in v, a seam runs from the base curve's vertex to a new vertex at the apex,
+/// and the volume is a third of the base's area times the height 4.
+#[test]
+fn a_spline_cone_closed_in_v_is_the_cone_to_its_apex() {
+    let mut w = W::default();
+    let edge = octagon_edge(&mut w, 0.0);
+    let apex = vec![[0.0, 0.0, 4.0]; 11];
+    let surface = octagon_ruled(&mut w, [apex, wrapped_octagon(0.0)]);
+    let x = w.oe(edge, true);
+    let bx = w.bound(&[x], true, true);
+    let side = w.face(&[bx], surface, true);
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = w.oe(edge, false);
+    let bx = w.bound(&[x], true, true);
+    let cap = w.face(&[bx], plane, false);
+    let shell = closed_shell(&mut w, &[side, cap]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cone',#{shell})"));
+    let s = built(&w.file(&[solid]));
+    // The base curve, the seam and the apex's collapsed edge (the pin keeps no edge there).
+    assert_eq!(counts(&s)[2..], [2, 3, 2]);
+    let want = 4.0 * octagon_spline_area() / 3.0;
+    assert!(
+        (vol(&s) - want).abs() <= 1e-9 * want,
+        "{} vs {want}",
+        vol(&s)
+    );
+}
+
+/// A closed uniform cubic on `wrapped_octagon(z)` and the edge round it from the point at
+/// knot `3 + k`, `(P_k + 4 P_{k+1} + P_{k+2}) / 6`: off the curve's domain start for `k > 0`.
+fn octagon_edge_from(w: &mut W, z: f64, k: usize) -> u64 {
+    let knots = (0..15)
+        .map(|k| real(f64::from(k)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ones = vec!["1"; 15].join(",");
+    let pts: Vec<u64> = wrapped_octagon(z).iter().map(|p| w.pt(*p)).collect();
+    let c = w.add(format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.T.,.F.,({ones}),({knots}),.UNSPECIFIED.)",
+        list(&pts)
+    ));
+    let o = wrapped_octagon(z);
+    let v = w.vertex([
+        (o[k][0] + 4.0 * o[k + 1][0] + o[k + 2][0]) / 6.0,
+        (o[k][1] + 4.0 * o[k + 1][1] + o[k + 2][1]) / 6.0,
+        z,
+    ]);
+    w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)"))
+}
+
+/// The closed uniform cubic on `wrapped_octagon(z)`, as written.
+fn octagon_curve(w: &mut W, z: f64) -> u64 {
+    let knots = (0..15)
+        .map(|k| real(f64::from(k)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ones = vec!["1"; 15].join(",");
+    let pts: Vec<u64> = wrapped_octagon(z).iter().map(|p| w.pt(*p)).collect();
+    w.add(format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.T.,.F.,({ones}),({knots}),.UNSPECIFIED.)",
+        list(&pts)
+    ))
+}
+
+/// The point of `octagon_curve(z)` at knot `3 + k`: `(P_k + 4 P_{k+1} + P_{k+2}) / 6`.
+fn octagon_knot_point(z: f64, k: usize) -> V {
+    let o = wrapped_octagon(z);
+    [
+        (o[k][0] + 4.0 * o[k + 1][0] + o[k + 2][0]) / 6.0,
+        (o[k][1] + 4.0 * o[k + 1][1] + o[k + 2][1]) / 6.0,
+        z,
+    ]
+}
+
+/// The prism of `a_spline_closed_in_v_without_a_seam_is_the_prism` from z = 0 to 4, each rim
+/// the loop `rim(w, z)` gives (its edges the curve's way, counter-clockwise about +z), in a
+/// file of `uncertainty`.
+fn octagon_prism(rim: impl Fn(&mut W, f64) -> Vec<u64>, uncertainty: f64) -> Built {
+    let mut w = W::default();
+    let (bottom, top) = (rim(&mut w, 0.0), rim(&mut w, 4.0));
+    let surface = octagon_ruled(&mut w, [wrapped_octagon(0.0), wrapped_octagon(4.0)]);
+    let ring = |w: &mut W, edges: &[u64], forward: bool| -> Vec<u64> {
+        let mut uses: Vec<u64> = edges.iter().map(|&e| w.oe(e, forward)).collect();
+        if !forward {
+            uses.reverse();
+        }
+        uses
+    };
+    let (x, y) = (ring(&mut w, &bottom, true), ring(&mut w, &top, false));
+    let (bx, by) = (w.bound(&x, true, true), w.bound(&y, false, true));
+    let side = w.face(&[bx, by], surface, false);
+    let plane_b = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = ring(&mut w, &bottom, false);
+    let bx = w.bound(&x, true, true);
+    let cap_b = w.face(&[bx], plane_b, false);
+    let plane_t = w.plane([0.0, 0.0, 4.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = ring(&mut w, &top, true);
+    let bx = w.bound(&x, true, true);
+    let cap_t = w.face(&[bx], plane_t, true);
+    let shell = closed_shell(&mut w, &[side, cap_b, cap_t]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('prism',#{shell})"));
+    built(&w.file_in(&[solid], uncertainty, false))
+}
+
+/// Pin `a_closed_edge_whose_vertex_is_off_its_closed_splines_seam_starts_there`: each rim is
+/// one closed edge on the closed spline, its one vertex half way round the curve (at knot 7 of
+/// the domain 3..11), not at the curve's closing point. The edge is the whole curve started
+/// at its vertex (the curve restarted there, the same points), so the prism is built with no
+/// findings and nothing raised, and its volume is the curve's area (Green, exact Gauss) times
+/// 4. Before, the edge ran from the curve's closing point, its vertex 5 mm off both ends, and
+/// the shell's volume sign was undecided.
+#[test]
+fn a_closed_edge_whose_vertex_is_off_its_closed_splines_seam_starts_there() {
+    let want = 4.0 * octagon_spline_area();
+    for k in [0, 4] {
+        let s = octagon_prism(
+            |w, z| {
+                let c = octagon_curve(w, z);
+                let v = w.vertex(octagon_knot_point(z, k));
+                vec![w.add(format!("EDGE_CURVE('',#{v},#{v},#{c},.T.)"))]
+            },
+            1e-7,
+        );
+        assert!(s.raised.is_empty(), "{:?}", s.raised);
+        assert!(
+            (vol(&s) - want).abs() <= 1e-9 * want,
+            "{k}: {} vs {want}",
+            vol(&s)
+        );
+        // At the closing point the side's seam meets the rims at their vertices; half way
+        // round, it runs on the surface's form start line and cuts each rim there.
+        let want_counts = if k == 0 { [3, 3, 2] } else { [3, 5, 4] };
+        assert_eq!(counts(&s)[2..], want_counts, "{k}");
+    }
+}
+
+/// Pin `an_edge_to_a_vertex_a_hair_off_a_closed_splines_seam_ends_at_the_seam`: each rim is two
+/// edges on the closed spline, between a vertex half way round and one 5 µm off the curve's
+/// closing point, within the file's 1e-3 mm. The edge to that vertex runs to the curve's end
+/// and the next from its start, not refused as crossing the closing point: the prism is
+/// built with no findings, and its volume is the curve's area times 4.
+#[test]
+fn an_edge_to_a_vertex_a_hair_off_a_closed_splines_seam_ends_at_the_seam() {
+    let want = 4.0 * octagon_spline_area();
+    let s = octagon_prism(
+        |w, z| {
+            let c = octagon_curve(w, z);
+            let start = octagon_knot_point(z, 0);
+            let mid = w.vertex(octagon_knot_point(z, 4));
+            let off = w.vertex([start[0] + 5e-6, start[1], z]);
+            vec![
+                w.add(format!("EDGE_CURVE('',#{mid},#{off},#{c},.T.)")),
+                w.add(format!("EDGE_CURVE('',#{off},#{mid},#{c},.T.)")),
+            ]
+        },
+        1e-3,
+    );
+    assert!(
+        (vol(&s) - want).abs() <= 1e-9 * want,
+        "{} vs {want}",
+        vol(&s)
+    );
+}
+
+/// Pin `a_closed_spline_whose_ends_meet_within_the_tolerance_restarts_at_its_vertex`'s open
+/// edge: each rim is two edges on the closed spline between vertices at knots 5 and 9 (a
+/// quarter and three quarters round), the edge from 9 to 5 the curve's way running across the
+/// curve's closing point. That edge is the curve restarted at its start, from 9 round to 5,
+/// not the piece from 5 to 9 (the other edge's) turned: the prism is built with no findings,
+/// nothing turned, and the curve's volume.
+#[test]
+fn an_edge_across_a_closed_splines_closing_point_restarts_the_curve_at_its_start() {
+    let want = 4.0 * octagon_spline_area();
+    let s = octagon_prism(
+        |w, z| {
+            let c = octagon_curve(w, z);
+            let a = w.vertex(octagon_knot_point(z, 2));
+            let b = w.vertex(octagon_knot_point(z, 6));
+            vec![
+                w.add(format!("EDGE_CURVE('',#{a},#{b},#{c},.T.)")),
+                w.add(format!("EDGE_CURVE('',#{b},#{a},#{c},.T.)")),
+            ]
+        },
+        1e-7,
+    );
+    assert!(
+        !s.notes.iter().any(|n| matches!(n, Note::TurnedEdge { .. })),
+        "{:?}",
+        s.notes
+    );
+    assert!(
+        (vol(&s) - want).abs() <= 1e-9 * want,
+        "{} vs {want}",
+        vol(&s)
+    );
+}
+
+/// Pin `a_wavy_spline_prism_with_its_seam_gets_no_other`: a prism whose side is a B-spline
+/// surface closed round u (its first and last control columns the same), extruded from a
+/// closed quintic on 121 points of a wavy outline (radius 5 ± 2 mm, thirty waves round), as a
+/// fit-point spline is written; the side's loop has its seam, a line at the knots' start used
+/// both ways, in a file of 0.01 mm. The pin counted a turn the loop does not make (its
+/// parameters found from the last point's alone settled on another wave) and refused the
+/// side. Built with no findings and no seam added: three faces, three edges, two vertices, and
+/// the volume the cap's area times 5 (the cap's own area, by the mass integrals).
+#[test]
+fn a_wavy_spline_prism_with_its_seam_gets_no_other() {
+    let n: u32 = 121;
+    let outline: Vec<V> = (0..n)
+        .map(|k| {
+            // The last point is the first, exactly.
+            let t = TAU * f64::from(k % (n - 1)) / f64::from(n - 1);
+            let r = 5.0 + 2.0 * fmath::sin(30.0 * t);
+            [r * fmath::cos(t), r * fmath::sin(t), 0.0]
+        })
+        .collect();
+    // Clamped quintic knots: 0 and 1 six times, evenly between.
+    let mults: Vec<&str> = (0..n - 4)
+        .map(|k| if k == 0 || k == n - 5 { "6" } else { "1" })
+        .collect();
+    let knots: Vec<String> = (0..n - 4)
+        .map(|k| real(f64::from(k) / f64::from(n - 5)))
+        .collect();
+    let (mults, knots) = (mults.join(","), knots.join(","));
+    let at = |p: V, z: f64| [p[0], p[1], z];
+    let mut w = W::default();
+    let curve = |w: &mut W, z: f64| {
+        let pts: Vec<u64> = outline.iter().map(|p| w.pt(at(*p, z))).collect();
+        w.add(format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',5,({}),.UNSPECIFIED.,.T.,.F.,({mults}),({knots}),.UNSPECIFIED.)",
+            list(&pts)
+        ))
+    };
+    let (v0, v1) = (w.vertex(at(outline[0], 0.0)), w.vertex(at(outline[0], 5.0)));
+    let (kb, kt) = (curve(&mut w, 0.0), curve(&mut w, 5.0));
+    let bottom = w.add(format!("EDGE_CURVE('',#{v0},#{v0},#{kb},.T.)"));
+    let top = w.add(format!("EDGE_CURVE('',#{v1},#{v1},#{kt},.T.)"));
+    let seam = w.line_edge((v0, at(outline[0], 0.0)), (v1, at(outline[0], 5.0)), true);
+    let rows: Vec<String> = outline
+        .iter()
+        .map(|p| {
+            let (a, b) = (w.pt(at(*p, 0.0)), w.pt(at(*p, 5.0)));
+            format!("(#{a},#{b})")
+        })
+        .collect();
+    let surface = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',5,1,({}),.UNSPECIFIED.,.T.,.F.,.F.,({mults}),(2,2),({knots}),(0.,5.),.UNSPECIFIED.)",
+        rows.join(",")
+    ));
+    // Along the outline (counter-clockwise about +z) and up: the side's normal points out. Its
+    // loop runs round the bottom, up the seam, back round the top and down the seam.
+    let uses = [
+        w.oe(bottom, true),
+        w.oe(seam, true),
+        w.oe(top, false),
+        w.oe(seam, false),
+    ];
+    let bx = w.bound(&uses, true, true);
+    let side = w.face(&[bx], surface, true);
+    let plane_b = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = w.oe(bottom, false);
+    let bx = w.bound(&[x], true, true);
+    let cap_b = w.face(&[bx], plane_b, false);
+    let plane_t = w.plane([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let x = w.oe(top, true);
+    let bx = w.bound(&[x], true, true);
+    let cap_t = w.face(&[bx], plane_t, true);
+    let shell = closed_shell(&mut w, &[side, cap_b, cap_t]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('wavy prism',#{shell})"));
+    let s = built(&w.file_in(&[solid], 0.01, false));
+    assert_eq!(counts(&s), [2, 2, 3, 3, 2]);
+    assert!(s.notes.is_empty(), "{:?}", s.notes);
+    let flat: Vec<f64> = std::iter::once(0.0)
+        .chain(std::iter::repeat_n(0.0, 5))
+        .chain((1..n - 5).map(|k| f64::from(k) / f64::from(n - 5)))
+        .chain(std::iter::repeat_n(1.0, 6))
+        .collect();
+    let want = 5.0 * spline_area(&flat, &outline, 5);
+    assert!(
+        (vol(&s) - want).abs() <= 1e-9 * want,
+        "{} vs {want}",
+        vol(&s)
+    );
+}
+
+/// The area a closed plane B-spline of degree `p` on the clamped knots `k` and the points
+/// `pts` (their x and y) bounds: `1/2 int (x y' - y x') dt`, span by span, the integrand a
+/// polynomial of degree `2p - 1`, so Gauss-Legendre of `p` points is exact; the derivative
+/// from the difference curve of degree `p - 1` on the knots less their ends.
+fn spline_area(k: &[f64], pts: &[V], p: usize) -> f64 {
+    let q: Vec<V> = (0..pts.len() - 1)
+        .map(|i| {
+            let d = p as f64 / (k[i + p + 1] - k[i + 1]);
+            sub3(pts[i + 1], pts[i]).map(|x| x * d)
+        })
+        .collect();
+    let kq = &k[1..k.len() - 1];
+    let at = |knots: &[f64], ps: &[V], deg: usize, t: f64| -> V {
+        let mut v = [0.0; 3];
+        for (i, pt) in ps.iter().enumerate() {
+            let b = spline_basis(knots, i, deg, t);
+            for c in 0..3 {
+                v[c] += b * pt[c];
+            }
+        }
+        v
+    };
+    // Gauss-Legendre on [-1, 1]: the roots of P5 and their weights.
+    let r = (5.0 - 2.0 * (10.0f64 / 7.0).sqrt()).sqrt() / 3.0;
+    let s = (5.0 + 2.0 * (10.0f64 / 7.0).sqrt()).sqrt() / 3.0;
+    let wr = (322.0 + 13.0 * 70.0f64.sqrt()) / 900.0;
+    let ws = (322.0 - 13.0 * 70.0f64.sqrt()) / 900.0;
+    let gauss = [(-s, ws), (-r, wr), (0.0, 128.0 / 225.0), (r, wr), (s, ws)];
+    assert!(p <= 5);
+    let mut area = 0.0;
+    for span in k.windows(2).filter(|w| w[1] > w[0]) {
+        let (a, b) = (span[0], span[1]);
+        for (x, wt) in gauss {
+            let t = 0.5 * (a + b) + 0.5 * (b - a) * x;
+            let (c, d) = (at(k, pts, p, t), at(kq, &q, p - 1, t));
+            area += 0.5 * wt * 0.5 * (b - a) * (c[0] * d[1] - c[1] * d[0]);
+        }
+    }
+    area
+}
+
+/// Pin `a_spline_face_whose_side_closes_to_its_vertex_within_the_tolerance_reads_with_an_exact_pole`:
+/// a tetrahedron A B C D whose face A B D (on y = 0) is a degree 1 spline whose side at v = 1
+/// should be the vertex D, but whose control point over A lies 2e-4 mm off it, in a file of
+/// uncertainty 1e-3 mm. That side is made an exact pole at D (the side's farthest point 2e-4
+/// off it), then the face is recognised as its plane: one `Recognized` note of the pole's
+/// move, built with no findings; the volume is the tetrahedron's, 1000 / 6.
+#[test]
+fn a_spline_face_whose_side_closes_to_its_vertex_within_the_tolerance_reads_with_an_exact_pole() {
+    let (a, bp, c, d) = (
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 10.0],
+    );
+    let mut w = W::default();
+    let (va, vb, vc, vd) = (w.vertex(a), w.vertex(bp), w.vertex(c), w.vertex(d));
+    let edge =
+        |w: &mut W, (vp, p): (u64, V), (vq, q): (u64, V)| w.line_edge((vp, p), (vq, q), true);
+    let ab = edge(&mut w, (va, a), (vb, bp));
+    let ac = edge(&mut w, (va, a), (vc, c));
+    let ad = edge(&mut w, (va, a), (vd, d));
+    let bc = edge(&mut w, (vb, bp), (vc, c));
+    let bd = edge(&mut w, (vb, bp), (vd, d));
+    let cd = edge(&mut w, (vc, c), (vd, d));
+    let face = |w: &mut W, uses: &[(u64, bool)], surface: u64| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let bound = w.bound(&oes, true, true);
+        w.face(&[bound], surface, true)
+    };
+    let z0 = w.plane(a, [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let x0 = w.plane(a, [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let r3 = 1.0 / 3.0_f64.sqrt();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let slope = w.plane(bp, [r3, r3, r3], [-h, h, 0.0]);
+    let (p00, p01, p10, p11) = (w.pt(a), w.pt([2e-4, 0.0, 10.0]), w.pt(bp), w.pt(d));
+    let spline = w.add(format!(
+        "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,((#{p00},#{p01}),(#{p10},#{p11})),.UNSPECIFIED.,.F.,.F.,.F.,(2,2),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.)"
+    ));
+    let faces = [
+        face(&mut w, &[(ac, true), (bc, false), (ab, false)], z0),
+        face(&mut w, &[(ad, true), (cd, false), (ac, false)], x0),
+        face(&mut w, &[(bc, true), (cd, true), (bd, false)], slope),
+        face(&mut w, &[(ab, true), (bd, true), (ad, false)], spline),
+    ];
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+    let s = built(&w.file_in(&[solid], 1e-3, false));
+    // The pole moved the side's off point by 2e-4 onto D; every control point is then on
+    // y = 0, the plane recognised within a rounding.
+    assert!(
+        matches!(s.notes[..], [Note::Recognized { deviation, .. }] if (deviation - 2e-4).abs() < 1e-12),
+        "{:?}",
+        s.notes
+    );
+    assert_eq!(counts(&s)[2..], [4, 6, 4]);
+    let want = 1000.0 / 6.0;
+    assert!(
+        (vol(&s) - want).abs() <= 1e-9 * want,
+        "{} vs {want}",
+        vol(&s)
+    );
+}
+
+/// A square tube of side 10 and height 5, its side one degree-1 spline (u round it, v along
+/// it) whose first and last control columns lie `gap` apart, with a seam and two plane caps,
+/// in a file of accuracy 1e-3: the solid built.
+fn square_spline_tube(gap: f64) -> Built {
+    {
+        let mut w = W::default();
+        let sq = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let vs: Vec<[(u64, V); 4]> = [0.0, 5.0]
+            .iter()
+            .map(|&z| {
+                let mut r = [(0, [0.0; 3]); 4];
+                for (i, [x, y]) in sq.iter().enumerate() {
+                    let p = [*x, *y, z];
+                    r[i] = (w.vertex(p), p);
+                }
+                r
+            })
+            .collect();
+        let rim = |w: &mut W, r: &[(u64, V); 4]| -> Vec<u64> {
+            (0..4)
+                .map(|i| w.line_edge(r[i], r[(i + 1) % 4], true))
+                .collect()
+        };
+        let (bot, top) = (rim(&mut w, &vs[0]), rim(&mut w, &vs[1]));
+        let seam = w.line_edge(vs[0][0], vs[1][0], true);
+        let cols: Vec<String> = [
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [gap, 0.0],
+        ]
+        .iter()
+        .map(|[x, y]| {
+            let (a, b) = (w.pt([*x, *y, 0.0]), w.pt([*x, *y, 5.0]));
+            format!("(#{a},#{b})")
+        })
+        .collect();
+        let surface = w.add(format!(
+            "B_SPLINE_SURFACE_WITH_KNOTS('',1,1,({}),.UNSPECIFIED.,.F.,.F.,.F.,(2,1,1,1,2),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.)",
+            cols.join(",")
+        ));
+        let mut uses: Vec<u64> = bot.iter().map(|&e| w.oe(e, true)).collect();
+        uses.push(w.oe(seam, true));
+        for &e in top.iter().rev() {
+            uses.push(w.oe(e, false));
+        }
+        uses.push(w.oe(seam, false));
+        let bx = w.bound(&uses, true, true);
+        let side = w.face(&[bx], surface, true);
+        let plane_b = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let u: Vec<u64> = bot.iter().rev().map(|&e| w.oe(e, false)).collect();
+        let bx = w.bound(&u, true, true);
+        let cap_b = w.face(&[bx], plane_b, false);
+        let plane_t = w.plane([0.0, 0.0, 5.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let u: Vec<u64> = top.iter().map(|&e| w.oe(e, true)).collect();
+        let bx = w.bound(&u, true, true);
+        let cap_t = w.face(&[bx], plane_t, true);
+        let shell = closed_shell(&mut w, &[side, cap_b, cap_t]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('tube',#{shell})"));
+        try_built(&w.file_in(&[solid], 1e-3, false)).unwrap_or_else(|e| panic!("{gap}: {e:?}"))
+    }
+}
+
+/// A spline side whose first and last control columns meet within the file's accuracy but
+/// not exactly is closed on itself, both columns made their mean (the pin's
+/// `a_spline_surface_whose_ends_meet_within_the_tolerance_is_closed`): it reads as the tube
+/// one closed exactly does, noted as built within half the gap of the file's surface, and the
+/// volume moves by no more than that over the side. The side's corners are creases either
+/// way (a degree-1 net), the one finding both bodies share.
+#[test]
+fn a_spline_side_whose_ends_meet_within_the_accuracy_is_closed() {
+    let exact = square_spline_tube(0.0);
+    let near = square_spline_tube(1e-4);
+    assert_eq!(counts(&near), counts(&exact));
+    assert!(
+        !exact
+            .notes
+            .iter()
+            .any(|n| matches!(n, Note::Recognized { .. }))
+    );
+    let moved: Vec<f64> = near
+        .notes
+        .iter()
+        .filter_map(|n| match n {
+            Note::Recognized { deviation, .. } => Some(*deviation),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(moved, [5e-5]);
+    assert_eq!(near.findings.list, exact.findings.list);
+    // The side's area times the move bounds the volume's change.
+    assert!((vol(&near) - vol(&exact)).abs() <= 200.0 * 5e-5);
+    assert!((vol(&exact) - 500.0).abs() <= 1e-9 * 500.0);
+}
+
+/// A unit-free square sheet of side 10 on z = 0 bounded by two edges on one closed degree-1
+/// spline round it (its closing point at the origin, its last side coming down x = 0): the
+/// first from `a` to `b` and the second from `b` back to `a`, both the curve's way, in a file
+/// of 1e-3: the sheet built.
+fn square_on_a_closed_spline(a: V, b: V) -> Built {
+    let mut w = W::default();
+    let corners = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let pts: Vec<u64> = corners.iter().map(|&p| w.pt(p)).collect();
+    let curve = w.add(format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',1,({}),.POLYLINE_FORM.,.T.,.F.,(2,1,1,1,2),(0.,1.,2.,3.,4.),.UNSPECIFIED.)",
+        list(&pts)
+    ));
+    let (va, vb) = (w.vertex(a), w.vertex(b));
+    let first = w.add(format!("EDGE_CURVE('',#{va},#{vb},#{curve},.T.)"));
+    let second = w.add(format!("EDGE_CURVE('',#{vb},#{va},#{curve},.T.)"));
+    let uses = [w.oe(first, true), w.oe(second, true)];
+    let bound = w.bound(&uses, true, true);
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let face = w.face(&[bound], plane, true);
+    let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{open}))"));
+    try_built(&w.file_in(&[model], 1e-3, false)).unwrap_or_else(|e| panic!("{a:?} {b:?}: {e:?}"))
+}
+
+/// Pin `an_edge_round_a_closed_spline_between_two_vertices_at_its_seam_is_the_whole_curve`:
+/// an edge from a vertex 0.2 µm before the closing point round to one 0.8 µm before it (the
+/// 0.6 µm between them a second edge) is the whole curve, its two vertices at the closing
+/// point, told from the edge's pieces' certified lengths. It was taken for the 0.2 µm from
+/// its start to the closing point, and the sheet was refused. Pin
+/// `a_short_edge_across_a_closed_splines_seam_is_that_edge_not_the_whole_curve`: an edge from
+/// 0.5 µm before the closing point to 0.5 µm after it is those 1 µm, on the curve restarted at
+/// its start, and the rest of the curve the second edge. Both read as the square, area 100.
+#[test]
+fn edges_between_two_vertices_at_a_closed_splines_seam_are_told_by_their_lengths() {
+    let round = square_on_a_closed_spline([0.0, 2e-4, 0.0], [0.0, 8e-4, 0.0]);
+    assert_eq!(round.kind, SolidOrSheet::Sheet);
+    assert_eq!(counts(&round)[2..], [1, 2, 2]);
+    assert!(
+        (sheet_area(&round) - 100.0).abs() <= 1e-9 * 100.0,
+        "{}",
+        sheet_area(&round)
+    );
+    let across = square_on_a_closed_spline([0.0, 5e-4, 0.0], [5e-4, 0.0, 0.0]);
+    assert_eq!(counts(&across)[2..], [1, 2, 2]);
+    assert!(
+        !across
+            .notes
+            .iter()
+            .any(|n| matches!(n, Note::TurnedEdge { .. }))
+    );
+    assert!(
+        (sheet_area(&across) - 100.0).abs() <= 1e-9 * 100.0,
+        "{}",
+        sheet_area(&across)
+    );
+}
+
+/// The pin's `a_spline_edge_that_runs_out_of_its_start_vertex_the_wrong_way_reads_without_a_turn_back`
+/// (#19471): a 10 × 20 × 30 mm block, in a file of uncertainty 0.01 mm, whose edge from
+/// (0, 0, 30) to (0, 20, 30) is a cubic spline that first runs 1 µm the wrong way (and 1e-9 mm
+/// down) before going on to its end, all inside its first Bézier piece. Read, the run out is
+/// mirrored through the edge's start, so its curve leaves the vertex the way the edge goes; the
+/// block builds with no findings and its volume.
+#[test]
+fn a_spline_edge_that_runs_out_of_its_start_vertex_the_wrong_way_reads_without_a_turn_back() {
+    use scx_brep::EdgeShape;
+    use scx_curve::Curve;
+    let mut w = W::default();
+    let faces = box_faces(
+        &mut w,
+        [0.0; 3],
+        [10.0, 20.0, 30.0],
+        BoxStyle::default(),
+        &mut |_, _| Vec::new(),
+    );
+    // The first edge box_faces writes runs from corner 4 to corner 6, on its first LINE.
+    let (a, z) = ([0.0, 0.0, 30.0], [0.0, 20.0, 30.0]);
+    let line =
+        w.s.lines()
+            .find(|l| l.contains("=LINE("))
+            .map(str::to_string)
+            .unwrap();
+    let id = line.split_once('=').unwrap().0.to_string();
+    // Two Bézier pieces along the edge: the first, 1e-4 of the parameter, holds the run out
+    // and the turn back.
+    let polygon = [
+        a,
+        [0.0, -1e-3, 30.0 - 1e-9],
+        [0.0, 2e-3, 30.0],
+        [0.0, 4e-3, 30.0],
+        [0.0, 8.0, 30.0],
+        [0.0, 14.0, 30.0],
+        z,
+    ];
+    let ids: Vec<u64> = polygon.iter().map(|&p| w.pt(p)).collect();
+    let spline = format!(
+        "{id}=B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,3,4),(0.,1.E-4,1.),.UNSPECIFIED.);",
+        list(&ids)
+    );
+    w.s = w.s.replace(&line, &spline);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
+    let b = built(&w.file_in(&[solid], 1e-2, false));
+    assert_eq!(counts(&b), [2, 2, 6, 12, 8]);
+    let v = vol(&b);
+    assert!((v - 6000.0).abs() < 1e-6 * 6000.0, "{v}");
+    let nurbs: Vec<_> = b
+        .body
+        .edges()
+        .filter_map(|e| match e.shape() {
+            EdgeShape::Curve {
+                curve: Curve::Nurbs(n),
+                ..
+            } => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    let [n] = &nurbs[..] else {
+        panic!("one spline edge: {nurbs:?}")
+    };
+    let mirrored = [0.0, 1e-3, 30.0 + 1e-9];
+    assert!(
+        n.points()[1]
+            .iter()
+            .zip(mirrored)
+            .all(|(p, q)| (p - q).abs() <= 1e-12),
+        "its run out mirrored through its start: {:?}",
+        n.points()[1]
+    );
+}
+
+/// A cylinder of radius 2 and height 5 whose two rims are each written as five quarter turns
+/// of the rational quadratic circle from (0, -2), a turn whose seam moved written as a spline
+/// that runs on past it (the pin's `loop_on_open_curve`, #17808). Each rim is a closed edge
+/// whose vertex, on the seam at (2, 0), the spline passes at 1 and at 5: the edge is the
+/// turn between. Refused on main as an edge of no length; built now with no findings, the
+/// cylinder's counts and its volume, 20 pi.
+#[test]
+fn a_cylinder_whose_rims_are_splines_running_on_past_a_full_turn_is_its_cylinder() {
+    let (r, h) = (2.0, 5.0);
+    let mut w = W::default();
+    let solid = cylinder_body(&mut w, r, h);
+    let corners = [
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (-1.0, 1.0),
+        (-1.0, 0.0),
+        (-1.0, -1.0),
+        (0.0, -1.0),
+        (1.0, -1.0),
+    ];
+    let circles: Vec<String> =
+        w.s.lines()
+            .filter(|l| l.contains("=CIRCLE("))
+            .map(str::to_string)
+            .collect();
+    assert_eq!(circles.len(), 2);
+    for (line, z) in circles.iter().zip([0.0, h]) {
+        let id = line.split_once('=').unwrap().0.to_string();
+        let pts: Vec<String> = (0..=10)
+            .map(|i| corners[(6 + i) % 8])
+            .map(|(x, y)| format!("#{}", w.pt([r * x, r * y, z])))
+            .collect();
+        let ws: Vec<String> = (0..=10)
+            .map(|i| {
+                real(if i % 2 == 0 {
+                    1.0
+                } else {
+                    std::f64::consts::FRAC_1_SQRT_2
+                })
+            })
+            .collect();
+        let spline = format!(
+            "{id}=(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)\
+             B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,2,3),(0.,1.,2.,3.,4.,5.),.UNSPECIFIED.)\
+             CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))\
+             REPRESENTATION_ITEM(''));",
+            pts.join(","),
+            ws.join(",")
+        );
+        w.s = w.s.replace(line.as_str(), &spline);
+    }
+    let s = built(&w.file(&[solid]));
+    assert_eq!(counts(&s), [2, 2, 3, 3, 2]);
+    let want = PI * r * r * h;
+    assert!(
+        (vol(&s) - want).abs() < 1e-9 * want,
+        "{} against {want}",
+        vol(&s)
+    );
+}
+
+/// The pin's `a_face_bounded_by_an_unclamped_periodic_spline_reads` (`assembly::spline_curve`):
+/// a disk bounded by a closed quadratic B-spline written unclamped (uniform knots from -2 to
+/// 6, its first two points repeated at its end, as periodic writers give one). The curve is
+/// read clamped on its domain `[0, 4]`, so it starts and ends at its end control points, the
+/// middle of its first two corners where its vertex is; the face reads, a sheet whose area is
+/// the square's less the four corner pieces the quadratic cuts off (each a third of the
+/// corner's triangle), 400 - 4 * 50 / 3.
+#[test]
+fn a_face_bounded_by_an_unclamped_periodic_spline_reads() {
+    use scx_brep::EdgeShape;
+    use scx_curve::Curve;
+    let mut w = W::default();
+    let corners = [
+        [-10.0, -10.0, 0.0],
+        [10.0, -10.0, 0.0],
+        [10.0, 10.0, 0.0],
+        [-10.0, 10.0, 0.0],
+    ];
+    let p: Vec<u64> = corners.iter().map(|c| w.pt(*c)).collect();
+    let curve = w.add(format!(
+        "B_SPLINE_CURVE_WITH_KNOTS('',2,(#{},#{},#{},#{},#{},#{}),.UNSPECIFIED.,.T.,.U.,(1,1,1,1,1,1,1,1,1),(-2.,-1.,0.,1.,2.,3.,4.,5.,6.),.UNSPECIFIED.)",
+        p[0], p[1], p[2], p[3], p[0], p[1]
+    ));
+    let v = w.vertex([0.0, -10.0, 0.0]);
+    let e = w.add(format!("EDGE_CURVE('',#{v},#{v},#{curve},.T.)"));
+    let oe = w.oe(e, true);
+    let bound = w.bound(&[oe], true, true);
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let face = w.face(&[bound], plane, true);
+    let shell = w.add(format!("OPEN_SHELL('',(#{face}))"));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('disk',(#{shell}))"));
+    let s = try_built(&w.file_in(&[model], 1e-6, false))
+        .unwrap_or_else(|e| panic!("{e} ({})", e.name()));
+    assert_eq!(s.kind, SolidOrSheet::Sheet);
+    let nurbs: Vec<_> = s
+        .body
+        .edges()
+        .filter_map(|e| match e.shape() {
+            EdgeShape::Curve {
+                curve: Curve::Nurbs(n),
+                ..
+            } => Some(n.clone()),
+            _ => None,
+        })
+        .collect();
+    let [n] = &nurbs[..] else {
+        panic!("one spline edge: {nurbs:?}")
+    };
+    let knots = n.knots();
+    assert_eq!(
+        (knots[..3].to_vec(), knots[knots.len() - 3..].to_vec()),
+        (vec![0.0; 3], vec![4.0; 3])
+    );
+    let start = n.points()[0];
+    assert!(
+        start
+            .iter()
+            .zip([0.0, -10.0, 0.0])
+            .all(|(a, b)| (a - b).abs() <= 1e-12),
+        "{start:?}"
+    );
+    let want = 400.0 - 4.0 * 50.0 / 3.0;
+    assert!(
+        (sheet_area(&s) - want).abs() < 1e-6 * want,
+        "{} against {want}",
+        sheet_area(&s)
+    );
+}
+
+/// A 20 x 30 x 10 mm block (uncertainty 1e-6 mm) whose 12 edges are straight cubic Beziers on
+/// the knots (0, `span`), as Siemens NX writes them (`span` 1.020781457822e-7), and whose edge
+/// from (0, 0, 0) to (20, 0, 0) is split `split` mm from its start: a micro edge and the rest,
+/// both on that edge's curve, in its place in both its faces' loops (the pin's `bezier_block`).
+fn bezier_block(span: f64, split: f64) -> Exchange {
+    let mut w = W::default();
+    let size = [20.0, 30.0, 10.0];
+    let corner = |i: usize| -> [f64; 3] {
+        let c = [
+            [0, 0, 0],
+            [1, 0, 0],
+            [1, 1, 0],
+            [0, 1, 0],
+            [0, 0, 1],
+            [1, 0, 1],
+            [1, 1, 1],
+            [0, 1, 1],
+        ][i];
+        [0, 1, 2].map(|k| f64::from(c[k]) * size[k])
+    };
+    let vs: Vec<u64> = (0..8).map(|i| w.vertex(corner(i))).collect();
+    let cut = w.vertex([split, 0.0, 0.0]);
+    let pairs = [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+        (3, 0),
+        (4, 5),
+        (5, 6),
+        (6, 7),
+        (7, 4),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ];
+    let mut edges = Vec::new();
+    for (k, &(a, z)) in pairs.iter().enumerate() {
+        let (p, q) = (corner(a), corner(z));
+        let pts: Vec<u64> = (0..4)
+            .map(|j| {
+                let t = f64::from(j) / 3.0;
+                w.pt([0, 1, 2].map(|i| p[i] + t * (q[i] - p[i])))
+            })
+            .collect();
+        let c = w.add(format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.F.,.F.,(4,4),(0.,{}),.PIECEWISE_BEZIER_KNOTS.)",
+            list(&pts),
+            real(span)
+        ));
+        if k == 0 {
+            edges.push(w.add(format!("EDGE_CURVE('',#{},#{cut},#{c},.T.)", vs[0])));
+            edges.push(w.add(format!("EDGE_CURVE('',#{cut},#{},#{c},.T.)", vs[1])));
+        } else {
+            edges.push(w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vs[a], vs[z])));
+        }
+    }
+    // Edge k of `pairs` (k > 0) is `edges[k + 1]`; pair 0 is the micro edge then the rest.
+    let e = |k: usize| edges[k + 1];
+    // Each face's loop as (pair, forward), its outward normal and a point on it; pair 0 is
+    // written as its two edges, 12 standing for the rest.
+    /// A face: its loop, a point on its plane and its outward normal.
+    type Face = (Vec<(usize, bool)>, [f64; 3], [f64; 3]);
+    let faces: [Face; 6] = [
+        (
+            vec![(3, false), (2, false), (1, false), (12, false), (0, false)],
+            [0.0; 3],
+            [0.0, 0.0, -1.0],
+        ),
+        (
+            vec![(4, true), (5, true), (6, true), (7, true)],
+            [0.0, 0.0, 10.0],
+            [0.0, 0.0, 1.0],
+        ),
+        (
+            vec![(0, true), (12, true), (9, true), (4, false), (8, false)],
+            [0.0; 3],
+            [0.0, -1.0, 0.0],
+        ),
+        (
+            vec![(1, true), (10, true), (5, false), (9, false)],
+            [20.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ),
+        (
+            vec![(2, true), (11, true), (6, false), (10, false)],
+            [20.0, 30.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ),
+        (
+            vec![(3, true), (8, true), (7, false), (11, false)],
+            [0.0, 30.0, 0.0],
+            [-1.0, 0.0, 0.0],
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (lp, o, n) in faces {
+        let oes: Vec<u64> = lp
+            .iter()
+            .map(|&(k, fwd)| {
+                let edge = match k {
+                    0 => edges[0],
+                    12 => edges[1],
+                    k => e(k),
+                };
+                w.oe(edge, fwd)
+            })
+            .collect();
+        let bound = w.bound(&oes, true, true);
+        let x = if n[0] == 0.0 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let plane = w.plane(o, n, x);
+        ids.push(w.face(&[bound], plane, true));
+    }
+    let shell = closed_shell(&mut w, &ids);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('block',#{shell})"));
+    w.file_in(&[solid], 1e-6, false)
+}
+
+/// The pin's `a_micro_edge_on_a_bezier_with_a_tiny_knot_span_reads_as_the_block`
+/// (`topology::resolvable`): a micro edge cut from the start of a straight cubic Bezier whose
+/// knots span 1.02e-7 (Siemens NX writes both) lies on [0, 6.5e-15] of the file's parameter
+/// for 1.283e-6 mm. The pin rescales such a curve's knots, since its kernel cannot tell knots
+/// 1e-12 apart; scx keeps the file's parameter (a float tells such knots apart at any scale).
+/// With the 1.26e-3 mm micro edge the block is the closed 6000 mm^3 block with no findings on
+/// either span, each edge on the file's knots over a non-empty interval.
+///
+/// Departure: the 1.283e-6 mm micro edge is shorter than the default document's resolution
+/// zone (1e-5 mm, which the allowance never goes below, above the file's 1e-6), so on either
+/// span the body check refuses it as an edge no longer than its accuracy (`edge_too_short`),
+/// where the pin reads the block. The knot span plays no part in it.
+#[test]
+fn a_micro_edge_on_a_bezier_with_a_tiny_knot_span_reads_as_the_block() {
+    use scx_brep::EdgeShape;
+    use scx_curve::Curve;
+    for span in [20.0, 1.020781457822e-7] {
+        let e = try_built(&bezier_block(span, 1.283e-6)).unwrap_err();
+        assert_eq!(e.name(), "edge_too_short", "knots (0, {span}): {e}");
+        for split in [1.26e-3] {
+            let case = format!("knots (0, {span}), micro edge {split} mm");
+            let b = built(&bezier_block(span, split));
+            assert_eq!(counts(&b), [2, 2, 6, 13, 9], "{case}");
+            let v = vol(&b);
+            assert!((v - 6000.0).abs() <= 1e-9 * 6000.0, "{case}: volume {v}");
+            for edge in b.body.edges() {
+                let EdgeShape::Curve {
+                    curve: Curve::Nurbs(n),
+                    interval,
+                    ..
+                } = edge.shape()
+                else {
+                    panic!("{case}: {:?}", edge.shape())
+                };
+                assert_eq!(
+                    n.knots(),
+                    &[0.0, 0.0, 0.0, 0.0, span, span, span, span],
+                    "{case}"
+                );
+                assert!(interval.max() > interval.min(), "{case}: {interval:?}");
+            }
+        }
+    }
+}
+
+/// The pin's `an_inside_out_outer_shell_is_read_facing_out` (#21738): a closed shell written
+/// consistently but facing inward (the outer shell given through an `ORIENTED_CLOSED_SHELL`
+/// with orientation `.F.`) is turned outward, and noted: the block builds with its volume
+/// (which `volume` refuses for a shell facing in).
+#[test]
+fn an_inside_out_outer_shell_is_read_facing_out() {
+    let mut w = W::default();
+    let faces = box_faces(
+        &mut w,
+        [0.0; 3],
+        [10.0, 20.0, 30.0],
+        BoxStyle::default(),
+        &mut |_, _| Vec::new(),
+    );
+    let shell = closed_shell(&mut w, &faces);
+    let oriented = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"));
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cube',#{oriented})"));
+    let s = try_built(&w.file(&[solid])).unwrap_or_else(|e| panic!("{e} ({})", e.name()));
+    assert_eq!(s.kind, SolidOrSheet::Solid);
+    assert_eq!(counts(&s), [2, 2, 6, 12, 8]);
+    let v = vol(&s);
+    assert!((v - 6000.0).abs() < 1e-9 * 6000.0, "{v}");
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| matches!(n, Note::TurnedShell { .. })),
+        "{:?}",
+        s.notes
+    );
+}
+
+/// The pin's `plate_with_a_hole_touching_an_edge`: a plate 10 mm deep and 5 mm thick whose
+/// side at x = 10 leans out to x = 15 at its bottom, with a through hole of radius 2 about
+/// (8, 5). The hole's top rim touches the top face's edge x = 10 at the one point (10, 5, 5),
+/// where the rim's vertex is a vertex of that edge too; the leaning side runs clear of the hole
+/// below it. The top face is written with the hole as a bound of its own, as a boolean writes
+/// it.
+fn plate_with_a_hole_touching_an_edge() -> Exchange {
+    let mut w = W::default();
+    let at = |w: &mut W, p: V| (w.vertex(p), p);
+    let [a0, b0, c0, d0] = [
+        [0.0, 0.0, 0.0],
+        [15.0, 0.0, 0.0],
+        [15.0, 10.0, 0.0],
+        [0.0, 10.0, 0.0],
+    ]
+    .map(|p| at(&mut w, p));
+    let [a, b, c, d] = [
+        [0.0, 0.0, 5.0],
+        [10.0, 0.0, 5.0],
+        [10.0, 10.0, 5.0],
+        [0.0, 10.0, 5.0],
+    ]
+    .map(|p| at(&mut w, p));
+    let (touch, under) = (at(&mut w, [10.0, 5.0, 5.0]), at(&mut w, [10.0, 5.0, 0.0]));
+    let line = |w: &mut W, p: (u64, V), q: (u64, V)| w.line_edge(p, q, true);
+    let bottom = [
+        line(&mut w, a0, b0),
+        line(&mut w, b0, c0),
+        line(&mut w, c0, d0),
+        line(&mut w, d0, a0),
+    ];
+    let top = [
+        line(&mut w, a, b),
+        line(&mut w, b, touch),
+        line(&mut w, touch, c),
+        line(&mut w, c, d),
+        line(&mut w, d, a),
+    ];
+    let up = [
+        line(&mut w, a0, a),
+        line(&mut w, b0, b),
+        line(&mut w, c0, c),
+        line(&mut w, d0, d),
+    ];
+    let rim = |w: &mut W, v: u64, h: f64| {
+        let k = w.circle([8.0, 5.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 2.0);
+        w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+    };
+    let rims = [rim(&mut w, under.0, 0.0), rim(&mut w, touch.0, 5.0)];
+    let seam = line(&mut w, under, touch);
+    let axis = w.axis([8.0, 5.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let surface = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},2.)"));
+    let wall = side(
+        &mut w,
+        &Cyl {
+            circles: rims,
+            seam,
+            surface,
+        },
+        false,
+    );
+    // Each face's outer bound counter-clockwise about its outward normal, then its hole.
+    let face = |w: &mut W, uses: &[(u64, bool)], hole: Option<(u64, bool)>, o: V, z: V, x: V| {
+        let oes: Vec<u64> = uses.iter().map(|&(e, forward)| w.oe(e, forward)).collect();
+        let mut bounds = vec![w.bound(&oes, false, true)];
+        if let Some((e, forward)) = hole {
+            let oe = w.oe(e, forward);
+            bounds.push(w.bound(&[oe], false, true));
+        }
+        let plane = w.plane(o, z, x);
+        w.face(&bounds, plane, true)
+    };
+    let lean = 0.5_f64.sqrt();
+    let faces = [
+        face(
+            &mut w,
+            &[
+                (top[0], true),
+                (top[1], true),
+                (top[2], true),
+                (top[3], true),
+                (top[4], true),
+            ],
+            Some((rims[1], false)),
+            a.1,
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+        ),
+        face(
+            &mut w,
+            &[
+                (bottom[3], false),
+                (bottom[2], false),
+                (bottom[1], false),
+                (bottom[0], false),
+            ],
+            Some((rims[0], true)),
+            a0.1,
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+        ),
+        face(
+            &mut w,
+            &[
+                (bottom[0], true),
+                (up[1], true),
+                (top[0], false),
+                (up[0], false),
+            ],
+            None,
+            a0.1,
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ),
+        face(
+            &mut w,
+            &[
+                (up[3], true),
+                (top[3], false),
+                (up[2], false),
+                (bottom[2], true),
+            ],
+            None,
+            d0.1,
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ),
+        face(
+            &mut w,
+            &[
+                (up[0], true),
+                (top[4], false),
+                (up[3], false),
+                (bottom[3], true),
+            ],
+            None,
+            a0.1,
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ),
+        face(
+            &mut w,
+            &[
+                (bottom[1], true),
+                (up[2], true),
+                (top[2], false),
+                (top[1], false),
+                (up[1], false),
+            ],
+            None,
+            b0.1,
+            [lean, 0.0, lean],
+            [0.0, 1.0, 0.0],
+        ),
+        wall,
+    ];
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('plate',#{shell})"));
+    w.file(&[solid])
+}
+
+/// The pin's `a_hole_that_touches_its_faces_outer_edge_at_one_vertex_is_in_the_outer_loop`
+/// (solidcraft#19165, a part from OpenCascade's booleans): the plate whose hole's top rim
+/// touches the top face's outer edge at one vertex builds as the closed solid it is written
+/// as, with no findings: its faces, edges and vertices, and its volume, the leaning prism less
+/// the hole, 10 x (10 + 15) / 2 x 5 - pi 2^2 x 5.
+#[test]
+fn a_hole_that_touches_its_faces_outer_edge_at_one_vertex_is_in_the_outer_loop() {
+    let s = built(&plate_with_a_hole_touching_an_edge());
+    assert_eq!(s.kind, SolidOrSheet::Solid);
+    let [regions, shells, faces, edges, vertices] = counts(&s);
+    assert_eq!([regions, shells, faces, edges, vertices], [2, 2, 7, 16, 10]);
+    let want = 625.0 - 20.0 * PI;
+    let v = vol(&s);
+    assert!((v - want).abs() < 1e-8 * want, "{v} against {want}");
 }

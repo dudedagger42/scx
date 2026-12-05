@@ -185,7 +185,9 @@ fn on_both_and_covering(cases: &[(f64, f64)]) {
         assert!(!t.branches.is_empty(), "turn {turn:?}: the surfaces meet");
         let mut lines: Vec<Vec<Point3>> = Vec::new();
         for b in &t.branches {
-            let pts: Vec<Point3> = params(b.curve.knots(), 8)
+            // The curve's own points, dense enough that the polyline through them stays
+            // within the tolerance of the curve on a long proved span.
+            let pts: Vec<Point3> = params(b.curve.knots(), 128)
                 .into_iter()
                 .map(|s| at(&b.curve, s))
                 .collect();

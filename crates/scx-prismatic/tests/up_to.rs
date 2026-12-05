@@ -272,3 +272,100 @@ fn a_stop_that_covers_only_part_is_refused_by_cause() {
     assert!(matches!(e, UpToCause::PartialShadow(_)), "{e:?}");
     assert_eq!(e.kind(), ErrorKind::Unsupported);
 }
+
+/// The side of an edge is proved along all of it, not at points (the pin's
+/// `the_side_of_a_cut_edge_is_proved_along_all_of_it`, for its `side_along`). A plate bounded
+/// at the top by the cubic Bezier through (0, 10), (3.1535, 11), (0.682, 12), (2.5855, 13):
+/// its `x'` is `30 (t - 0.53) (t - 0.595)`, so the curve turns back only for t in
+/// (0.53, 0.595), between the samples 1/2 and 5/8, and there the plate runs on past the curve
+/// along +y. At the samples t = k/8 the part along +y is at most -0.0285, so a check at them
+/// passes it. Under a curve that never turns back (middle points (1, 11), (2, 12)) the plate
+/// is behind it all along. The region takes the cubic in two halves (one turning more than a
+/// half turn is refused), so the turn back lies inside the second half's edge.
+#[test]
+fn the_side_of_a_cut_edge_is_proved_along_all_of_it() {
+    let x_rate = |t: f64| {
+        let [a, b, c, e] = [0.0, 3.1535, 0.682, 2.5855];
+        let u = 1.0 - t;
+        3.0 * (u * u * (b - a) + 2.0 * u * t * (c - b) + t * t * (e - c))
+    };
+    for k in 1..8 {
+        let t = f64::from(k) / 8.0;
+        assert!(x_rate(t) > 0.085, "{t} {}", x_rate(t));
+    }
+    assert!(x_rate(0.5625) < -0.03, "{}", x_rate(0.5625));
+    // The plates' sides of the curve's edges, along +y.
+    let sides = |c1: [f64; 2], c2: [f64; 2]| {
+        let p = |q: [f64; 2]| Point2::new(q[0], q[1]);
+        // The cubic in its two halves at t = 1/2 (de Casteljau): a region takes a cubic
+        // that turns less than a half turn, and the folded one turns more.
+        let mid = |a: [f64; 2], b: [f64; 2]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+        let (q0, q3) = ([0.0, 10.0], [2.5855, 13.0]);
+        let (m01, m12, m23) = (mid(q0, c1), mid(c1, c2), mid(c2, q3));
+        let (m012, m123) = (mid(m01, m12), mid(m12, m23));
+        let half = mid(m012, m123);
+        let region = Region::new(
+            vec![
+                Segment::cubic(p(q0), p(m01), p(m012), p(half)),
+                Segment::cubic(p(half), p(m123), p(m23), p(q3)),
+                Segment::line(p([2.5855, 13.0]), p([2.5855, 0.0])),
+                Segment::line(p([2.5855, 0.0]), p([0.0, 0.0])),
+                Segment::line(p([0.0, 0.0]), p([0.0, 10.0])),
+            ],
+            vec![],
+            doc().resolution(),
+        )
+        .unwrap();
+        let body = extrude(
+            &region,
+            &plane(),
+            Span::new(Length::from_mm(0.0), Length::from_mm(1.0)),
+            &mut PlainCx::new().cx(&doc()),
+        )
+        .unwrap()
+        .body;
+        let mut out = Vec::new();
+        for edge in body.edges() {
+            let curved = matches!(
+                edge.shape(),
+                scx_brep::EdgeShape::Curve { curve, .. } if !matches!(curve, scx_curve::Curve::Line(_))
+            );
+            if !curved {
+                continue;
+            }
+            for (i, u) in edge.uses().enumerate() {
+                if matches!(u.face().surface(), scx_surface::Surface::Plane(_)) {
+                    let s = scx_prismatic::side(
+                        edge,
+                        i,
+                        Vec3::new(0.0, 1.0, 0.0),
+                        &mut Budget::unlimited(),
+                        &mut scx_prismatic::Work::default(),
+                    )
+                    .unwrap();
+                    out.push(s);
+                }
+            }
+        }
+        out
+    };
+    // Two caps, two halves each: the first half behind all along, the second turning back
+    // inside it.
+    let folded = sides([3.1535, 11.0], [0.682, 12.0]);
+    assert_eq!(folded.len(), 4, "{folded:?}");
+    let mixed = folded
+        .iter()
+        .filter(|&&s| s == scx_prismatic::Side::Mixed)
+        .count();
+    let behind = folded
+        .iter()
+        .filter(|&&s| s == scx_prismatic::Side::Behind)
+        .count();
+    assert_eq!((mixed, behind), (2, 2), "{folded:?}");
+    let plain = sides([1.0, 11.0], [2.0, 12.0]);
+    assert_eq!(plain.len(), 4, "{plain:?}");
+    assert!(
+        plain.iter().all(|&s| s == scx_prismatic::Side::Behind),
+        "{plain:?}"
+    );
+}

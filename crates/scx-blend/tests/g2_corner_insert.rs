@@ -1,8 +1,8 @@
 // Written for solidcorex. Apache-2.0.
 //! Row `PT12`: a setback corner of G2 rounds goes through the insert. Three G2 rounds of
-//! radius 1 meet at the block corner `(10, 10, 10)`; the corner's fill is the G2 fill
-//! (`setback_fill_g2`, the pin's `fill_hole_to` at order 2), where the insert took the G1
-//! fill and refused (`ViaSetback { Ball, Section }`). Truth is closed form: equal rounds on
+//! radius 1 meet at the block corner `(10, 10, 10)`; the corner's fill is the G2 fill (since
+//! `PF911` the pin's order-2 least-energy fill, `fill_hole_with`, `order2_corner.rs`), where
+//! the insert took the G1 fill and refused (`ViaSetback { Ball, Section }`). Truth is closed form: equal rounds on
 //! square planes have the least setback `r` and the default `max(1.5 r, r + r / 4)`, so
 //! each round's rail ends at the corner are `1.5` along its edge and `1` off each face.
 //! The body is a sound solid, has one fill, and repeats bit for bit.

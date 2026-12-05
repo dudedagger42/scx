@@ -29,7 +29,9 @@ fn curve(degree: usize, knots: &[f64], pts: &[[f64; 3]], w: Option<&[f64]>) -> N
 }
 
 fn length(c: &NurbsCurve<3>, width: f64) -> (f64, f64) {
-    c.length_enclosure(width).unwrap().unwrap()
+    let b = c.length_bracket(c.domain(), width).unwrap();
+    assert!(b.short.is_none(), "{b:?}");
+    (b.lower, b.upper)
 }
 
 /// A polyline's length is its legs' sum; the enclosure holds it, within the width asked.
@@ -160,10 +162,9 @@ fn refusals() {
             .unwrap_err(),
         ProportionError::NoLength
     );
+    // an unclamped curve is bracketed as any other: its one span from the first point to the
+    // second
     let open = curve(1, &[0.0, 1.0, 2.0, 3.0], &[[0.0; 3], [1.0, 0.0, 0.0]], None);
-    assert_eq!(
-        open.length_enclosure(1e-6).unwrap_err(),
-        ProportionError::Unclamped
-    );
-    assert_eq!(c.length_enclosure(0.0), Ok(None));
+    let (lo, hi) = length(&open, 1e-9);
+    assert!(lo <= 1.0 && 1.0 <= hi, "{lo} {hi}");
 }

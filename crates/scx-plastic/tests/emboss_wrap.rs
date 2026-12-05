@@ -425,3 +425,151 @@ fn the_qualifying_search_names_the_wall_and_a_point_on_it() {
     .body;
     assert!(!has_cylinder_emboss_wall(&cube));
 }
+
+/// The pin's sleeve for PF114 (#24713): a cylinder of radius `R`, height 20, about z.
+fn short_rod(r: f64) -> Brep {
+    cylinder(
+        &frame([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        Length::from_mm(r),
+        Length::from_mm(20.0),
+        &doc(),
+    )
+    .unwrap()
+    .body
+}
+
+/// The short rod with the side past the plane `x = 1 + 0.4 z` cut off: the wall under a badge
+/// at `+y` is bounded by the two ellipse arcs where the plane meets the cylinder, which unroll
+/// to cosines.
+fn slanted_flat() -> Brep {
+    let s = 0.4;
+    let keep = block(
+        &frame(
+            [1.0 + s * 30.0, -30.0, 30.0],
+            [-1.0, 0.0, s],
+            [0.0, 1.0, 0.0],
+        ),
+        [60.0, 60.0, 60.0].map(Length::from_mm),
+        &doc(),
+    )
+    .unwrap()
+    .body;
+    with_cx(|cx| boolean(&short_rod(R), &keep, BooleanOp::Intersect, cx))
+        .unwrap()
+        .body
+}
+
+/// `body` less the box from `lo` to `hi`.
+fn cut_box(body: &Brep, lo: [f64; 3], hi: [f64; 3]) -> Brep {
+    let tool = block(
+        &frame(lo, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]].map(Length::from_mm),
+        &doc(),
+    )
+    .unwrap()
+    .body;
+    with_cx(|cx| boolean(body, &tool, BooleanOp::Subtract, cx))
+        .unwrap()
+        .body
+}
+
+/// The badge 4 x 5 at heights 5 to 10, on the wall at `+y`.
+fn badge() -> Region {
+    polygon(&[[-2.0, 5.0], [2.0, 5.0], [2.0, 10.0], [-2.0, 10.0]])
+}
+
+/// A badge raised and sunk by 1 changes `body` by its wrapped volume, and its cap lies on its
+/// radius.
+fn badge_wraps(body: &Brep) {
+    let v0 = volume(body);
+    for depth in [1.0, -1.0] {
+        let out = wrap(body, &[badge()], sketch(true), depth).unwrap();
+        close(
+            (volume(&out) - v0).abs(),
+            wrapped(20.0, R, R + depth),
+            1e-7,
+            &format!("depth {depth}"),
+        );
+    }
+}
+
+#[test]
+fn a_badge_wraps_onto_a_wall_a_slanted_flat_bounds() {
+    // PF114 (#24713): the wall is bounded by the flat's two ellipse arcs, read as the cosines
+    // they unroll to; the badge is clear of them, so it wraps to the closed form,
+    // 4 * 5 * (11^2 - 10^2) / 20 raised and (10^2 - 9^2) sunk.
+    let body = slanted_flat();
+    assert!(body.faces().len() >= 4);
+    badge_wraps(&body);
+}
+
+#[test]
+fn a_badge_across_a_slanted_flats_edge_is_refused() {
+    // The flat's edge runs at 60 degrees round from +x at z = 10 (cos = (1 + 4) / 10), through
+    // a badge whose middle is at 66 degrees, z = 8 to 12.
+    let body = slanted_flat();
+    let t = 66.0_f64.to_radians();
+    let (c, s) = (t.cos(), t.sin());
+    let across = frame([R * c, R * s, 0.0], [c, s, 0.0], [-s, c, 0.0]);
+    let rect = polygon(&[[-2.0, 8.0], [2.0, 8.0], [2.0, 12.0], [-2.0, 12.0]]);
+    assert_eq!(
+        wrap(&body, &[rect], across, -1.0).unwrap_err(),
+        EmbossCause::CrossesEdge { profile: 1 }
+    );
+    // the same badge wholly past the edge, on the flat's side, is off the wall
+    let past = polygon(&[[-14.0, 8.0], [-10.0, 8.0], [-10.0, 12.0], [-14.0, 12.0]]);
+    assert!(matches!(
+        wrap(&body, &[badge(), past], sketch(true), 1.0).unwrap_err(),
+        EmbossCause::NotFitting { profiles } if profiles == vec![2]
+    ));
+}
+
+#[test]
+fn a_deboss_that_would_break_through_a_thin_wall_is_refused() {
+    // A sleeve of radii 10 and 9.5 with a slot through its -x side: the wall is 0.5 thick, so
+    // a 1 deep deboss breaks into the bore; 0.25 stays inside it and removes
+    // 4 * 5 * (10^2 - 9.75^2) / 20.
+    let bore = cylinder(
+        &frame([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        Length::from_mm(9.5),
+        Length::from_mm(22.0),
+        &doc(),
+    )
+    .unwrap()
+    .body;
+    let sleeve = with_cx(|cx| boolean(&short_rod(R), &bore, BooleanOp::Subtract, cx))
+        .unwrap()
+        .body;
+    let body = cut_box(&sleeve, [-12.0, -1.0, -1.0], [-8.0, 1.0, 21.0]);
+    let v0 = volume(&body);
+    assert_eq!(
+        wrap(&body, &[badge()], sketch(true), -1.0).unwrap_err(),
+        EmbossCause::Meets { raised: false }
+    );
+    let out = wrap(&body, &[badge()], sketch(true), -0.25).unwrap();
+    close(
+        v0 - volume(&out),
+        wrapped(20.0, R, R - 0.25),
+        1e-7,
+        "sunk 0.25",
+    );
+}
+
+#[test]
+fn a_badge_wraps_onto_a_tube_with_a_slot_across_its_end() {
+    // A tube of radii 10 and 6 with a slot 2 wide through its top half along x: the outer wall
+    // is one face notched at +-x; the badge at +y below the slot is clear of it.
+    let bore = cylinder(
+        &frame([0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        Length::from_mm(6.0),
+        Length::from_mm(22.0),
+        &doc(),
+    )
+    .unwrap()
+    .body;
+    let tube = with_cx(|cx| boolean(&short_rod(R), &bore, BooleanOp::Subtract, cx))
+        .unwrap()
+        .body;
+    let body = cut_box(&tube, [-12.0, -1.0, 10.0], [12.0, 1.0, 21.0]);
+    badge_wraps(&body);
+}

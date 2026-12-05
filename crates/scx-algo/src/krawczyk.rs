@@ -186,17 +186,7 @@ where
     let Some(f) = value(mid.map(Ivl::from))? else {
         return Ok(None);
     };
-    let times = |row: &[f64; N], x: &[Ivl; N]| {
-        row.iter()
-            .zip(x)
-            .fold(Ivl::from(0.0), |s, (&r, &v)| s + Ivl::from(r) * v)
-    };
-    let cf: [Ivl; N] = c.map(|row| times(&row, &f));
-    // the first box: twice Newton's step from the middle, and a little more
-    let mut first = cf.map(|x| 2.0 * x.mag());
-    for (r, m) in first.iter_mut().zip(&mid) {
-        *r = round_up(*r + 1e-12 * (1.0 + m.abs()));
-    }
+    let first = first_radius(&mid, &c, &f);
     // #15009's widening first, so every box it proves is proved as before, to the bit; only
     // where its steps run out, the widening of the components that poke out, from the same
     // first step
@@ -215,6 +205,57 @@ where
         }
     }
     Ok(None)
+}
+
+/// The first box's radii about `mid` for the preconditioner `c` and `F(mid)` = `f`: twice
+/// Newton's step from the middle, and a little more ([`krawczyk_region`],
+/// [`krawczyk_by_component`]).
+fn first_radius<const N: usize>(mid: &[f64; N], c: &[[f64; N]; N], f: &[Ivl; N]) -> [f64; N] {
+    let times = |row: &[f64; N], x: &[Ivl; N]| {
+        row.iter()
+            .zip(x)
+            .fold(Ivl::from(0.0), |s, (&r, &v)| s + Ivl::from(r) * v)
+    };
+    let cf: [Ivl; N] = c.map(|row| times(&row, f));
+    let mut first = cf.map(|x| 2.0 * x.mag());
+    for (r, m) in first.iter_mut().zip(mid) {
+        *r = round_up(*r + 1e-12 * (1.0 + m.abs()));
+    }
+    first
+}
+
+/// Krawczyk's test about `mid` widening by component only: from [`krawczyk_region`]'s
+/// first box, after each step whose `K` is not strictly inside `Y`, only the radii of the
+/// components that poke out grow (to 1.5 times the larger of their own and `K`'s reach
+/// from `mid`, and a little more), for at most `steps` steps. The pin's `krawczyk_about`,
+/// which the weld foot's chain of boxes up the leg runs (one unknown often settles first,
+/// and widening it too spoils the other's contraction). The box proved and the box it ran
+/// on, or `None`.
+///
+/// # Errors
+///
+/// Those of `value` and `jacobian`.
+pub fn krawczyk_by_component<E, V, J, const N: usize>(
+    mid: [f64; N],
+    c: [[f64; N]; N],
+    mut value: V,
+    mut jacobian: J,
+    steps: usize,
+) -> Result<Option<ProvedRoot<N>>, E>
+where
+    V: FnMut([Ivl; N]) -> Result<Option<[Ivl; N]>, E>,
+    J: FnMut([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>, E>,
+{
+    let Some(f) = value(mid.map(Ivl::from))? else {
+        return Ok(None);
+    };
+    let first = first_radius(&mid, &c, &f);
+    Ok(
+        match inflate(&mid, &c, &f, first, Growth::Out, steps, &mut jacobian)? {
+            Some(Attempt::Proved(p)) => Some(p),
+            Some(Attempt::Ended | Attempt::Out { .. }) | None => None,
+        },
+    )
 }
 
 /// One step of Krawczyk's test ([`krawczyk_region`]).
@@ -365,6 +406,103 @@ pub fn contraction<T: KNumber, const N: usize>(
         q = cmax(q, row);
     }
     (cm, q)
+}
+
+/// The column scales of a Jacobian `jm` (rows: equations, columns: unknowns): `d_j = 1 /
+/// max_k |jm_kj|`, the step in unknown `j` that moves the system by about one unit
+/// (tangency-labs/solidcraft#13692). `None` where an entry is not finite, or a scale is not
+/// a positive normal number (a zero column).
+pub fn column_scales<const N: usize>(jm: &[[f64; N]; N]) -> Option<[f64; N]> {
+    let mut d = [0.0_f64; N];
+    for (j, dj) in d.iter_mut().enumerate() {
+        let mut big = 0.0_f64;
+        for row in jm {
+            let v = row.get(j).copied().unwrap_or(f64::NAN).abs();
+            if !v.is_finite() {
+                return None;
+            }
+            big = cmax(big, v);
+        }
+        let scale = 1.0 / big;
+        if !(scale.is_normal() && scale > 0.0) {
+            return None;
+        }
+        *dj = scale;
+    }
+    Some(d)
+}
+
+/// An upper bound on the norm of `C` induced by the scaled maximum norm `|x|_d = max_i
+/// |x_i| / d_i` (every `d_i` positive): `max_i sum_j |C_ij| d_j / d_i`, each ratio, product
+/// and sum rounded up (tangency-labs/solidcraft#13692). Krawczyk's theorem holds in any
+/// norm [Moore 1977; Neumaier 1990]: with this bound below 1, `I - C` is invertible,
+/// the root in a box that `K` maps inside itself is unique, and `x = b + C x` has `|x|_d
+/// <= |b|_d / (1 - q)`.
+pub fn scaled_contraction<T: KNumber, const N: usize>(c: &[[T; N]; N], d: &[f64; N]) -> f64 {
+    let mut q = 0.0_f64;
+    for (ci, &di) in c.iter().zip(d) {
+        let mut row = 0.0_f64;
+        for (cij, &dj) in ci.iter().zip(d) {
+            row = round_up(row + round_up(cij.hull().mag() * round_up(dj / di)));
+        }
+        q = cmax(q, row);
+    }
+    q
+}
+
+/// [`contraction`], with the norm its `q` is taken in (tangency-labs/solidcraft#13692):
+/// the maximum norm (`None`, bit for bit [`contraction`]'s) where that is below 1; else
+/// the maximum norm scaled by the columns of `jm` (the Jacobian the preconditioner `y`
+/// inverts; [`column_scales`], `Some(d)`) where that is smaller. The unknowns of one system
+/// can be on very different scales (a torus's parameter normalised to a whole turn of a
+/// 1100 mm circle beside a plane's in millimetres): the plain row sums of `C` then add an
+/// entry in millimetres per turn to one in turns per turn, and come out over 1 however
+/// narrow the box, while `C` contracts by far less than 1 in the norm that weighs each
+/// unknown by its own scale. Both are norms, so either proves the theorem; a caller bounds
+/// `x = b + C x` in the norm `q` was taken in ([`radii_in`]).
+pub fn contraction_in<T: KNumber, const N: usize>(
+    y: &[[f64; N]; N],
+    jac: &[[T; N]; N],
+    jm: &[[f64; N]; N],
+) -> ([[T; N]; N], f64, Option<[f64; N]>) {
+    let (cm, q) = contraction(y, jac);
+    if q < 1.0 {
+        return (cm, q, None);
+    }
+    let Some(d) = column_scales(jm) else {
+        return (cm, q, None);
+    };
+    let qd = scaled_contraction(&cm, &d);
+    if qd < q {
+        (cm, qd, Some(d))
+    } else {
+        (cm, q, None)
+    }
+}
+
+/// Radii `r_j >= |x_j|` for the solution of `x = b + C x`, from `b_mag[i] >= |b_i|` and
+/// `gap <= 1 - q`, `q` the norm of `C` in the norm [`contraction_in`] gave (`scales`): in
+/// the maximum norm (`None`) every radius is `max_i |b_i| / gap`, the certificate's and the
+/// tube's bound as before; in the scaled one `r_j = d_j max_i (|b_i| / d_i) / gap`. Every
+/// operation is rounded up.
+pub fn radii_in<const N: usize>(b_mag: &[f64; N], gap: f64, scales: Option<&[f64; N]>) -> [f64; N] {
+    match scales {
+        None => {
+            let mut rho = 0.0_f64;
+            for &b in b_mag {
+                rho = cmax(rho, b);
+            }
+            [round_up(rho / gap); N]
+        }
+        Some(d) => {
+            let mut rho = 0.0_f64;
+            for (&b, &di) in b_mag.iter().zip(d) {
+                rho = cmax(rho, round_up(b / di));
+            }
+            let rho = round_up(rho / gap);
+            d.map(|dj| round_up(rho * dj))
+        }
+    }
 }
 
 /// `start_i − Σ_j y_ij g_j`, each term subtracted from `start_i` in `j`'s order: the first
@@ -648,6 +786,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)] // test
 
     use super::*;
+    use scx_num::interval::round_down;
 
     /// The pin's `Result`, over the layer-0 error.
     type Result<T> = core::result::Result<T, NumError>;
@@ -760,6 +899,24 @@ mod tests {
         }
     }
 
+    /// Widening by component alone ([`krawczyk_by_component`]) proves [`coupled`]'s root
+    /// too, inside its region; with one step, the first box, it is not proved.
+    #[test]
+    fn widening_by_component_alone_proves_a_coupled_root() {
+        let (mid, c, value, jacobian) = coupled();
+        let p = krawczyk_by_component(mid, c, value, jacobian, 16)
+            .unwrap()
+            .unwrap();
+        for (b, r) in p.root.iter().zip(&p.region) {
+            assert!(
+                b.lo <= 0.0 && 0.0 <= b.hi && r.lo < b.lo && b.hi < r.hi,
+                "{p:?}"
+            );
+        }
+        let once = krawczyk_by_component(mid, c, value, jacobian, 1).unwrap();
+        assert!(once.is_none(), "{once:?}");
+    }
+
     /// Where the first widening proves a box, the second is never tried: `x² − 2` about 1.4
     /// proves on the first step, with one Jacobian call.
     #[test]
@@ -778,5 +935,59 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 1);
         assert!(p.root[0].lo <= 2.0_f64.sqrt() && 2.0_f64.sqrt() <= p.root[0].hi);
+    }
+
+    /// Two unknowns on scales 1000 apart (#13692): a turn's parameter `u`, moving the
+    /// system 1000 per unit, beside a length `p`, moving it 1 per unit. Over a box whose
+    /// Jacobian is `[[1000 ± 1.5, -1], [±1.5, -1]]` (`Y` its middle's inverse), `C = I - Y
+    /// J` is `[[±0.003, 0], [±1.5, 0]]`: its plain row sums are 1.5, which proves nothing,
+    /// while in the norm scaled by the columns (`d = (1/1000, 1)`) they are 0.003 and
+    /// 0.0015. The radii of `x = b + C x` in that norm hold the exact solution for every
+    /// `C` and `b` in their intervals (a grid of corners and middles).
+    #[test]
+    fn a_contraction_over_unknowns_of_different_scales_is_taken_in_their_own() {
+        let jac = [
+            [Ivl::new(998.5, 1001.5), Ivl::from(-1.0)],
+            [Ivl::new(-1.5, 1.5), Ivl::from(-1.0)],
+        ];
+        let jm = jac.map(|row| row.map(Ivl::mid));
+        let y = [[1.0e-3, -1.0e-3], [0.0, -1.0]];
+        let (_, plain) = contraction(&y, &jac);
+        assert!(plain >= 1.5, "{plain}");
+        let (c, q, scales) = contraction_in(&y, &jac, &jm);
+        let d = scales.unwrap();
+        assert_eq!(d, [1.0e-3, 1.0]);
+        assert!(q < 0.0031, "{q}");
+        // where the plain row sums contract, they are kept, bit for bit
+        let narrow = [
+            [Ivl::new(999.9, 1000.1), Ivl::from(-1.0)],
+            [Ivl::new(-0.1, 0.1), Ivl::from(-1.0)],
+        ];
+        let (c0, q0) = contraction(&y, &narrow);
+        assert_eq!(contraction_in(&y, &narrow, &jm), (c0, q0, None));
+        // x = b + C x: x0 = b0 / (1 - c00), x1 = b1 + c10 x0, within the radii
+        let b_mag = [1.0e-4, 0.5];
+        let gap = round_down(1.0 - q);
+        let r = radii_in(&b_mag, gap, Some(&d));
+        let plain_r = radii_in(&b_mag, round_down(1.0 - q0), None);
+        assert_eq!(plain_r[0], plain_r[1]);
+        let at = |iv: Ivl, t: f64| iv.lo + (iv.hi - iv.lo) * t;
+        let ts = [0.0, 0.25, 0.5, 0.75, 1.0];
+        for &t00 in &ts {
+            for &t10 in &ts {
+                for &tb0 in &ts {
+                    for &tb1 in &ts {
+                        let (c00, c10) = (at(c[0][0], t00), at(c[1][0], t10));
+                        let b0 = b_mag[0] * (2.0 * tb0 - 1.0);
+                        let b1 = b_mag[1] * (2.0 * tb1 - 1.0);
+                        let x0 = b0 / (1.0 - c00);
+                        let x1 = b1 + c10 * x0;
+                        assert!(x0.abs() <= r[0] && x1.abs() <= r[1], "{x0} {x1} {r:?}");
+                    }
+                }
+            }
+        }
+        // the scale-blind radius of the turn's unknown is a thousand times the scaled one
+        assert!(r[0] < 1.0e-3 * plain_r[0] * 1.01, "{r:?} {plain_r:?}");
     }
 }

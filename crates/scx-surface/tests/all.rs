@@ -2,6 +2,7 @@
 //! All of this crate's integration tests as one test program: each file of `tests/` is a module
 //! here. `cargo xtask test-list` rewrites this list; `cargo xtask lint` fails on a file missing.
 
+mod about_axis;
 mod any_curve;
 mod approximate_exact;
 mod arcs_on_planes;
@@ -28,6 +29,7 @@ mod nurbs_curve_hits;
 mod nurbs_feet;
 mod nurbs_hits;
 mod nurbs_invert;
+mod nurbs_stretches;
 mod offset;
 mod offset_definition;
 mod offset_nurbs_b3;
@@ -38,7 +40,11 @@ mod plane_patch_tp;
 mod project;
 mod recognize;
 mod ruled_strip;
+mod seam_moved_extrusion;
+mod skinned;
 mod src_b_truth;
+mod surface_shape;
+mod sweep_along;
 mod tangent_field;
 mod tangent_side;
 mod tp_src_e_nurbs;

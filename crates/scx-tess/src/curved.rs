@@ -46,6 +46,7 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3, sqrt};
 use scx_nurbs::Approach;
+use scx_nurbs_surface::{NurbsSurface, NurbsSurfaceError, ParamAxis};
 use scx_surface::Surface;
 
 use crate::cdt::{CdtError, triangulate};
@@ -494,12 +495,48 @@ fn off_pole(uv: [Point2; 3], pole: [bool; 3]) -> Option<Point2> {
     (n > 0.0).then(|| Point2::new(x / n, y / n))
 }
 
+/// The normal a triangle's corner on a pole gets ([`pole_normal`]).
+enum AtPole {
+    /// The surface's limit normal along the triangle's way in.
+    Limit(Vec3),
+    /// The net's limit was refused (a pole of order above three, or one its enclosure cannot
+    /// read): the corner takes the mean of the face's triangles' normals there
+    /// ([`average_poles`]), and the face is named in [`crate::PlanStats::averaged_poles`].
+    Refused(NurbsSurfaceError),
+    /// An analytic surface's first-order limit does not point: the normal at the middle.
+    None,
+}
+
+/// The net whose points are `surface`'s exactly: a NURBS surface's own, a blend's placed net.
+fn net_of(surface: &Surface) -> Option<&NurbsSurface<3>> {
+    match surface {
+        Surface::Nurbs(n) => Some(n),
+        Surface::Procedural(p) => p.exact_net(),
+        // The analytic kinds (and any later one) have no net of their own here.
+        _ => None,
+    }
+}
+
 /// The surface's limit normal at the pole corner `uv`, along the way a triangle whose corners
-/// off the pole average `off` comes in (the pin's `PoleRule::Limit`), or `None` where it has
-/// none. Along the pole's line one first partial is zero, say `s_u` at `v = v0`, so
+/// off the pole average `off` comes in (the pin's `PoleRule::Limit`), `reach` how near a pole
+/// a side is taken as one (the face's zone).
+///
+/// On a net it is the pin's `limit_normal`: the triangle's own point of the pole (its foot:
+/// `uv` with the collapsed parameter moved to `off`'s) and the first term of `S_u × S_v`'s
+/// expansion from there toward `off` that is certified not to vanish, to order three
+/// ([`NurbsSurface::pole_normal`]). The net's refusal is [`AtPole::Refused`].
+///
+/// On an analytic surface the pole is of first order (a sphere's, an apex's). Along the
+/// pole's line one first partial is zero, say `s_u` at `v = v0`, so
 /// `s_u × s_v = (v - v0) (s_uv × s_v + ...)`: the limit is `s_uv × s_v` at the foot, the
 /// pole's point at the triangle's `u`, its sign that of the normal at the middle `g`.
-fn pole_normal(surface: &Surface, uv: Point2, off: Point2, g: Point2) -> Option<Vec3> {
+fn pole_normal(surface: &Surface, uv: Point2, off: Point2, g: Point2, reach: f64) -> AtPole {
+    if let Some(net) = net_of(surface) {
+        return match net_limit(net, uv, off, reach) {
+            Ok(n) => AtPole::Limit(n),
+            Err(e) => AtPole::Refused(e),
+        };
+    }
     let side = |from: f64, to: f64| {
         if to >= from {
             Approach::Above
@@ -508,7 +545,9 @@ fn pole_normal(surface: &Surface, uv: Point2, off: Point2, g: Point2) -> Option<
         }
     };
     let here = surface.jet::<1>(uv, [side(uv.x, off.x), side(uv.y, off.y)]);
-    let (su, sv) = (here.get(1, 0)?, here.get(0, 1)?);
+    let (Some(su), Some(sv)) = (here.get(1, 0), here.get(0, 1)) else {
+        return AtPole::None;
+    };
     // The pole's line runs along the parameter whose partial vanishes on it.
     let along_u = su.length_squared() <= sv.length_squared();
     let foot = if along_u {
@@ -517,21 +556,83 @@ fn pole_normal(surface: &Surface, uv: Point2, off: Point2, g: Point2) -> Option<
         Point2::new(uv.x, off.y)
     };
     let j = surface.jet::<2>(foot, [side(foot.x, off.x), side(foot.y, off.y)]);
-    let (su, sv) = (j.get(1, 0)?, j.get(0, 1)?);
-    let (suu, suv, svv) = (j.get(2, 0)?, j.get(1, 1)?, j.get(0, 2)?);
-    let d = if along_u {
-        suv.cross(sv) + su.cross(svv)
-    } else {
-        suu.cross(sv) + su.cross(suv)
+    let limit = || {
+        let (su, sv) = (j.get(1, 0)?, j.get(0, 1)?);
+        let (suu, suv, svv) = (j.get(2, 0)?, j.get(1, 1)?, j.get(0, 2)?);
+        let d = if along_u {
+            suv.cross(sv) + su.cross(svv)
+        } else {
+            suu.cross(sv) + su.cross(suv)
+        };
+        let n = d.normalized()?.as_vec();
+        let mid = surface.normal(g, [Approach::Above; 2])?.as_vec();
+        Some(if n.dot(mid) < 0.0 { -n } else { n })
     };
-    let n = d.normalized()?.as_vec();
-    let mid = surface.normal(g, [Approach::Above; 2])?.as_vec();
-    Some(if n.dot(mid) < 0.0 { -n } else { n })
+    limit().map_or(AtPole::None, AtPole::Limit)
+}
+
+/// [`pole_normal`] on a net: the foot is `uv` with the parameter the net is collapsed along
+/// there (u first, as the pin's `pole_dir`) moved to `off`'s, and the way in runs from it to
+/// `off`. Oriented along `S_u × S_v`, as [`Surface::normal`].
+fn net_limit(
+    net: &NurbsSurface<3>,
+    uv: Point2,
+    off: Point2,
+    reach: f64,
+) -> Result<Vec3, NurbsSurfaceError> {
+    let collapse = net.collapse([uv.x, uv.y], reach)?;
+    let foot = if collapse.along(ParamAxis::U) {
+        Point2::new(off.x, uv.y)
+    } else if collapse.along(ParamAxis::V) {
+        Point2::new(uv.x, off.y)
+    } else {
+        uv
+    };
+    let n = net.pole_normal([foot.x, foot.y], [off.x - foot.x, off.y - foot.y], reach)?;
+    let [x, y, z] = n.normal;
+    Ok(Vec3::new(x, y, z))
+}
+
+/// Gives each corner of `averaged` (a triangle's index in `mesh`, the mesh index of its pole
+/// corner) the area-weighted mean of the normals of the face's triangles (those from
+/// `from` on, as the mesh holds them) with a corner at that pole's point: the pin's
+/// `averaged_normal`. `None` where they have no area to average a normal from.
+fn average_poles(mesh: &mut Mesh, from: usize, averaged: &[(usize, u32)]) -> Option<()> {
+    for &(t, at) in averaged {
+        let p = *mesh.positions.get(at as usize)?;
+        let mut sum = Vec3::ZERO;
+        for tri in mesh.triangles.get(from..)? {
+            let q = tri.map(|i| mesh.positions.get(i as usize).copied());
+            let [Some(a), Some(b), Some(c)] = q else {
+                return None;
+            };
+            if [a, b, c].contains(&p) {
+                sum += (b - a).cross(c - a);
+            }
+        }
+        let n = sum.normalized()?.as_vec();
+        let corners = *mesh.triangles.get(t)?;
+        let normals = mesh.normals.get_mut(t)?;
+        for (m, i) in normals.iter_mut().zip(corners) {
+            if i == at {
+                *m = n;
+            }
+        }
+    }
+    Some(())
 }
 
 fn centroid(uv: [Point2; 3]) -> Point2 {
     let [a, b, c] = uv;
     Point2::new((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0)
+}
+
+/// A pole point of a face whose net refused its limit normal ([`Points::averaged`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AveragedPoint {
+    pub(crate) point: Point3,
+    pub(crate) uv: Vec<Point2>,
+    pub(crate) reason: NurbsSurfaceError,
 }
 
 /// One triangle's corners.
@@ -548,6 +649,14 @@ pub(crate) struct Beside {
     pub(crate) side: [u32; 2],
     pub(crate) normal: Vec3,
     pub(crate) face: FaceId,
+}
+
+/// A boundary segment asked to be cut: its edge's points as mesh indices `from, to`, cut at the
+/// fraction `at` of its parameters from `from`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Split {
+    pub(crate) ends: [u32; 2],
+    pub(crate) at: f64,
 }
 
 /// One face's points, kept from face to face.
@@ -568,15 +677,27 @@ pub(crate) struct Points {
     pub(crate) sided: bool,
     /// The points in the scaled `uv` the triangulation runs in.
     pub(crate) xy: Vec<Point2>,
-    /// Ring boundaries in `uv`, `[from, to)` per loop.
+    /// Each loop's points in loop order, `[from, to)` of [`Points::order`] per loop.
     rings: Vec<(usize, usize)>,
+    /// The loops' points in loop order: a point two loops touch at, or one a loop passes twice
+    /// (a slit's), is one point named in each place ([`Points::weld`]).
+    order: Vec<u32>,
+    /// Scratch for [`Points::weld`]: each boundary point's mesh index and `uv` bits.
+    keys: Vec<(u32, [u64; 2], u32)>,
     /// One row's crossings.
     pub(crate) cross: [Vec<f64>; 3],
     /// The smallest angle to shape the face to ([`crate::shape`]), none to leave it.
     pub(crate) shape: Option<f64>,
-    /// The boundary segments shaping asked to cut, as mesh index pairs, kept across faces
-    /// until the edges are cut.
-    pub(crate) splits: Vec<[u32; 2]>,
+    /// The boundary segments shaping and the pole caps asked to cut, kept across faces until
+    /// the edges are cut.
+    pub(crate) splits: Vec<Split>,
+    /// The triangles of the face's pole caps ([`crate::cap`]), kept as they are: each round's
+    /// triangulation leaves them out (they lie beyond the caps' rings) and takes them in.
+    pub(crate) fans: Vec<[u32; 3]>,
+    /// The sides of the pole caps' rings, each with how often it was halved from a side of the
+    /// ring as made ([`crate::shape`] halves one at most [`crate::shape::MOST_RING_SPLITS`]
+    /// times).
+    pub(crate) ring: Vec<([u32; 2], u8)>,
     /// Chords to split at their middle, as mesh index pairs, the lower first: sides of this
     /// face's triangles that another face's are too. Set for one face meshed again.
     pub(crate) apart: Vec<[u32; 2]>,
@@ -592,6 +713,44 @@ pub(crate) struct Points {
     pub(crate) across: Vec<([u32; 2], Vec3)>,
     /// The face's sharpest triangle where it is left sharper than [`Points::shape`].
     pub(crate) unshaped: Option<f64>,
+    /// The pole points of the face [`refine`] last meshed whose net refused its limit normal,
+    /// each with the `uv` of its corners there and the net's reason (the pin's
+    /// `averaged_poles`).
+    pub(crate) averaged: Vec<AveragedPoint>,
+    /// The face's display guides as chains of point indices ([`crate::guided`]), each two in
+    /// a row a segment: renumbered when points are taken out ([`Points::drop`]) and given the
+    /// middle where a side on one is cut ([`split`]), so they stay the triangles' sides.
+    pub(crate) guides: Vec<Vec<u32>>,
+    /// The sides of the crease lines laid in the face ([`crate::grid`]), each as its segments
+    /// name it: no edge's, so a point that would cut one has it halved in the face ([`split`]),
+    /// not asked of the edges.
+    pub(crate) creases: Vec<[u32; 2]>,
+    /// Each triangle the faces' meshing wrote, with its corners' `uv`, when asked for
+    /// (the display isoparm lines, [`crate::isoparms`]).
+    pub(crate) written: Option<Vec<Written>>,
+}
+
+/// A triangle written to the mesh for `face`, as the mesh has it (in its order of corners): its
+/// corners' places, `uv` and whether each is a pole, so a line of constant parameter can be cut
+/// by it. Found again in the finished mesh by its face and places, which no renumbering of the
+/// points changes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Written {
+    pub(crate) face: FaceId,
+    pub(crate) at: [Point3; 3],
+    pub(crate) uv: [Point2; 3],
+    pub(crate) pole: [bool; 3],
+}
+
+impl Written {
+    pub(crate) const fn new(
+        face: FaceId,
+        at: [Point3; 3],
+        uv: [Point2; 3],
+        pole: [bool; 3],
+    ) -> Self {
+        Self { face, at, uv, pole }
+    }
 }
 
 impl Points {
@@ -606,6 +765,63 @@ impl Points {
         }
     }
 
+    /// Each loop's points, in loop order.
+    pub(crate) fn loops(&self) -> impl Iterator<Item = &[u32]> {
+        self.rings
+            .iter()
+            .map(|&(from, to)| self.order.get(from..to).unwrap_or_default())
+    }
+
+    /// Sets the loops to the runs `[from, to)` of the points.
+    #[cfg(test)]
+    pub(crate) fn set_rings(&mut self, rings: &[(usize, usize)]) {
+        self.rings = rings.to_vec();
+        self.order = (0..).take(self.uv.len()).collect();
+    }
+
+    /// Makes each boundary point repeated at another place of the loops (the same mesh index at
+    /// the same `uv`: two loops touching at a vertex they share, or a slit a loop runs out along
+    /// and back) one point, which the segments and loops name in each place: the triangulation
+    /// takes two points at one place as one (the pin's `closed_boundary` welding, which joins
+    /// nodes at one `(u, v)`). A seam's two uses, a period apart in `uv`, and a pole's copies
+    /// along its line stay apart. Only points of one mesh index are compared, so a repeat
+    /// costs one sort of the boundary.
+    fn weld(&mut self) -> Option<()> {
+        let key = |q: &Point2| [(q.x + 0.0).to_bits(), (q.y + 0.0).to_bits()];
+        self.keys.clear();
+        for ((k, m), q) in (0u32..).zip(&self.mesh).zip(&self.uv) {
+            if let Some(m) = m {
+                self.keys.push((*m, key(q), k));
+            }
+        }
+        self.keys.sort_unstable();
+        let mut alias: Option<Vec<u32>> = None;
+        for w in self.keys.windows(2) {
+            if let [(ma, qa, ka), (mb, qb, kb)] = *w
+                && ma == mb
+                && qa == qb
+            {
+                let a = alias.get_or_insert_with(|| (0..).take(self.uv.len()).collect());
+                // The first of a run of repeats is kept, every later one named by it.
+                let first = *a.get(ka as usize)?;
+                *a.get_mut(kb as usize)? = first;
+            }
+        }
+        let Some(alias) = alias else {
+            return Some(());
+        };
+        for i in self
+            .segments
+            .iter_mut()
+            .flatten()
+            .chain(self.order.iter_mut())
+        {
+            *i = *alias.get(*i as usize)?;
+        }
+        let gone: Vec<bool> = (0u32..).zip(&alias).map(|(k, &a)| a != k).collect();
+        self.drop(&gone)
+    }
+
     fn clear(&mut self) {
         self.uv.clear();
         self.at.clear();
@@ -613,8 +829,30 @@ impl Points {
         self.pole.clear();
         self.segments.clear();
         self.rings.clear();
+        self.order.clear();
+        self.fans.clear();
+        self.ring.clear();
+        self.guides.clear();
+        self.creases.clear();
         self.sided = false;
         self.unshaped = None;
+        self.averaged.clear();
+    }
+
+    /// Names the pole point `at` (a corner at `uv`) as one whose net refused its limit normal.
+    fn refuse_pole(&mut self, at: Point3, uv: Point2, reason: NurbsSurfaceError) {
+        match self.averaged.iter_mut().find(|a| a.point == at) {
+            Some(a) => {
+                if !a.uv.contains(&uv) {
+                    a.uv.push(uv);
+                }
+            }
+            None => self.averaged.push(AveragedPoint {
+                point: at,
+                uv: vec![uv],
+                reason,
+            }),
+        }
     }
 
     /// Loads a planar face's points (`uv`, places and mesh indices) and boundary segments,
@@ -647,8 +885,8 @@ impl Points {
         self.pole.pop();
     }
 
-    /// Takes out the points marked in `gone`, none of them a segment's end.
-    fn drop(&mut self, gone: &[bool]) -> Option<()> {
+    /// Takes out the points marked in `gone`, none of them a segment's or a fan's corner.
+    pub(crate) fn drop(&mut self, gone: &[bool]) -> Option<()> {
         fn keep<T>(v: &mut Vec<T>, gone: &[bool]) {
             let mut g = gone.iter();
             v.retain(|_| !g.next().copied().unwrap_or(false));
@@ -660,6 +898,21 @@ impl Points {
             kept += u32::from(!g);
         }
         for i in self.segments.iter_mut().flatten() {
+            *i = *at.get(*i as usize)?;
+        }
+        for i in self.guides.iter_mut().flatten() {
+            *i = *at.get(*i as usize)?;
+        }
+        for i in self.creases.iter_mut().flatten() {
+            *i = *at.get(*i as usize)?;
+        }
+        for i in self.fans.iter_mut().flatten() {
+            *i = *at.get(*i as usize)?;
+        }
+        for i in self.ring.iter_mut().flat_map(|r| r.0.iter_mut()) {
+            *i = *at.get(*i as usize)?;
+        }
+        for i in &mut self.order {
             *i = *at.get(*i as usize)?;
         }
         keep(&mut self.uv, gone);
@@ -848,7 +1101,9 @@ pub(crate) fn gather(
                     let next = if k + 1 == to { from } else { k + 1 };
                     s.segments.push([k as u32, next as u32]);
                 }
-                s.rings.push((from, to));
+                let at = s.order.len();
+                s.order.extend((from as u32)..(to as u32));
+                s.rings.push((at, s.order.len()));
             }
         }
     }
@@ -865,6 +1120,7 @@ pub(crate) fn gather(
             *p = true;
         }
     }
+    s.weld().ok_or_else(lost)?;
 
     Ok(chord)
 }
@@ -890,6 +1146,18 @@ pub(crate) fn refine(
     let mut fallback = fallback;
     let defect = |d: TessDefect| TessError::Defect(d);
     let lost = || defect(TessDefect::Triangulation { face: id });
+    let failed = |f: CdtError| match f {
+        CdtError::Duplicate { .. } => defect(TessDefect::Duplicate { face: id }),
+        CdtError::Crossing => defect(TessDefect::Crossing { face: id }),
+        // The mesher's own points and segments are finite and in range: as before the
+        // entry was public, any of these is the triangulation's fault.
+        CdtError::Lost
+        | CdtError::Parity
+        | CdtError::NotFinite { .. }
+        | CdtError::TooLarge { .. }
+        | CdtError::NoSuchPoint { .. } => lost(),
+        CdtError::Exhausted(e) => e.into(),
+    };
     let surface = face.surface();
     let mut tris;
     let mut worst: f64;
@@ -905,6 +1173,27 @@ pub(crate) fn refine(
     } else {
         0.0
     };
+    // A shaped face's poles are capped by fans its rounds keep ([`crate::cap`]): a triangle
+    // of one passes as every other must. A face with a cap not made yet is not shaped this time:
+    // it is meshed again once its edges are cut, and shaping toward an uncapped pole, where
+    // `uv` crowds, only adds points.
+    let mut shaping = s.shape;
+    if let Some(min) = s.shape
+        && s.fans.is_empty()
+        && s.pole.contains(&true)
+    {
+        let holds = |c: &Corners| {
+            let [a, b, cc] = c.at;
+            let longest = (b - a)
+                .length()
+                .max((cc - b).length())
+                .max((a - cc).length());
+            longest <= zone || (bound(c).is_some() && !along_ruling(c, longest, size, surface))
+        };
+        if !crate::cap::fan_poles(s, surface, min, chord.mm(), &holds).ok_or_else(lost)? {
+            shaping = None;
+        }
+    }
     // Every triangle held to the chord, then, when shaped, a round of shaping points and the
     // chord again, until a round adds none. Then the folds, and all of it again for the points
     // mending them moved.
@@ -922,22 +1211,15 @@ pub(crate) fn refine(
                     needed: s.xy.len() as f64,
                 }));
             }
-            tris = triangulate(&s.xy, &s.segments, budget).map_err(|f| match f {
-                CdtError::Duplicate { .. } => defect(TessDefect::Duplicate { face: id }),
-                CdtError::Crossing => defect(TessDefect::Crossing { face: id }),
-                // The mesher's own points and segments are finite and in range: as before the
-                // entry was public, any of these is the triangulation's fault.
-                CdtError::Lost
-                | CdtError::Parity
-                | CdtError::NotFinite { .. }
-                | CdtError::TooLarge { .. }
-                | CdtError::NoSuchPoint { .. } => lost(),
-                CdtError::Exhausted(e) => e.into(),
-            })?;
+            tris = triangulate(&s.xy, &s.segments, budget).map_err(failed)?;
             let mut added = Vec::new();
             worst = 0.0;
             leaning.clear();
             tris.retain(|t| !pole_pair(s, *t));
+            if shaping.is_some() {
+                crate::shape::flip_in_space(s, &mut tris).ok_or_else(lost)?;
+            }
+            tris.extend_from_slice(&s.fans);
             for t in &tris {
                 let c = corners(s, *t).ok_or_else(lost)?;
                 // A triangle whose sides are all within the resolution is a point to the body:
@@ -987,9 +1269,9 @@ pub(crate) fn refine(
                 s.push(g, surface.point(g), None, false);
             }
         }
-        if let Some(min) = s.shape
+        if let Some(min) = shaping
             && shaped < crate::shape::ROUNDS
-            && shape_round(s, &tris, min, scale, zone, surface).ok_or_else(lost)?
+            && shape_round(s, &tris, min, scale, zone, surface, budget).map_err(failed)?
         {
             shaped += 1;
             continue;
@@ -1017,6 +1299,10 @@ pub(crate) fn refine(
     let flip = crate::face::flipped(face);
     // The points before are the boundary's, those from here on the face's own.
     let inner = mesh.positions.len();
+    let from = mesh.triangles.len();
+    // Pole corners whose limit the net refused: (triangle, mesh index), averaged at the end.
+    let mut averaged: Vec<(usize, u32)> = Vec::new();
+    s.averaged.clear();
     let mut leaning = leaning.into_iter().peekable();
     mesh.triangles.reserve(tris.len());
     for t in tris {
@@ -1047,7 +1333,18 @@ pub(crate) fn refine(
             // along the triangle's way in, else the surface's at the triangle's middle.
             let on_pole = s.pole.get(l).copied().unwrap_or(false);
             let normal = if on_pole {
-                off.and_then(|o| pole_normal(surface, uv, o, g))
+                match off.map(|o| pole_normal(surface, uv, o, g, zone)) {
+                    Some(AtPole::Limit(n)) => Some(n),
+                    Some(AtPole::Refused(reason)) => {
+                        // Its place in the mesh: the triangles pushed so far.
+                        averaged.push((mesh.triangles.len(), *m));
+                        let at = *s.at.get(l).ok_or_else(lost)?;
+                        s.refuse_pole(at, uv, reason);
+                        // Any normal: the mean replaces it.
+                        Some(Vec3::ZERO)
+                    }
+                    Some(AtPole::None) | None => None,
+                }
             } else {
                 // On a crease the normal is the side's the triangle is on.
                 let side = |p: f64, q: f64| {
@@ -1087,6 +1384,14 @@ pub(crate) fn refine(
                 }
             }
         }
+        if let Some(w) = s.written.as_mut() {
+            let ([p, q, r], [x, y, z], [i, j, k]) = (c.at, c.uv, c.pole);
+            w.push(if flip {
+                Written::new(id, [p, r, q], [x, z, y], [i, k, j])
+            } else {
+                Written::new(id, [p, q, r], [x, y, z], [i, j, k])
+            });
+        }
         let [a, b, c] = ids;
         let [na, nb, nc] = normals;
         if flip {
@@ -1098,6 +1403,7 @@ pub(crate) fn refine(
         }
         mesh.face_of.push(id);
     }
+    average_poles(mesh, from, &averaged).ok_or_else(lost)?;
     mesh.chord_bound
         .push((id, chord.max(Length::from_mm(worst))));
     Ok(())
@@ -1261,7 +1567,7 @@ fn drop_inner(s: &mut Points, leaning: &[[u32; 3]], folded: &[usize]) -> Option<
             *gone.get_mut(i as usize)? = true;
         }
     }
-    for &i in s.segments.iter().flatten() {
+    for &i in s.segments.iter().flatten().chain(s.fans.iter().flatten()) {
         *gone.get_mut(i as usize)? = false;
     }
     if !gone.contains(&true) {
@@ -1316,7 +1622,7 @@ fn split_apart(s: &mut Points, tris: &[[u32; 3]], surface: &Surface) -> Option<b
 
 /// Adds to `s` the surface's point at the `uv` middle of each of `sides`, cutting a crease's
 /// segment on it there. `None` for an index out of range.
-fn split(s: &mut Points, sides: &[[u32; 2]], surface: &Surface) -> Option<()> {
+pub(crate) fn split(s: &mut Points, sides: &[[u32; 2]], surface: &Surface) -> Option<()> {
     for &[p, q] in sides {
         let (a, b) = (*s.uv.get(p as usize)?, *s.uv.get(q as usize)?);
         let uv = Point2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
@@ -1331,13 +1637,60 @@ fn split(s: &mut Points, sides: &[[u32; 2]], surface: &Surface) -> Option<()> {
                 s.segments.push([m, end]);
             }
         }
+        split_chains(&mut s.guides, [p, q], m);
+        if let Some(k) = s.creases.iter().position(|c| *c == [p, q] || *c == [q, p]) {
+            let [a, b] = s.creases.swap_remove(k);
+            s.creases.extend([[a, m], [m, b]]);
+        }
+        split_fans(&mut s.fans, [p, q], m);
+        if let Some(k) = s.ring.iter().position(|r| r.0 == [p, q] || r.0 == [q, p]) {
+            let ([a, b], depth) = s.ring.swap_remove(k);
+            let depth = depth.saturating_add(1);
+            s.ring.push(([a, m], depth));
+            s.ring.push(([m, b], depth));
+        }
     }
     Some(())
 }
 
+/// Splits each of `fans` with the side `[x, y]` (either way round) in two at `m`, keeping its
+/// turn.
+pub(crate) fn split_fans(fans: &mut Vec<[u32; 3]>, [x, y]: [u32; 2], m: u32) {
+    let mut k = 0;
+    while k < fans.len() {
+        let Some(&[p, q, r]) = fans.get(k) else { break };
+        let turned = [[p, q, r], [q, r, p], [r, p, q]]
+            .into_iter()
+            .find(|&[a, b, _]| (a, b) == (x, y) || (a, b) == (y, x));
+        if let Some([a, b, c]) = turned {
+            if let Some(f) = fans.get_mut(k) {
+                *f = [a, m, c];
+            }
+            fans.push([m, b, c]);
+        }
+        k += 1;
+    }
+}
+
+/// Puts point `m` between `x` and `y` wherever they are next to each other in one of `chains`
+/// (either way round): the side between them cut at `m`.
+pub(crate) fn split_chains(chains: &mut [Vec<u32>], [x, y]: [u32; 2], m: u32) {
+    for chain in chains {
+        let mut k = 1;
+        while k < chain.len() {
+            let pair = (chain.get(k - 1).copied(), chain.get(k).copied());
+            if pair == (Some(x), Some(y)) || pair == (Some(y), Some(x)) {
+                chain.insert(k, m);
+                k += 1;
+            }
+            k += 1;
+        }
+    }
+}
+
 /// One shaping round of [`refine`]: adds to `s` the points [`crate::shape::points`] takes,
-/// on `surface`. Returns whether it added any; `None` for an index out of range. Kept out of
-/// line, so unshaped meshing's loop is compiled as before.
+/// on `surface`. Returns whether it added any, or the error of [`crate::shape::points`]. Kept out
+/// of line, so unshaped meshing's loop is compiled as before.
 #[cold]
 #[inline(never)]
 fn shape_round(
@@ -1347,13 +1700,18 @@ fn shape_round(
     scale: (f64, f64),
     zone: f64,
     surface: &Surface,
-) -> Option<bool> {
+    budget: &mut Budget,
+) -> Result<bool, CdtError> {
     let mut added = Vec::new();
-    crate::shape::points(s, tris, min, scale, zone, &mut added)?;
-    for &g in &added {
-        s.push(g, surface.point(g), None, false);
+    let mut halve = Vec::new();
+    crate::shape::points(
+        s, tris, min, scale, zone, surface, &mut added, &mut halve, budget,
+    )?;
+    for &(g, at) in &added {
+        s.push(g, at, None, false);
     }
-    Some(!added.is_empty())
+    split(s, &halve, surface).ok_or(CdtError::Lost)?;
+    Ok(!(added.is_empty() && halve.is_empty()))
 }
 
 /// Names in `s.unshaped` the sharpest triangle of `tris` where it is sharper than `min`.
@@ -1831,5 +2189,155 @@ mod tests {
             Some(Unfold::Stuck)
         );
         assert_eq!(s.uv.len(), 3);
+    }
+
+    /// A display guide's chain follows its points through mending: a point taken out before
+    /// it renumbers it, and its piece cut at a middle takes the middle. Before, the chains
+    /// were held apart from the points, so either left the guide on points it does not run
+    /// through, and reading it back off the triangles failed as `GuideLost`.
+    #[test]
+    fn guides_follow_points_taken_out_and_sides_cut() {
+        let (mut s, surface) = sliver(true);
+        // a guide from the inner point (3) to a fifth point (4), given twice as a slit
+        let uv = Point2::new(0.3, 5e-5);
+        s.push(uv, surface.point(uv), None, false);
+        s.segments.extend([[3, 4], [3, 4]]);
+        s.guides = vec![vec![3, 4]];
+        // a sixth point, before none of the guide's, taken out
+        let uv = Point2::new(0.1, 2e-5);
+        s.push(uv, surface.point(uv), None, false);
+        s.drop(&[false, false, false, false, false, true]).unwrap();
+        assert_eq!(s.guides, vec![vec![3, 4]]);
+        // the guide's side cut at its middle, point 5
+        split(&mut s, &[[3, 4]], &surface).unwrap();
+        assert_eq!(s.guides, vec![vec![3, 5, 4]]);
+        assert_eq!(s.uv[5], Point2::new(0.25, 5e-5));
+        // a point before the guide's taken out renumbers it
+        let mut gone = vec![false; s.uv.len()];
+        gone[0] = true;
+        s.segments.retain(|seg| !seg.contains(&0));
+        s.drop(&gone).unwrap();
+        assert_eq!(s.guides, vec![vec![2, 4, 3]]);
+    }
+
+    /// The loops `loops` of points in `uv` gathered as [`gather`] leaves them: one mesh index
+    /// for each distinct place, each loop its run of points and segments.
+    fn gathered(loops: &[Vec<[f64; 2]>]) -> Points {
+        let mut s = Points::default();
+        let mut index: Vec<[f64; 2]> = Vec::new();
+        for lp in loops {
+            let from = s.uv.len();
+            for &q in lp {
+                let m = index.iter().position(|x| *x == q).unwrap_or_else(|| {
+                    index.push(q);
+                    index.len() - 1
+                });
+                s.push(
+                    Point2::new(q[0], q[1]),
+                    Point3::new(q[0], q[1], 0.0),
+                    Some(m as u32),
+                    false,
+                );
+            }
+            let to = s.uv.len();
+            for k in from..to {
+                let next = if k + 1 == to { from } else { k + 1 };
+                s.segments.push([k as u32, next as u32]);
+            }
+            let at = s.order.len();
+            s.order.extend((from as u32)..(to as u32));
+            s.rings.push((at, s.order.len()));
+        }
+        s
+    }
+
+    /// The pin's `closed_boundary`: every boundary segment the side of one triangle for each
+    /// time the loops run along it, and the triangles' area in `uv`.
+    fn closed(s: &Points, tris: &[[u32; 3]]) -> (bool, f64) {
+        let key = |a: u32, b: u32| (a.min(b), a.max(b));
+        let mut sides: std::collections::HashMap<(u32, u32), u32> =
+            std::collections::HashMap::default();
+        let mut area = 0.0;
+        for &[a, b, c] in tris {
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                *sides.entry(key(p, q)).or_default() += 1;
+            }
+            let [pa, pb, pc] = [a, b, c].map(|i| s.uv[i as usize]);
+            area += 0.5 * ((pb.x - pa.x) * (pc.y - pa.y) - (pb.y - pa.y) * (pc.x - pa.x));
+        }
+        let mut runs: std::collections::HashMap<(u32, u32), u32> =
+            std::collections::HashMap::default();
+        for &[a, b] in &s.segments {
+            *runs.entry(key(a, b)).or_default() += 1;
+        }
+        (runs.iter().all(|(k, n)| sides.get(k) == Some(n)), area)
+    }
+
+    /// The pin's `loops_touching_at_a_shared_vertex_bound_the_face`: two holes touching at a
+    /// vertex they share (a ring standing on a perforated plate, tangent to the holes beside it)
+    /// each have their copy of the node; welded, the triangulation follows both holes through it.
+    #[test]
+    fn loops_touching_at_a_shared_vertex_bound_the_face() {
+        let outer = vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+        let left = vec![[1.0, 1.0], [1.0, 3.0], [2.0, 2.0]];
+        let right = vec![[2.0, 2.0], [3.0, 3.0], [3.0, 1.0]];
+        let mut s = gathered(&[outer, left, right]);
+        assert_eq!(
+            triangulate(&s.uv, &s.segments, &mut Budget::unlimited()),
+            Err(CdtError::Duplicate {
+                first: 6,
+                second: 7
+            })
+        );
+        s.weld().unwrap();
+        assert_eq!(s.uv.len(), 9);
+        let rings: Vec<Vec<u32>> = s.loops().map(<[u32]>::to_vec).collect();
+        assert_eq!(rings, vec![vec![0, 1, 2, 3], vec![4, 5, 6], vec![6, 7, 8]]);
+        let tris = triangulate(&s.uv, &s.segments, &mut Budget::unlimited()).unwrap();
+        let (ok, area) = closed(&s, &tris);
+        assert!(
+            ok,
+            "the triangles follow both holes through their shared vertex"
+        );
+        assert!((area - 14.0).abs() < 1e-12, "area {area}");
+    }
+
+    /// The pin's `a_slit_in_a_trimmed_face_has_the_face_on_both_sides`: a loop runs up a slit
+    /// and back down it (a hole's wall tangent inside the wall round it), the face on both
+    /// sides. Welded, the triangles follow the slit both ways and cover the whole square.
+    #[test]
+    fn a_slit_in_a_face_has_the_face_on_both_sides() {
+        // The square [0, 8] x [0, 4], its loop from the slit's tip (3, 1) up to the top, round
+        // the square and back down the slit.
+        let mut lp: Vec<[f64; 2]> = (1..=4).map(|k| [3.0, f64::from(k)]).collect();
+        lp.extend((0..3).rev().map(|k| [f64::from(k), 4.0]));
+        lp.extend((0..4).rev().map(|k| [0.0, f64::from(k)]));
+        lp.extend((1..=8).map(|k| [f64::from(k), 0.0]));
+        lp.extend((1..=4).map(|k| [8.0, f64::from(k)]));
+        lp.extend((3..8).rev().map(|k| [f64::from(k), 4.0]));
+        lp.extend((2..4).rev().map(|k| [3.0, f64::from(k)]));
+        let n = lp.len();
+        let mut s = gathered(&[lp]);
+        s.weld().unwrap();
+        // The slit's three points below the top, and the top's, are each one point.
+        assert_eq!(s.uv.len(), n - 3);
+        assert_eq!(s.loops().next().map(<[u32]>::len), Some(n));
+        let tris = triangulate(&s.uv, &s.segments, &mut Budget::unlimited()).unwrap();
+        let (ok, area) = closed(&s, &tris);
+        assert!(ok, "the triangles follow the slit both ways");
+        assert!((area - 32.0).abs() < 1e-12, "area {area}");
+    }
+
+    /// A seam's two uses and a pole's copies are one mesh index at places apart in `uv`: they
+    /// are not welded.
+    #[test]
+    fn a_seams_two_uses_stay_apart() {
+        let mut s = gathered(&[vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]]);
+        // The right side is the left's seam copy: the same mesh indices.
+        s.mesh[1] = s.mesh[0];
+        s.mesh[2] = s.mesh[3];
+        let before = (s.uv.clone(), s.segments.clone());
+        s.weld().unwrap();
+        assert_eq!((s.uv.clone(), s.segments.clone()), before);
     }
 }

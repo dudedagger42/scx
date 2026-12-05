@@ -12,7 +12,7 @@
 //!   [`intersect`] leaves the call undecided there, as the pin stops searching there, not
 //!   walked through the floor to [`ALONG_PIECES`] (80 `BO41` as built). [`intersect_ranged`]
 //!   answers it by the stretches of the curve that lie on the surface
-//!   ([`Search::coincident_ranges`]: the pin's `coincident_drop`, sampled, owing
+//!   ([`Search::stretches`]: the pin's `coincident_drop`, sampled, owing
 //!   [`Owed::CoincidentRange`](scx_num::cert::Owed::CoincidentRange); 80 `BO23m`).
 //! - **In a flat patch.** A line in the plane of a patch whose net is flat within `tol` is
 //!   answered by the places it passes the patch's sides in that plane ([`flat::along_flat_patch`]),
@@ -58,8 +58,11 @@
 //!   proved is skipped.
 //! - **Undecided.** A box whose image is down to `tol` and is neither dropped, proved nor
 //!   grazing-proved ends the call with [`SurfaceError::Undecided`] at its `t`: the caller
-//!   reads it as unclean (a ray tries its next direction), never as an empty answer. A ray
-//!   exactly through a pole of a degenerate patch edge is one.
+//!   reads it as unclean (a ray tries its next direction), never as an empty answer.
+//! - **At a pole.** On a side of the surface that is one point `P` the normal is zero, and no
+//!   box there is proved by the steps above. A curve through `P` across the sheet is proved by
+//!   the sheet's polar form instead ([`Search::at_pole`]); one that touches it there is
+//!   undecided.
 //!
 //! **Reading.** As the analytic arms ([`crate::intersect`]): the stretches within `tol`
 //! (turning and monotone pieces, and a tolerance-wide stretch about each proved crossing) that
@@ -101,16 +104,18 @@ use scx_num::math::EFF_ZERO;
 use scx_num::units::Resolution;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs::{Approach, NurbsCurve};
-use scx_nurbs_surface::{About, NurbsSurface, ParamAxis};
+use scx_nurbs::Approach;
+use scx_nurbs_surface::{About, Boundary, NurbsSurface, ParamAxis};
 
 use crate::error::SurfaceError;
 use crate::hull::Hulls;
 use crate::intersect::{Contact, CurveSurfaceHit};
 use crate::nurbs_invert;
 use crate::surface::{Surface, nurbs_normal};
+use crate::trim_image::KNOT_RANGE_SLACK;
 
 mod flat;
+mod stretches;
 
 /// A box's image size, in tolerances, at which it is undecided if nothing proved it.
 const FLOOR_TOLS: f64 = 1.0;
@@ -160,15 +165,9 @@ impl From<Halt> for SurfaceError {
     }
 }
 
-/// Whether `n` is the segment between its two control points at even speed: degree 1, two
-/// points, no weights.
-fn is_segment(n: &NurbsCurve<3>) -> bool {
-    n.degree() == 1 && n.points().len() == 2 && n.weights().is_none()
-}
-
 /// Whether `c` is a line, as the pin's `SmCurve::IsLine(10, EFF_ZERO)` decides before its
 /// global curve intersect hands a line to the line intersector: a [`Curve::Line`]; a NURBS
-/// curve of degree 1 with two unweighted control points; or one whose ten samples step evenly
+/// curve that is one ([`Curve::as_line`]); or one whose ten samples step evenly
 /// along the chord between its ends within [`EFF_ZERO`] and whose tangents lie within one
 /// degree of that chord. Other curves are not lines.
 fn is_line(c: &Curve) -> bool {
@@ -184,7 +183,7 @@ fn is_line(c: &Curve) -> bool {
     if base.length_squared() < EFF_ZERO * EFF_ZERO {
         return false;
     }
-    if is_segment(n) {
+    if c.as_line().is_some() {
         return true;
     }
     let spans = (SAMPLES - 1) as f64;
@@ -244,7 +243,7 @@ pub(crate) fn intersect_fine(
 }
 
 /// [`intersect`] where a curve the pin's coincidence check reads as lying on the surface is
-/// answered by the stretches of it that do ([`Search::coincident_ranges`], Sampled), as the
+/// answered by the stretches of it that do ([`Search::stretches`], Sampled), as the
 /// pin's `coincident_drop` does, instead of left undecided. The flag is true where the
 /// answer is such ranges (80 `BO23m`).
 pub(crate) fn intersect_ranged(
@@ -291,17 +290,11 @@ fn intersect_core(
         return Ok((Vec::new(), false));
     };
     search.floor = FLOOR_TOLS * fine.min(tol);
-    // Only an analytic curve on a rational surface (a conic-swept patch, as a revolve or a
-    // loft of arcs gives) is answered by its stretches: a NURBS curve's, or a polynomial
-    // patch's (a fillet net), is left undecided as before, since the pin trims the drop of
-    // those through machinery that is not ported and the rows that hold them run on to
-    // refusals at many times the work (80 `BO23m`).
-    let ranged = ranged && !matches!(c, Curve::Nurbs(_)) && n.weights().is_some();
     // The pin answers a line by its line intersector before any coincidence check, so a line
     // lying on the surface keeps its overlap answer from the search.
     if !is_line(c) && search.coincident(budget)? {
         if ranged {
-            let ranges = search.coincident_ranges(budget)?;
+            let ranges = search.stretches(budget)?;
             if !ranges.is_empty() {
                 let hits = ranges
                     .into_iter()
@@ -319,9 +312,9 @@ fn intersect_core(
 
 // ---------------------------------------------------------------- along a straight boundary
 
-/// Whether the straight curve `c` (a line, or a NURBS curve that is one segment,
-/// [`is_segment`]) lies, over all of `ce`, within `tol` of one span of a straight (degree-1)
-/// boundary of `n` inside `clip`: an [`CurveSurfaceHit::Overlap`] over `ce`,
+/// Whether the straight curve `c` ([`Curve::as_line`]) lies, over all of `ce`, within `tol` of
+/// one span of a straight (degree-1) boundary of `n` inside `clip`: an
+/// [`CurveSurfaceHit::Overlap`] over `ce`,
 /// decided before any search (a box edge along a loft's polyline end, which [`Search`] cuts
 /// to [`ALONG_PIECES`] and leaves undecided).
 ///
@@ -346,7 +339,7 @@ fn along_linear_boundary(
     }
     let at = |t: f64| match c {
         Curve::Line(l) => Some(l.point_over(Ivl::from(t))),
-        Curve::Nurbs(l) if is_segment(l) && l.domain().contains_value(t, 0.0) => {
+        Curve::Nurbs(l) if c.as_line().is_some() && l.domain().contains_value(t, 0.0) => {
             Some(c.enclose_derivs_over::<1>(Ivl::from(t)).point)
         }
         _ => None,
@@ -720,6 +713,65 @@ struct Job {
     span: [usize; 2],
 }
 
+/// Merges each job whose clip, in one direction, is no wider than the rounding at the knot it
+/// lies against into its neighbour across that knot (the job with the same clip in the other
+/// direction that ends on that knot), so the search never sees the sliver; the neighbour's clip
+/// grows to cover it. Its box stays its own patch's (the sliver's is the whole next patch's
+/// hull): over the sliver the neighbour's patch moves only by rounding, well inside the `tol`
+/// its box is grown by. Only a thin job looks for its neighbour, so the pass is linear in the
+/// jobs where there is no sliver. u first, then v, so a corner sliver goes to its u neighbour and
+/// then, with it, to the v neighbour.
+///
+/// Such a sliver is a patch the clip reaches only by rounding: a face's uv box made from its
+/// trim curves passes a knot of the surface by the rounding of whatever made those curves
+/// (booleans/1140: v to 0.25 + 1.2e-15, past the knot at 0.25 by 5.4 units in the last place
+/// of 1). On it no box can be halved, and Krawczyk neither proves nor excludes a root near the
+/// knot, so the search would halt `Undecided`. The cutoff is that rounding: a parameter made
+/// by rounded arithmetic from values of the size of the knot `k` is off by some units in the
+/// last place of `max(|k|, 1)`, bounded as a trim piece's range past the knots is,
+/// [`KNOT_RANGE_SLACK`] (64 units) times `max(|k|, 1)`. Over that stretch the neighbour is its
+/// own polynomial continued past the knot (as [`NurbsSurface::partials_over_piece`] encloses
+/// it), off the surface by the parameter's rounding times the partials: the rounding of a
+/// point on the knot line. The pin reads the face's domain by tolerance, with no pieces. A
+/// sliver with no neighbour among the jobs (nothing else meets the clip) is kept.
+fn merge_slivers(jobs: &mut Vec<Job>, boxes: &mut Vec<Extent3d>) {
+    // a clip as [along the direction merged, across it], and back (the swap is its own inverse)
+    let turn = |c: [Ivl; 2], v: bool| {
+        let [x, y] = c;
+        if v { [y, x] } else { [x, y] }
+    };
+    for v in [false, true] {
+        let mut i = 0;
+        while let Some(&s) = jobs.get(i) {
+            let [along, across] = turn(s.clip, v);
+            let (lo, hi) = (along.lo, along.hi);
+            let thin = |k: f64| hi - lo <= KNOT_RANGE_SLACK * k.abs().max(1.0);
+            // most jobs are no sliver: only a thin one looks for its neighbour
+            let next = (thin(lo) || thin(hi))
+                .then(|| {
+                    jobs.iter().enumerate().position(|(n, j)| {
+                        let [ja, jc] = turn(j.clip, v);
+                        n != i
+                            && jc.lo == across.lo
+                            && jc.hi == across.hi
+                            && ((ja.hi == lo && thin(lo)) || (ja.lo == hi && thin(hi)))
+                    })
+                })
+                .flatten();
+            let Some(n) = next else {
+                i += 1;
+                continue;
+            };
+            if let Some(j) = jobs.get_mut(n) {
+                let [ja, jc] = turn(j.clip, v);
+                j.clip = turn([ja.hull(along), jc], v);
+            }
+            jobs.remove(i);
+            boxes.remove(i);
+        }
+    }
+}
+
 /// The item of a tree node: the first patch below it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Item {
@@ -812,6 +864,9 @@ struct Search<'a> {
     /// box (`None` where the hull is not finite: it may meet anything). Empty for the
     /// other kinds.
     pieces: Vec<(Ivl, Option<Extent3d>)>,
+    /// The sides of the surface that are exactly one point, each with its fixed parameter and
+    /// the point.
+    poles: Vec<(ParamAxis, f64, Point3)>,
     roots: Vec<Root>,
     stretches: Vec<Stretch>,
     pending: Vec<Pending>,
@@ -860,6 +915,7 @@ impl<'a> Search<'a> {
             });
             boxes.push(b);
         }
+        merge_slivers(&mut jobs, &mut boxes);
         let all = boxes.iter().copied().reduce(Extent3d::union)?;
         let (range, closed) = range(c, ce, &all)?;
         let pieces = nurbs_pieces(c, range);
@@ -897,6 +953,7 @@ impl<'a> Search<'a> {
             tree,
             curve_box,
             pieces,
+            poles: poles(n),
             roots: Vec::new(),
             stretches: Vec::new(),
             pending: Vec::new(),
@@ -1239,16 +1296,26 @@ impl<'a> Search<'a> {
     }
 
     /// A tight box about the foot in `y` of the point at `t`, from `hint`.
+    ///
+    /// Where the curve's feet run along a parameter line, `y` is as narrow there as its
+    /// rounding, and no proof closes inside it. The last try is over `y` and the box about
+    /// Newton's foot together: the one foot in that is the one in `y`.
     fn foot_at(&self, job: &Job, y: [Ivl; 2], t: f64, hint: [f64; 2]) -> Option<[Ivl; 2]> {
         let ts = Ivl::from(t);
-        let tight = self.newton_foot(job, t, hint).and_then(|r| {
-            let b = r.map(|x| {
+        let about = self.newton_foot(job, t, hint).map(|r| {
+            r.map(|x| {
                 let pad = 1e-9 * (1.0 + x.abs());
                 Ivl::new(x - pad, x + pad)
-            });
-            within(&b, &y).then(|| self.foot_over(job, b, ts)).flatten()
+            })
         });
-        tight.or_else(|| self.foot_tight(job, y, ts))
+        about
+            .filter(|b| within(b, &y))
+            .and_then(|b| self.foot_over(job, b, ts))
+            .or_else(|| self.foot_tight(job, y, ts))
+            .or_else(|| {
+                let ([bu, bv], [yu, yv]) = (about?, y);
+                self.foot_over(job, [bu.hull(yu), bv.hull(yv)], ts)
+            })
     }
 
     /// Newton's foot of the curve's point at `t` on the patch's polynomial, from `hint`.
@@ -1388,7 +1455,7 @@ impl<'a> Search<'a> {
                     }
                     Test::Open => {}
                 }
-            } else if self.clear_of(job, &x, &e) {
+            } else if self.clear_of(job, &x, &e) || self.at_pole(job, &x) {
                 continue;
             } else {
                 let found = self
@@ -1434,6 +1501,125 @@ impl<'a> Search<'a> {
             stack.push(lo);
         }
         Ok(())
+    }
+
+    /// Whether the curve meets the patch over `x` at a pole of the surface and nowhere else
+    /// there, to `tol`; the crossing is then kept.
+    ///
+    /// Let the side `v = v0` be the point `P`, `h = v - v0` and `x` reach `v0`. By the mean
+    /// value on each axis, `S_u = h A` and `S - P = h B`, with `A` in the enclosure of `S_uv`
+    /// over the box and `B` in that of `S_v`. So the normal is `h (A x S_v)`, and where
+    /// `(S_uv x S_v) . C'` excludes 0 over the enclosures the curve crosses the sheet on one
+    /// side of its polar normal, and no `B` is parallel to a `C'`. With `s` the curve's nearest
+    /// parameter to `P` and `d` the most the side is from `C(s)` (its own rounding from one
+    /// point included), a meeting has `h B = (C(s) - S(u, v0)) + (t - s) C'`, so
+    /// `h <= d |C'| / |B x C'|` and it lies within `d |B| |C'| / |B x C'|` of `P`: that is held
+    /// to `tol`. The sides in `u` are the same with the axes exchanged.
+    fn at_pole(&mut self, job: &Job, x: &[Ivl; 3]) -> bool {
+        let [u, v, t] = *x;
+        let Some(&(axis, side, pole)) = self.poles.iter().find(|(axis, side, _)| {
+            let i = match axis {
+                ParamAxis::U => u,
+                ParamAxis::V => v,
+            };
+            i.lo <= *side && *side <= i.hi
+        }) else {
+            return false;
+        };
+        let w = width(t);
+        let ts = Ivl::new(t.lo - w, t.hi + w);
+        let mut s = t.mid();
+        for _ in 0..scx_algo::krawczyk::NEWTON_STEPS {
+            let j = self.c.jet::<1>(s, Approach::Above);
+            let [dc] = j.d;
+            let step = (j.point - pole).dot(dc) / dc.dot(dc);
+            let next = s - step;
+            if !(ts.lo..=ts.hi).contains(&next) {
+                return false;
+            }
+            let done = next == s;
+            s = next;
+            if done {
+                break;
+            }
+        }
+        let o = [pole.x, pole.y, pole.z];
+        let Some(j) = self.surface::<2>(job, [u, v], o) else {
+            return false;
+        };
+        let away = match axis {
+            ParamAxis::U => j.get(1, 0),
+            ParamAxis::V => j.get(0, 1),
+        };
+        let (Some(away), Some(twist)) = (away, j.get(1, 1)) else {
+            return false;
+        };
+        let (_, dc) = self.curve(ts, o);
+        let across = dot(cross(twist, away), dc);
+        if !(finite(&twist) && finite(&away) && finite(&dc)) {
+            return false;
+        }
+        let crosses = excludes_zero(across);
+        let end = match axis {
+            ParamAxis::U => [Ivl::from(side), v],
+            ParamAxis::V => [u, Ivl::from(side)],
+        };
+        let Some(at) = self.surface::<1>(job, end, self.origin(s)) else {
+            return false;
+        };
+        let at = at.point();
+        let apart = cross(away, dc);
+        let sine = dot(apart, apart).sqrt().mig();
+        let spread = Ivl::from(mag(at)) * Ivl::from(mag(away)) * Ivl::from(mag(dc));
+        if sine <= 0.0 || (spread / Ivl::from(sine)).hi > self.tol {
+            return false;
+        }
+        let reach = if crosses {
+            // The curve leaves the sheet's points at least as fast as `|across| / |A x S_v|`.
+            let polar = cross(twist, away);
+            let slope = across.mig() / dot(polar, polar).sqrt().hi;
+            if slope > 0.0 {
+                self.tol / slope
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            // The polar normal turns across `C'` over the box (a line out of a spindle's
+            // apex, square to its axis), so crossing and touching are not told apart. A
+            // point of the curve within `tol` of the sheet here still has `C(s) - P + (t - s)
+            // C' = h B + e`, `|e| <= tol`, so, crossed with `B`, `|t - s| |B x C'| <= (d +
+            // tol) |B|`: the curve is near the sheet only about `s`. Where that stretch holds
+            // an end of the curve the meeting is at that end, which is read as a crossing
+            // there whichever it is; elsewhere it stays undecided. The pin answers such a
+            // line on the surface's NURB (`Surface::base_global_line_intersect_from`, `p8`).
+            let d = dot(at, at).sqrt();
+            let b = dot(away, away).sqrt();
+            ((d + Ivl::from(self.tol)) * b / Ivl::from(sine)).hi
+        };
+        let r = self.range;
+        let (lo, hi) = ((s - reach).max(ts.lo), (s + reach).min(ts.hi));
+        if hi < r.lo || lo > r.hi {
+            return true;
+        }
+        if !crosses && r.lo < lo && hi < r.hi {
+            return false;
+        }
+        let s = s.clamp(r.lo, r.hi);
+        let uv = match axis {
+            ParamAxis::U => Point2::new(side, v.mid()),
+            ParamAxis::V => Point2::new(u.mid(), side),
+        };
+        self.roots.push(Root { t: s, uv });
+        self.stretches.push(Stretch {
+            lo: lo.max(r.lo),
+            hi: hi.min(r.hi),
+            turning: false,
+            near: 0.0,
+            at: s,
+            uv,
+            edge: false,
+        });
+        true
     }
 
     /// Keeps a root Krawczyk proved in `region` where it lies on the patch's clip (a root
@@ -1647,149 +1833,6 @@ impl<'a> Search<'a> {
             }
         }
         Ok(hi > lo && !ends_only)
-    }
-
-    /// The stretches of the curve the pin's drop of a coincident curve keeps (`coincident_drop`,
-    /// `DropAndTrimCurve` over the surface's extent): where the curve lies within `tol` of the
-    /// patch's clip. Sampled: the curve is dropped at `8 (degree + 5) + 1` stations by Newton
-    /// from the station before it (outward from the middle's global foot), a station is on
-    /// where its foot clamped into the clip is within `tol` of it, and a stretch is a run of
-    /// two stations or more, its ends found by bisection on the same test. A short stretch
-    /// off the curve between stations is not seen, which is what the record owes
-    /// ([`Owed::CoincidentRange`](scx_num::cert::Owed::CoincidentRange)).
-    fn coincident_ranges(&self, budget: &mut Budget) -> Result<Vec<Extent1d>, Halt> {
-        let ce = self.ce;
-        let degree = match self.c {
-            Curve::Line(_) => 1,
-            Curve::Nurbs(n) => n.degree(),
-            _ => 2,
-        };
-        let halt = |e: SurfaceError| match e {
-            SurfaceError::Exhausted(x) => Err(Halt::Exhausted(x)),
-            SurfaceError::Stopped => Err(Halt::Stopped),
-            _ => Ok(None),
-        };
-        let [cu, cv] = self.clip;
-        let Some(domain) = Extent2d::from_bounds(cu.lo, cv.lo, cu.hi, cv.hi) else {
-            return Ok(Vec::new());
-        };
-        // Whether the curve's point at `t` is within `tol` of the clip, and its foot (from
-        // `guess`).
-        let station =
-            |t: f64, guess: Point2, budget: &mut Budget| -> Result<(bool, Point2), Halt> {
-                let p = self.c.point(t);
-                let foot = match nurbs_invert::local_foot(self.n, p, guess, budget, self.stop) {
-                    Ok(f) => f,
-                    Err(e) => halt(e)?,
-                };
-                let Some((uv, _)) = foot else {
-                    return Ok((false, guess));
-                };
-                let at = [uv.x.clamp(cu.lo, cu.hi), uv.y.clamp(cv.lo, cv.hi)];
-                let on = self
-                    .n
-                    .point(at, [Approach::Above; 2])
-                    .is_ok_and(|q| (Point3::new(q[0], q[1], q[2]) - p).length() <= self.tol);
-                Ok((on, uv))
-            };
-        let mid = ce.mid();
-        let seed = match nurbs_invert::invert(
-            self.n,
-            self.c.point(mid),
-            None,
-            Some(&domain),
-            budget,
-            self.stop,
-        ) {
-            Ok(inv) => inv.into_foot().at,
-            Err(e) => {
-                halt(e)?;
-                return Ok(Vec::new());
-            }
-        };
-        let count = 3 * (degree + 5);
-        let at = |i: usize| ce.min() + (ce.max() - ce.min()) * (i as f64 / count as f64);
-        let mid_i = count / 2;
-        // the stations, from the middle outward on each side, then in order of `t`
-        let mut stations: Vec<(f64, bool, Point2)> = Vec::with_capacity(count + 1);
-        let mut guess = seed;
-        for i in (0..=mid_i).rev() {
-            let (is, uv) = station(at(i), guess, budget)?;
-            stations.push((at(i), is, uv));
-            guess = uv;
-        }
-        stations.reverse();
-        guess = stations.last().map_or(seed, |s| s.2);
-        for i in mid_i + 1..=count {
-            let (is, uv) = station(at(i), guess, budget)?;
-            stations.push((at(i), is, uv));
-            guess = uv;
-        }
-        // where the stretch leaves, by bisection between the last station on and the first off
-        let leave = |inside: (f64, Point2), off: f64, budget: &mut Budget| {
-            let (mut inside_t, mut g) = inside;
-            let mut off_t = off;
-            for _ in 0..30 {
-                let m = 0.5 * (off_t + inside_t);
-                let (is, uv) = station(m, g, budget)?;
-                if is {
-                    inside_t = m;
-                    g = uv;
-                } else {
-                    off_t = m;
-                }
-            }
-            Ok::<f64, Halt>(inside_t)
-        };
-        let mut ranges: Vec<(f64, f64)> = Vec::new();
-        let mut run: Option<usize> = None;
-        for k in 0..=stations.len() {
-            let on = stations.get(k).is_some_and(|s| s.1);
-            match (run, on) {
-                (None, true) => run = Some(k),
-                (Some(first), false) => {
-                    run = None;
-                    let last = k - 1;
-                    if last == first {
-                        continue;
-                    }
-                    let (Some(&(lo_t, _, lo_uv)), Some(&(hi_t, _, hi_uv))) =
-                        (stations.get(first), stations.get(last))
-                    else {
-                        continue;
-                    };
-                    let lo = match first.checked_sub(1).and_then(|p| stations.get(p)) {
-                        Some(&(off, _, _)) => leave((lo_t, lo_uv), off, budget)?,
-                        None => lo_t,
-                    };
-                    let hi = match stations.get(last + 1) {
-                        Some(&(off, _, _)) => leave((hi_t, hi_uv), off, budget)?,
-                        None => hi_t,
-                    };
-                    ranges.push((lo, hi));
-                }
-                _ => {}
-            }
-        }
-        // a closed curve's stretches at both ends of its turn are one across the start
-        if self.closed && ranges.len() > 1 {
-            let joined = match (ranges.first(), ranges.last()) {
-                (Some(&(f0, f1)), Some(&(l0, l1))) if f0 <= ce.min() && l1 >= ce.max() => {
-                    Some((l0, f1 + TAU))
-                }
-                _ => None,
-            };
-            if let Some(range) = joined {
-                ranges.pop();
-                if let Some(first) = ranges.first_mut() {
-                    *first = range;
-                }
-            }
-        }
-        Ok(ranges
-            .into_iter()
-            .filter_map(|(lo, hi)| Extent1d::new(lo, hi))
-            .collect())
     }
 
     /// Whether the curve over a piece whose feet lie in `k`, with `delta` enclosed, is within
@@ -2010,7 +2053,7 @@ impl<'a> Search<'a> {
                 let t2 = t + TAU;
                 (lo..=hi).contains(&t) || (wraps && (lo..=hi).contains(&t2))
             };
-            if whole || (side(true) && side(false)) {
+            if whole || (side(true) && side(false) && !self.only_a_crossing(run, &roots, inside)) {
                 for (r, a) in roots.iter().zip(absorbed.iter_mut()) {
                     *a |= inside(r.t);
                 }
@@ -2060,6 +2103,34 @@ impl<'a> Search<'a> {
         hits.sort_by(order);
         dedup(&mut hits, self.tol);
         Ok(hits)
+    }
+
+    /// Whether a run that reaches the curve's ends or the extent's edge on both sides is no
+    /// overlap but the stretch within `tol` about one crossing: it has no turning piece (every
+    /// piece is monotone in `delta`), and Krawczyk proved one root inside it, unique in its
+    /// region ([`Search::take_root`]; one found again on a neighbouring patch is the same
+    /// point within `tol`). A curve that starts on a face's edge and crosses the surface there
+    /// has such a run: the stretch about the crossing reaches the curve's end on one side
+    /// and the edge on the other. It is read as the crossing, as the pin's intersector,
+    /// which works by tolerance, gives one point there. A run that lies along the surface has
+    /// a turning piece and stays an overlap.
+    fn only_a_crossing(
+        &self,
+        run: &[Stretch],
+        roots: &[Root],
+        inside: impl Fn(f64) -> bool,
+    ) -> bool {
+        if run.iter().any(|s| s.turning) {
+            return false;
+        }
+        let mut found = roots
+            .iter()
+            .filter(|r| inside(r.t))
+            .map(|r| self.c.point(r.t));
+        let Some(first) = found.next() else {
+            return false;
+        };
+        found.all(|p| p.distance(first) <= self.tol)
     }
 
     /// The tangent of a run at its nearest possible turning point: `delta'` bisected by sign
@@ -2178,6 +2249,26 @@ impl<'a> Search<'a> {
             contact,
         })
     }
+}
+
+/// The sides of `n` that are exactly one point: the axis each is fixed on, its parameter and
+/// the point.
+fn poles(n: &NurbsSurface<3>) -> Vec<(ParamAxis, f64, Point3)> {
+    let d = n.domain();
+    Boundary::ALL
+        .into_iter()
+        .filter(|&side| n.boundary_collapsed(side, 0.0).unwrap_or(false))
+        .filter_map(|side| {
+            let (axis, at, corner) = match side {
+                Boundary::UMin => (ParamAxis::U, d.x_min(), [d.x_min(), d.y_min()]),
+                Boundary::UMax => (ParamAxis::U, d.x_max(), [d.x_max(), d.y_min()]),
+                Boundary::VMin => (ParamAxis::V, d.y_min(), [d.x_min(), d.y_min()]),
+                Boundary::VMax => (ParamAxis::V, d.y_max(), [d.x_min(), d.y_max()]),
+            };
+            let [x, y, z] = n.point(corner, [Approach::Above; 2]).ok()?;
+            Some((axis, at, Point3::new(x, y, z)))
+        })
+        .collect()
 }
 
 /// The hits' order: `t`, then `u`, then `v` (an overlap before a point at its start).

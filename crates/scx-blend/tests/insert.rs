@@ -484,8 +484,9 @@ fn a_closed_rim_round_meets_the_wall_seam_wherever_it_lies() {
 #[test]
 fn a_held_setback_chamfer_on_a_closed_rim_is_the_same_wherever_the_seam_lies() {
     // The wedge runs from 70° to 110° round the rim. The unequal chamfer takes fixed offsets
-    // read at the rim's widest wedge, which does not depend on the seam (row BL54b), and is
-    // inserted on its net; turning the seam moves only the vertex.
+    // read at the rim's narrowest wedge (pin #25530) moved up to where no station folds, which
+    // does not depend on the seam, and is inserted on its net; turning the seam moves only
+    // the vertex.
     let mut seen: Vec<((f64, f64, f64), f64)> = Vec::new();
     for seam in [0.0, 37.0, 90.0] {
         let (body, rim, top) = tilted_bar(seam);
@@ -508,11 +509,16 @@ fn a_held_setback_chamfer_on_a_closed_rim_is_the_same_wherever_the_seam_lies() {
         ));
         seen.push((wall_top_rail(out, got.made[0].face()), vol(out)));
     }
+    // the wedge the fold moves it to is the chain's widest bound's, found to within the
+    // bound's gap (one tolerance over the setbacks' sum on the cosine, the pin's
+    // `widest_wedge_bound`), so the seam moves the result within that gap's effect: the pin's
+    // own twin tolerance, 1e-7
+    let near = |a: f64, b: f64| assert!((a - b).abs() <= 1e-7 * b.abs().max(1.0), "{a} != {b}");
     let ((w0, t0, r0), v0) = seen[2];
     for ((w, t, r), v) in &seen {
-        close(*w, w0);
-        close(*t, t0);
-        close(*r, r0);
-        close(*v, v0);
+        near(*w, w0);
+        near(*t, t0);
+        near(*r, r0);
+        near(*v, v0);
     }
 }

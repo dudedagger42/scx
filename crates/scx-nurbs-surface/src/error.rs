@@ -33,6 +33,7 @@ use core::fmt;
 use scx_num::error::ErrorKind;
 use scx_num::interval::Ivl;
 use scx_nurbs::NurbsError;
+use scx_nurbs::deviation::DeviationError;
 
 use crate::{Boundary, ParamAxis};
 
@@ -88,6 +89,42 @@ pub enum NurbsSurfaceError {
     NotClosed {
         /// The direction.
         axis: ParamAxis,
+    },
+    /// The surface is closed across the ends of `axis` but not smooth there: the partial
+    /// along `axis` on one side is not the other's times one positive factor at every
+    /// parameter across ([`NurbsSurface::seam_moved`](crate::NurbsSurface::seam_moved)). Its
+    /// seam is a crease, part of the shape, and is not moved.
+    SeamCrease {
+        /// The direction.
+        axis: ParamAxis,
+    },
+    /// A tolerance is negative, infinite or NaN
+    /// ([`NurbsSurface::remove_knot`](crate::NurbsSurface::remove_knot) and its siblings).
+    Tolerance {
+        /// The tolerance given.
+        value: f64,
+    },
+    /// Two surfaces' lines along `axis` do not pair up: their knot vectors across it differ
+    /// ([`NurbsSurface::distance_along`](crate::NurbsSurface::distance_along)).
+    LinesUnpaired {
+        /// The direction of the lines.
+        axis: ParamAxis,
+    },
+    /// A certified distance between two surfaces' lines along `axis` cannot be given. A
+    /// context frame over the `scx-nurbs` deviation error, whose kind it takes.
+    Deviation {
+        /// The direction of the lines.
+        axis: ParamAxis,
+        /// Why.
+        cause: DeviationError,
+    },
+    /// A side cannot be extended
+    /// ([`NurbsSurface::extended_side`](crate::NurbsSurface::extended_side)).
+    Extension {
+        /// The side.
+        side: Boundary,
+        /// Why.
+        cause: ExtendCause,
     },
     /// The transform's matrix has a coefficient that is infinite or NaN.
     AffineNotFinite,
@@ -299,6 +336,162 @@ pub enum CollapseCause {
         /// The side.
         side: Boundary,
     },
+    /// The parameters are off the knot range, and moving them onto it shifts the surface by
+    /// up to `shift`, not under the reach (the pin's `OffRangeBeyondReach`).
+    OffRange {
+        /// The parameters.
+        uv: [f64; 2],
+        /// The bound on twice the shift.
+        shift: f64,
+        /// The reach.
+        reach: f64,
+    },
+    /// A rational net past both of its knot ranges: its continuation across is not bounded.
+    RationalPastBoth,
+    /// A strip, a move or a centre that is not finite, empty or negative.
+    Strip,
+    /// A partial bound asked of a net with more than one weight.
+    RationalNet,
+    /// A weight of a rational net, continued over `piece` along `axis`, is not certified
+    /// positive.
+    ContinuedWeight {
+        /// The direction.
+        axis: ParamAxis,
+        /// The piece of the strip along it.
+        piece: [f64; 2],
+    },
+    /// The weights' products on a rational net leave the normal range (underflow).
+    WeightProducts,
+    /// A bound that is not finite (overflow) or, positive, not normal.
+    BoundNotFinite,
+    /// The tolerance is not finite or is negative.
+    Tolerance {
+        /// The tolerance given.
+        tolerance: f64,
+    },
+    /// Moving a pcurve onto the knot range shifts the surface by more than the tolerance.
+    Displacement {
+        /// The bound on the shift.
+        displacement: f64,
+        /// The tolerance.
+        tolerance: f64,
+    },
+    /// The surface is periodic along `axis`: its parameter wraps, so a pcurve is not moved
+    /// onto the range.
+    Periodic {
+        /// The direction.
+        axis: ParamAxis,
+    },
+}
+
+/// Why a side cannot be extended ([`NurbsSurfaceError::Extension`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum ExtendCause {
+    /// `to` is not past the side: inside the domain, on the side, or not finite.
+    NotPast {
+        /// The parameter asked for.
+        to: f64,
+    },
+    /// A line's first leg at the side has no length, so its reflection plane has no normal
+    /// (G1, G2; SMLib's geometry error).
+    FlatLeg {
+        /// The line (its index across the side).
+        line: usize,
+    },
+    /// The rational G2 correction's least squares system has dependent columns.
+    Correction,
+    /// The long extension's two-step split went past
+    /// [`MAX_EXTEND_DEPTH`](crate::MAX_EXTEND_DEPTH), or a mirror extension needs more steps
+    /// than [`MAX_MIRROR_STEPS`](crate::MAX_MIRROR_STEPS).
+    TooDeep,
+    /// The net is of degree 0 along the extended direction, or its rows have no more points
+    /// than the degree ([`SideRows::of`](crate::SideRows::of)).
+    NetTooSmall,
+    /// The side's end knot is not `p + 1` times.
+    NotClamped,
+    /// The step past the side is not finite and positive.
+    NotPositive {
+        /// The step asked for.
+        step: f64,
+    },
+    /// The step is shorter than the side's end knot can carry
+    /// ([`SideRows::least_step`](crate::SideRows::least_step)).
+    BelowLeastStep {
+        /// The step asked for.
+        step: f64,
+        /// The least step.
+        least: f64,
+    },
+    /// A mirror step would leave a remainder shorter than a least step, and the ask cannot
+    /// be split around it.
+    Sliver {
+        /// The step reached before it, which can be asked for.
+        reached: f64,
+    },
+    /// The Ruled product form needs knots clamped across the side.
+    AcrossNotClamped,
+}
+
+impl ExtendCause {
+    /// The cause's kind: [`ErrorKind::Refused`] for the caller's data,
+    /// [`ErrorKind::Unsupported`] where the construction cannot be made.
+    #[must_use]
+    pub const fn kind(&self) -> ErrorKind {
+        match self {
+            Self::NotPast { .. }
+            | Self::FlatLeg { .. }
+            | Self::NetTooSmall
+            | Self::NotClamped
+            | Self::NotPositive { .. }
+            | Self::BelowLeastStep { .. }
+            | Self::Sliver { .. }
+            | Self::AcrossNotClamped => ErrorKind::Refused,
+            Self::Correction | Self::TooDeep => ErrorKind::Unsupported,
+        }
+    }
+
+    /// The cause's stable name.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::NotPast { .. } => "extension_not_past_side",
+            Self::FlatLeg { .. } => "extension_flat_leg",
+            Self::Correction => "extension_correction_unsolved",
+            Self::TooDeep => "extension_too_deep",
+            Self::NetTooSmall => "extension_net_too_small",
+            Self::NotClamped => "extension_side_not_clamped",
+            Self::NotPositive { .. } => "extension_step_not_positive",
+            Self::BelowLeastStep { .. } => "extension_below_least_step",
+            Self::Sliver { .. } => "extension_sliver",
+            Self::AcrossNotClamped => "extension_across_not_clamped",
+        }
+    }
+}
+
+impl fmt::Display for ExtendCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPast { to } => write!(f, "{to} is not past the side"),
+            Self::FlatLeg { line } => write!(f, "line {line} has a first leg of no length"),
+            Self::Correction => f.write_str("the rational G2 correction cannot be solved"),
+            Self::TooDeep => f.write_str("the extension needs too many steps"),
+            Self::NetTooSmall => f.write_str("the net is too small to extend"),
+            Self::NotClamped => f.write_str("the side's end knot is not clamped"),
+            Self::NotPositive { step } => write!(f, "the step {step} is not finite and positive"),
+            Self::BelowLeastStep { step, least } => {
+                write!(
+                    f,
+                    "the step {step} is shorter than the side's least step {least}"
+                )
+            }
+            Self::Sliver { reached } => write!(
+                f,
+                "the extension would end in a sliver span; a step of {reached} is reached"
+            ),
+            Self::AcrossNotClamped => f.write_str("the knots across the side are not clamped"),
+        }
+    }
 }
 
 impl CollapseCause {
@@ -307,9 +500,13 @@ impl CollapseCause {
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
         match self {
-            Self::NotCertified { .. } | Self::HighOrderPole { .. } | Self::PoleSearch { .. } => {
-                ErrorKind::Unsupported
-            }
+            Self::NotCertified { .. }
+            | Self::HighOrderPole { .. }
+            | Self::PoleSearch { .. }
+            | Self::RationalPastBoth
+            | Self::ContinuedWeight { .. }
+            | Self::WeightProducts
+            | Self::BoundNotFinite => ErrorKind::Unsupported,
             _ => ErrorKind::Refused,
         }
     }
@@ -329,6 +526,16 @@ impl CollapseCause {
             Self::NotAPole { .. } => "pole_side_not_a_pole",
             Self::NoTangentToward { .. } => "pole_no_tangent_toward",
             Self::PoleSearch { .. } => "pole_search_undecided",
+            Self::OffRange { .. } => "collapse_off_range_beyond_reach",
+            Self::RationalPastBoth => "off_range_rational_past_both",
+            Self::Strip => "off_range_strip_invalid",
+            Self::RationalNet => "partial_bound_rational_net",
+            Self::ContinuedWeight { .. } => "off_range_weight_not_positive",
+            Self::WeightProducts => "off_range_weight_products_underflow",
+            Self::BoundNotFinite => "off_range_bound_not_finite",
+            Self::Tolerance { .. } => "onto_knots_tolerance_invalid",
+            Self::Displacement { .. } => "onto_knots_past_tolerance",
+            Self::Periodic { .. } => "onto_knots_periodic",
         }
     }
 }
@@ -378,6 +585,49 @@ impl fmt::Display for CollapseCause {
             Self::PoleSearch { side } => write!(
                 f,
                 "the most aligned iso-line at the {side} side could not be isolated"
+            ),
+            Self::OffRange {
+                uv: [u, v],
+                shift,
+                reach,
+            } => write!(
+                f,
+                "({u}, {v}) is off the knot range; moving it onto the range shifts the surface by up to {shift}, not under the reach {reach}"
+            ),
+            Self::RationalPastBoth => {
+                f.write_str("a rational net past both of its knot ranges is not bounded there")
+            }
+            Self::Strip => {
+                f.write_str("a strip, a move or a centre that is not finite or is empty")
+            }
+            Self::RationalNet => f.write_str("a partial bound of a net with more than one weight"),
+            Self::ContinuedWeight {
+                axis,
+                piece: [a, b],
+            } => write!(
+                f,
+                "a weight continued over [{a}, {b}] along {axis} is not certified positive"
+            ),
+            Self::WeightProducts => {
+                f.write_str("the weights' products of a rational net underflow")
+            }
+            Self::BoundNotFinite => f.write_str("a shift bound that is not finite"),
+            Self::Tolerance { tolerance } => {
+                write!(
+                    f,
+                    "the tolerance {tolerance} is not finite and not negative"
+                )
+            }
+            Self::Displacement {
+                displacement,
+                tolerance,
+            } => write!(
+                f,
+                "moving the pcurve onto the knot range shifts the surface by up to {displacement}, past the tolerance {tolerance}"
+            ),
+            Self::Periodic { axis } => write!(
+                f,
+                "the surface is periodic along {axis}; a pcurve is not moved onto its range"
             ),
         }
     }
@@ -561,8 +811,13 @@ impl NurbsSurfaceError {
             | Self::BadWeights(_)
             | Self::Degenerate { .. }
             | Self::NotClosed { .. }
+            | Self::SeamCrease { .. }
             | Self::NoSurfaces
-            | Self::AffineNotFinite => ErrorKind::Refused,
+            | Self::AffineNotFinite
+            | Self::Tolerance { .. }
+            | Self::LinesUnpaired { .. } => ErrorKind::Refused,
+            Self::Deviation { cause, .. } => cause.kind(),
+            Self::Extension { cause, .. } => cause.kind(),
             Self::Restrict(c) => c.kind(),
             Self::Collapse(c) => c.kind(),
             Self::Overflow(_) => ErrorKind::Unsupported,
@@ -581,8 +836,13 @@ impl NurbsSurfaceError {
             Self::Basis { .. } => "basis_unevaluable",
             Self::Degenerate { .. } => "evaluation_not_finite",
             Self::NotClosed { .. } => "not_closed",
+            Self::SeamCrease { .. } => "seam_crease",
             Self::Edit { .. } => "line_edit_failed",
             Self::AffineNotFinite => "affine_not_finite",
+            Self::Tolerance { .. } => "tolerance",
+            Self::LinesUnpaired { .. } => "lines_unpaired",
+            Self::Deviation { .. } => "deviation",
+            Self::Extension { cause, .. } => cause.name(),
             Self::Overflow(_) => "transform_overflow",
             Self::Enclosure(c) => c.name(),
             Self::Restrict(c) => c.name(),
@@ -631,7 +891,25 @@ impl fmt::Display for NurbsSurfaceError {
             Self::NotClosed { axis } => {
                 write!(f, "the surface is not proved closed across its {axis} ends")
             }
+            Self::SeamCrease { axis } => {
+                write!(f, "the surface's {axis} seam is a crease, not smooth")
+            }
             Self::AffineNotFinite => f.write_str("the transform is not finite"),
+            Self::Tolerance { value } => {
+                write!(f, "the tolerance {value} is not finite and non-negative")
+            }
+            Self::LinesUnpaired { axis } => {
+                write!(f, "the surfaces' lines along {axis} do not pair up")
+            }
+            Self::Deviation { axis, .. } => {
+                write!(
+                    f,
+                    "the distance between the lines along {axis} cannot be bounded"
+                )
+            }
+            Self::Extension { side, cause } => {
+                write!(f, "the side {side} cannot be extended: {cause}")
+            }
             Self::Overflow(c) => write!(f, "the transform overflows: {c}"),
             Self::Enclosure(c) => c.fmt(f),
             Self::Restrict(c) => c.fmt(f),
@@ -697,7 +975,11 @@ impl std::error::Error for NurbsSurfaceError {
             Self::BadKnots { cause, .. } | Self::Basis { cause, .. } | Self::Edit { cause, .. } => {
                 Some(cause)
             }
+            Self::Deviation { cause, .. } => Some(cause),
             Self::BadNet(_)
+            | Self::Tolerance { .. }
+            | Self::LinesUnpaired { .. }
+            | Self::Extension { .. }
             | Self::BadWeights(_)
             | Self::Degenerate { .. }
             | Self::AffineNotFinite
@@ -707,7 +989,8 @@ impl std::error::Error for NurbsSurfaceError {
             | Self::Collapse(_)
             | Self::NoSurfaces
             | Self::Defect { .. }
-            | Self::NotClosed { .. } => None,
+            | Self::NotClosed { .. }
+            | Self::SeamCrease { .. } => None,
         }
     }
 }
@@ -844,9 +1127,79 @@ mod tests {
             NurbsSurfaceError::Collapse(CollapseCause::PoleSearch {
                 side: Boundary::VMin,
             }),
+            NurbsSurfaceError::Collapse(CollapseCause::OffRange {
+                uv: [1.1, 0.5],
+                shift: 0.2,
+                reach: 0.1,
+            }),
+            NurbsSurfaceError::Collapse(CollapseCause::RationalPastBoth),
+            NurbsSurfaceError::Collapse(CollapseCause::Strip),
+            NurbsSurfaceError::Collapse(CollapseCause::RationalNet),
+            NurbsSurfaceError::Collapse(CollapseCause::ContinuedWeight {
+                axis: ParamAxis::V,
+                piece: [-0.1, 0.0],
+            }),
+            NurbsSurfaceError::Collapse(CollapseCause::WeightProducts),
+            NurbsSurfaceError::Collapse(CollapseCause::BoundNotFinite),
+            NurbsSurfaceError::Collapse(CollapseCause::Tolerance { tolerance: -1.0 }),
+            NurbsSurfaceError::Collapse(CollapseCause::Displacement {
+                displacement: 0.1,
+                tolerance: 0.01,
+            }),
+            NurbsSurfaceError::Collapse(CollapseCause::Periodic { axis: ParamAxis::U }),
             NurbsSurfaceError::NoSurfaces,
             NurbsSurfaceError::Defect { why: "a test" },
             NurbsSurfaceError::NotClosed { axis: ParamAxis::U },
+            NurbsSurfaceError::SeamCrease { axis: ParamAxis::V },
+            NurbsSurfaceError::Tolerance { value: -1.0 },
+            NurbsSurfaceError::LinesUnpaired { axis: ParamAxis::U },
+            NurbsSurfaceError::Deviation {
+                axis: ParamAxis::V,
+                cause: DeviationError::BoundOverflows,
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMax,
+                cause: ExtendCause::NotPast { to: 0.5 },
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::VMin,
+                cause: ExtendCause::FlatLeg { line: 2 },
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMin,
+                cause: ExtendCause::Correction,
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::VMax,
+                cause: ExtendCause::TooDeep,
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMax,
+                cause: ExtendCause::NetTooSmall,
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMax,
+                cause: ExtendCause::NotClamped,
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMax,
+                cause: ExtendCause::NotPositive { step: -1.0 },
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMax,
+                cause: ExtendCause::BelowLeastStep {
+                    step: 1e-12,
+                    least: 1e-11,
+                },
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMax,
+                cause: ExtendCause::Sliver { reached: 0.5 },
+            },
+            NurbsSurfaceError::Extension {
+                side: Boundary::UMax,
+                cause: ExtendCause::AcrossNotClamped,
+            },
         ]
     }
 
@@ -874,11 +1227,20 @@ mod tests {
                     ErrorKind::Refused
                 }
                 NurbsSurfaceError::Overflow(_)
+                | NurbsSurfaceError::Deviation { .. }
+                | NurbsSurfaceError::Extension {
+                    cause: ExtendCause::Correction | ExtendCause::TooDeep,
+                    ..
+                }
                 | NurbsSurfaceError::Enclosure(EnclosureCause::WeightsNotPositive { .. })
                 | NurbsSurfaceError::Collapse(
                     CollapseCause::NotCertified { .. }
                     | CollapseCause::HighOrderPole { .. }
-                    | CollapseCause::PoleSearch { .. },
+                    | CollapseCause::PoleSearch { .. }
+                    | CollapseCause::RationalPastBoth
+                    | CollapseCause::ContinuedWeight { .. }
+                    | CollapseCause::WeightProducts
+                    | CollapseCause::BoundNotFinite,
                 ) => ErrorKind::Unsupported,
                 NurbsSurfaceError::Defect { .. } => ErrorKind::Defect,
                 _ => ErrorKind::Refused,
@@ -892,6 +1254,10 @@ mod tests {
                 }
                 NurbsSurfaceError::Basis { cause, .. } => {
                     assert_eq!(text, "the v basis cannot be evaluated");
+                    assert_eq!(e.source().map(ToString::to_string), Some(cause.to_string()));
+                }
+                NurbsSurfaceError::Deviation { cause, .. } => {
+                    assert!(!text.contains(&cause.to_string()));
                     assert_eq!(e.source().map(ToString::to_string), Some(cause.to_string()));
                 }
                 _ => assert!(e.source().is_none()),

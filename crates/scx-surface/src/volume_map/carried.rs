@@ -12,7 +12,8 @@
 //!
 //! The image's breaks ([`CurveInVolume::breaks`]) are the base curve's knots and the
 //! points where it crosses an interior knot plane of the lattice, each with how smoothly
-//! the image runs across it.
+//! the image runs across it by the knots; [`CurveInVolume::joins`] grades each from the
+//! image's derivatives on its two sides, as the pin's `CalculateContinuities` does.
 
 use std::sync::Arc;
 
@@ -21,9 +22,10 @@ use scx_num::domain::ParamDomain;
 use scx_num::extent1d::Extent1d;
 use scx_num::extent3d::Extent3d;
 use scx_num::jet::CurveJet;
-use scx_num::math::Affine;
+use scx_num::math::{Affine, EFF_ZERO};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
+use scx_nurbs_surface::closure::{End, JOIN_ANGLE_DEG, Join, join};
 
 use super::taylor::Series;
 use super::{BSplineVolume, CurveImage, CurveParam, KnotJoin, VolumeAxis, VolumeError, VolumeMap};
@@ -44,8 +46,8 @@ pub enum InVolumeError {
     Volume(VolumeError),
     /// The image is not finite there.
     NotFinite,
-    /// The base curve may cross the lattice's knot plane `knot` of `axis` where no closed
-    /// form finds the crossing (any curve but a line): the breaks are not decided.
+    /// Where the base curve crosses the lattice's knot plane `knot` of `axis` is not decided:
+    /// a NURBS piece touches it where its roots are not isolated.
     Crossing {
         /// The direction.
         axis: VolumeAxis,
@@ -395,27 +397,38 @@ impl CurveInVolume {
     /// where the base curve crosses an interior knot plane of the lattice, with the
     /// lattice's own join there (capped at `C^2` the same way). A closed-form map adds none.
     ///
+    /// The crossings are found in closed form for a line and a conic and by Bernstein roots
+    /// on the Bézier pieces of a NURBS curve (`crossings`). Breaks within the pin's UVW
+    /// tolerance, `EFF_ZERO (1 + max(lattice size, span))`, are one break, joined as the
+    /// rougher; one within it of an end is that end. A stretch lying in a knot plane breaks
+    /// where it leaves it (the ends of a Bézier piece in it).
+    ///
     /// # Errors
     ///
-    /// [`InVolumeError::Crossing`] where a curve other than a line may cross a knot plane
-    /// (its enclosure meets the plane); [`InVolumeError::OnCut`] where the curve's
+    /// [`InVolumeError::Crossing`] where a NURBS piece touches a knot plane at roots not
+    /// isolated; [`InVolumeError::OnCut`] where the curve's
     /// enclosure meets an unbend's cut; [`InVolumeError::BadSpan`] for a span that
     /// overflows.
     pub fn breaks(&self) -> Result<Vec<(f64, KnotJoin)>, InVolumeError> {
         let base = self.base_over().ok_or(InVolumeError::BadSpan)?;
         let (ta, tb) = (base.min(), base.max());
-        let to_s = |t: f64| (t - self.shift) / self.scale;
         let cap = |j: KnotJoin| match j {
             KnotJoin::C(k) => KnotJoin::C(k.min(2)),
             KnotJoin::Broken => KnotJoin::Broken,
         };
+        // the pin's UVW tolerance, `EFF_ZERO (1 + max(volume size, curve size))`, the curve's
+        // size its span here (a line's natural interval is unbounded)
+        let size = self.lattice.as_ref().map_or(0.0, |l| {
+            l.domain().iter().fold(0.0_f64, |m, &(a, b)| m.max(b - a))
+        });
+        let tol = EFF_ZERO * (1.0 + size.max(tb - ta));
         let mut found: Vec<(f64, KnotJoin)> = Vec::new();
         if let Curve::Nurbs(n) = &self.curve {
             let p = n.degree();
             for (t, m) in n.knot_vector().breakpoints() {
                 if ta < t && t < tb {
                     let join = p.checked_sub(m).map_or(KnotJoin::Broken, KnotJoin::C);
-                    found.push((to_s(t), cap(join)));
+                    found.push((t, cap(join)));
                 }
             }
         }
@@ -429,23 +442,9 @@ impl CurveInVolume {
                     if !(r.lo <= knot && knot <= r.hi) {
                         continue;
                     }
-                    let Curve::Line(line) = &self.curve else {
-                        return Err(InVolumeError::Crossing { axis, knot });
-                    };
-                    let (o, d) = (line.origin(), line.direction());
-                    let (o, d) = match axis {
-                        VolumeAxis::U => (o.x, d.x),
-                        VolumeAxis::V => (o.y, d.y),
-                        VolumeAxis::W => (o.z, d.z),
-                    };
-                    if d == 0.0 {
-                        // a line in the knot plane: the image follows the plane
-                        return Err(InVolumeError::Crossing { axis, knot });
-                    }
-                    let t = (knot - o) / d;
-                    if ta < t && t < tb {
-                        found.push((to_s(t), cap(join)));
-                    }
+                    let at = crossings::crossings(&self.curve, axis, knot, (ta, tb), tol)
+                        .map_err(|_| InVolumeError::Crossing { axis, knot })?;
+                    found.extend(at.into_iter().map(|t| (t, cap(join))));
                 }
             }
         }
@@ -461,16 +460,62 @@ impl CurveInVolume {
                 return Err(InVolumeError::OnCut);
             }
         }
-        found.push((self.over.min(), KnotJoin::Broken));
-        found.push((self.over.max(), KnotJoin::Broken));
+        // a crossing within the tolerance of a knot of the curve, of another crossing or of
+        // an end is that break, joined as the rougher (the pin keeps the knot; a break at an
+        // end is the end's)
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // a crossing at a knot of the curve joins as the rougher of the two
-        let mut out: Vec<(f64, KnotJoin)> = Vec::with_capacity(found.len());
-        for (s, j) in found {
-            match out.last_mut() {
-                Some(last) if last.0 == s => last.1 = last.1.min(j),
-                _ => out.push((s, j)),
+        let mut inner: Vec<(f64, KnotJoin)> = Vec::with_capacity(found.len());
+        for (t, j) in found {
+            if t - ta <= tol || tb - t <= tol {
+                continue;
             }
+            match inner.last_mut() {
+                Some(last) if t - last.0 <= tol => last.1 = last.1.min(j),
+                _ => inner.push((t, j)),
+            }
+        }
+        let to_s = |t: f64| (t - self.shift) / self.scale;
+        let mut out: Vec<(f64, KnotJoin)> = Vec::with_capacity(inner.len() + 2);
+        out.push((self.over.min(), KnotJoin::Broken));
+        let mut mid: Vec<(f64, KnotJoin)> = inner.into_iter().map(|(t, j)| (to_s(t), j)).collect();
+        mid.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out.extend(mid);
+        out.push((self.over.max(), KnotJoin::Broken));
+        Ok(out)
+    }
+}
+
+impl CurveInVolume {
+    /// How the image joins at each of its [`breaks`](Self::breaks), graded geometrically
+    /// and parametrically from the image's own one-sided derivatives (the pin's
+    /// `CalculateContinuities`, its `evaluate_continuity` at each interior break with the
+    /// angle tolerance [`JOIN_ANGLE_DEG`]): [`join`] of the jets from below and from above.
+    /// The ends are `None` (the pin's discontinuous ends), and so is a break whose two sides
+    /// are apart. A break the knots call `C1` may join more smoothly here (a lattice knot the
+    /// map is smooth across), and one they call smooth may join less (a base curve whose
+    /// derivative vanishes there).
+    ///
+    /// # Errors
+    ///
+    /// As [`CurveInVolume::breaks`] and [`CurveInVolume::jet`].
+    pub fn joins(&self) -> Result<Vec<(f64, Option<Join>)>, InVolumeError> {
+        let breaks = self.breaks()?;
+        let last = breaks.len().saturating_sub(1);
+        let end = |j: CurveJet<3>| End {
+            point: j.point - Point3::ORIGIN,
+            d1: j.d[0],
+            d2: j.d[1],
+        };
+        let mut out = Vec::with_capacity(breaks.len());
+        for (i, &(t, _)) in breaks.iter().enumerate() {
+            let graded = if i == 0 || i == last {
+                None
+            } else {
+                let below = end(self.jet(t, Approach::Below)?);
+                let above = end(self.jet(t, Approach::Above)?);
+                join(&below, &above, JOIN_ANGLE_DEG)
+            };
+            out.push((t, graded));
         }
         Ok(out)
     }
@@ -525,6 +570,8 @@ fn cut_in(u: &Bend, b: Extent3d) -> bool {
     let [_, y_hi] = hi;
     x_lo <= 0.0 && y_lo <= 0.0 && 0.0 <= y_hi
 }
+
+mod crossings;
 
 #[cfg(test)]
 mod tests;

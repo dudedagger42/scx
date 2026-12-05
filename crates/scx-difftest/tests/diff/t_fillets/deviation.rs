@@ -23,7 +23,8 @@ use scx_testkit::mesh as oracle;
 /// Each body, as `case#call`, and the most triangles it may have: about a quarter over what it
 /// has today, and under what it had with a crease at every knot line (608 to 39,794).
 const MOST: [(&str, usize); 9] = [
-    ("1207-fillet-bar-top-edge-and-boss-arc-together#3", 340),
+    // 380 with the pin's three-sided 3x2 patch (PF1104), which the plane met in fewer
+    ("1207-fillet-bar-top-edge-and-boss-arc-together#3", 480),
     (
         "16654-fillet-drum-rim-under-a-box-standing-across-it-r4#12",
         800,
@@ -298,4 +299,42 @@ fn a_round_flat_on_the_plane_beside_its_knife_edge_is_meshed_again() {
     for (share, found) in found {
         assert_eq!(found, Ok(vec![]), "{share}");
     }
+}
+
+/// The round of [the tee][tee] with a sharp tip, shaped to 0.2 rad (PF910, PF919). In its `uv`
+/// a triangle's circumcentre near the tip is clear of every point and in space almost on one, so
+/// each point added made the next sliver, and the mesh ran out of any budget. With the
+/// triangles made Delaunay in space by flips and the pin's `Crowded` rule, it ends within a
+/// tenth of the units it ran out of, closed and without a fold, and with the crease sides its
+/// grid lays halved in the face (PF1096) no face is left sharper than asked. solidcore's sharpest triangle there is 0.117 rad; scx's, 0.1175 rad, is one
+/// shaping leaves by rule (sharpest at a boundary corner, or within the zone).
+///
+/// [tee]: cov-junction-tee-equal-round
+#[test]
+fn a_round_with_a_sharp_tip_is_shaped_to_an_end() {
+    let calls = super::calls_of(|name| name == "cov-junction-tee-equal-round");
+    let call = calls.iter().find(|c| c.index == 3).unwrap();
+    super::scx_built(call, |b, _, _, _| {
+        let x = b.bounding_box().unwrap();
+        let d = (x.max() - x.min()).length();
+        // Each face left, its sharpest angle to 1e-4 rad.
+        let left: [(f64, &[(_, f64)]); 2] = [(0.005, &[]), (0.02, &[])];
+        for (share, left) in left {
+            let spec = scx_tess::TessSpec::new(super::mm(share * d), b.resolution())
+                .unwrap()
+                .with_min_angle(0.2)
+                .unwrap();
+            let mut budget = Budget::new(1_000_000);
+            let (m, stats) = scx_tess::plan(&b, &spec, &mut budget, &Stop::new()).unwrap();
+            assert!(stats.unmeshed.is_empty(), "{stats:?}");
+            assert_eq!(violations(&m), vec![]);
+            let found: Vec<_> = stats
+                .unshaped
+                .iter()
+                .map(|u| (u.face.index(), (u.angle * 1e4).round() / 1e4))
+                .collect();
+            assert_eq!(found, left, "{share}");
+        }
+    })
+    .unwrap_or_else(|l| panic!("{}", l.why()));
 }

@@ -538,6 +538,7 @@ fn pts(points: &[(f64, f64, f64)]) -> BoundaryCurve {
     BoundaryCurve {
         source: CurveSource::Points(points.iter().map(|&(x, y, z)| p(x, y, z)).collect()),
         order: EndOrder::G0,
+        strength: 1.0,
     }
 }
 
@@ -595,10 +596,10 @@ fn a_boundary_surface_refuses_what_it_does_not_build_by_name() {
         surface(&[g1.clone(), other()], &[line(), other()]).unwrap_err(),
         BridgeError::NoFace { curve: 0 }
     );
-    // Held curves both ways: the pin's network holds one direction only.
+    // Held curves both ways are built (#23840): the points still have no face.
     assert_eq!(
         surface(&[g1.clone(), other()], &[g1, other()]).unwrap_err(),
-        BridgeError::Unsupported(BridgeUnsupported::EdgeContinuity { curve: 2 })
+        BridgeError::NoFace { curve: 0 }
     );
     assert!(matches!(
         surface(&[pts(&[(0.0, 0.0, 0.0)]), other()], &[line(), other()]),
@@ -707,6 +708,7 @@ fn chain_of(body: &Brep, edges: Vec<EdgeId>) -> BoundaryCurve {
             edges,
         },
         order: EndOrder::G0,
+        strength: 1.0,
     }
 }
 
@@ -788,6 +790,7 @@ fn a_point_side_makes_a_three_sided_patch() {
     let apex = BoundaryCurve {
         source: CurveSource::Point(p(0.0, 0.0, 0.0)),
         order: EndOrder::G0,
+        strength: 1.0,
     };
     let x = pts(&[(5.0, 0.0, 0.0), (0.0, 0.0, 0.0)]);
     let y = pts(&[(0.0, 5.0, 0.0), (0.0, 0.0, 0.0)]);
@@ -803,6 +806,7 @@ fn a_point_side_makes_a_three_sided_patch() {
     let nope = BoundaryCurve {
         source: CurveSource::Point(p(f64::NAN, 0.0, 0.0)),
         order: EndOrder::G0,
+        strength: 1.0,
     };
     assert!(matches!(
         surface(
@@ -873,11 +877,23 @@ fn held(body: &Brep, at: Point3, order: EndOrder) -> BoundaryCurve {
             edge: edge_at(body, at),
         },
         order,
+        strength: 1.0,
     }
 }
 
 fn held_surface(u: &[BoundaryCurve]) -> Made<FaceId> {
     held_network(u, &[])
+}
+
+/// A held surface that builds, without the import check: a strength near a fold leaves the
+/// surface regular but nearly singular across a line, which the sampled health check calls a
+/// fold (the pin's tests measure the section's slope instead).
+fn held_near_fold(u: &[BoundaryCurve]) -> Made<FaceId> {
+    let m = boundary_surface(u, &[], &mut PlainCx::new().cx(&doc())).unwrap();
+    Made {
+        body: m.body,
+        faces: m.faces.face,
+    }
 }
 
 fn held_network(u: &[BoundaryCurve], w: &[BoundaryCurve]) -> Made<FaceId> {
@@ -939,6 +955,58 @@ fn a_loft_held_g1_between_two_flat_sheets_leaves_each_flat() {
     .unwrap();
     let (n, _) = across(&ramp, 0.5, 0.0);
     assert!(n.cross(v(0.0, 0.0, 1.0)).length() > 0.1, "{n:?}");
+}
+
+/// The fit across a held curve is refined only where it misses (the pin's #24605): a loft
+/// from sheet A's edge to a line with a narrow bump near a quarter of the way along. The
+/// derivative across follows the bump, so the spans there are split, while the far quarter,
+/// where the neighbour is straight, keeps the start mesh's eighths. The patch still leaves A
+/// flat along the whole edge.
+#[test]
+fn a_held_fit_is_refined_only_where_it_misses() {
+    let a = flat(0.0, 10.0, 0.0);
+    let ea = held(&a, p(10.0, 3.0, 0.0), EndOrder::G1);
+    // x = 20, z = 5, y from 0 to 6, pushed to x = 23 by the middle control point
+    let knots = scx_nurbs::KnotVector::new(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 0.2, 0.25, 0.3, 1.0, 1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let ys = [0.0, 0.6, 1.2, 1.5, 1.8, 2.4, 6.0];
+    let pts: Vec<[f64; 3]> = ys
+        .iter()
+        .enumerate()
+        .map(|(i, &y)| [if i == 3 { 23.0 } else { 20.0 }, y, 5.0])
+        .collect();
+    let bump = scx_nurbs::NurbsCurve::new(knots, pts, None).unwrap();
+    let nb = curve_side(scx_curve::Curve::Nurbs(std::sync::Arc::new(bump)), 0.0, 1.0);
+    let made = held_surface(&[ea, nb]);
+    for i in 0..=64 {
+        let u = f64::from(i) / 64.0;
+        let (n, _) = across(&made, u, 0.0);
+        assert!(
+            n.cross(v(0.0, 0.0, 1.0)).length() <= 1e-6,
+            "normal {n:?} at {u}"
+        );
+    }
+    let f = made.body.face(made.faces).unwrap();
+    let Surface::Nurbs(s) = f.surface() else {
+        panic!("not a NURBS face");
+    };
+    let mut ku: Vec<f64> = s.knots(scx_nurbs_surface::ParamAxis::U).to_vec();
+    ku.dedup();
+    // the grading widens the spans by at most a factor two a span away from the bump; the
+    // last quarter keeps the start mesh's eighths
+    let far: Vec<f64> = ku.iter().copied().filter(|&x| x >= 0.75).collect();
+    assert_eq!(far, [0.75, 0.875, 1.0], "{ku:?}");
+    let near = ku
+        .windows(2)
+        .filter(|w| w[0] >= 0.1 && w[1] <= 0.4)
+        .map(|w| w[1] - w[0])
+        .fold(1.0_f64, f64::min);
+    assert!(near <= 1.0 / 32.0, "{ku:?}");
+    // fewer spans than equal spans of the finest width
+    assert!(((ku.len() - 1) as f64) < 0.5 / near, "{ku:?}");
 }
 
 #[test]
@@ -1017,6 +1085,7 @@ fn curve_side(curve: scx_curve::Curve, lo: f64, hi: f64) -> BoundaryCurve {
             scx_num::extent1d::Extent1d::new(lo, hi).unwrap(),
         )),
         order: EndOrder::G0,
+        strength: 1.0,
     }
 }
 
@@ -1139,5 +1208,713 @@ fn a_held_network_refuses_what_the_pin_refuses() {
             &[s_curve(0.0), s_curve(6.0)]
         ),
         BridgeError::InnerHeld { curve: 1 }
+    );
+}
+
+/// The S-curve's sheet from `y = y0` to `y1` along the S-curve at `y = edge`: `z` five times
+/// the smoothstep along `x` from 10 to 20, plus `lean (y - edge)` on the inner control points
+/// (on all of them with `ends`): leaning across the S-curve, level at its ends unless `ends`.
+fn s_sheet(y0: f64, y1: f64, edge: f64, lean: f64, ends: bool) -> Brep {
+    use scx_make::{Bound, face};
+    use scx_num::extent1d::Extent1d;
+    use scx_num::extent2d::Extent2d;
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    let cubic = scx_nurbs::KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]);
+    let linear = scx_nurbs::KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]);
+    let third = 10.0 / 3.0;
+    let mut points = Vec::new();
+    for (i, (x, z)) in [
+        (10.0, 0.0),
+        (10.0 + third, 0.0),
+        (20.0 - third, 5.0),
+        (20.0, 5.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let k = if ends || (i == 1 || i == 2) {
+            lean
+        } else {
+            0.0
+        };
+        for y in [y0, y1] {
+            points.push([x, y, z + k * (y - edge)]);
+        }
+    }
+    let s = NurbsSurface::new(
+        cubic.unwrap(),
+        linear.unwrap(),
+        Net::new(4, 2, points).unwrap(),
+        None,
+    )
+    .unwrap();
+    let bound = Bound::Box(Extent2d::from_intervals(
+        Extent1d::new(0.0, 1.0).unwrap(),
+        Extent1d::new(0.0, 1.0).unwrap(),
+    ));
+    face(
+        &Surface::Nurbs(std::sync::Arc::new(s)),
+        &bound,
+        &mut PlainCx::new().cx(&doc()),
+    )
+    .unwrap()
+    .body
+}
+
+#[test]
+fn a_network_held_g1_both_ways_takes_each_face_s_tangent_plane() {
+    // The flat sheets of the loft test hold the lines at x = 10 and x = 20; the S-curves'
+    // own sheets beside y = 0 and y = 6 hold the S-curves (#23840). The faces meet the
+    // corners level, so the patch is the S-curves' sheet continued: its normal on every held
+    // edge is the face's.
+    let (a, b) = (flat(0.0, 10.0, 0.0), flat(20.0, 30.0, 5.0));
+    let (c, d) = (
+        s_sheet(-6.0, 0.0, 0.0, 0.0, false),
+        s_sheet(6.0, 12.0, 6.0, 0.0, false),
+    );
+    let line = |x: f64, z: f64, body: &Brep| held(body, p(x, 3.0, z), EndOrder::G1);
+    let side = |y: f64, body: &Brep| held(body, p(15.0, y, 2.5), EndOrder::G1);
+    let made = held_network(
+        &[line(10.0, 0.0, &a), line(20.0, 5.0, &b)],
+        &[side(0.0, &c), side(6.0, &d)],
+    );
+    let f = made.body.face(made.faces).unwrap();
+    let s = f.surface();
+    let side2 = [Approach::Above; 2];
+    for i in 0..=8 {
+        let t = f64::from(i) / 8.0;
+        for (uv, want) in [
+            // u runs along the lines (y), v across them (x)
+            ((t, 0.0), Some(v(0.0, 0.0, 1.0))),
+            ((t, 1.0), Some(v(0.0, 0.0, 1.0))),
+            ((0.0, t), None),
+            ((1.0, t), None),
+        ] {
+            let uv = scx_num::vector2d::Point2::new(uv.0, uv.1);
+            let n = s.normal(uv, side2).unwrap().as_vec();
+            // On the S-curves' edges the sheet's normal is (-z'(x), 0, 1) normalised.
+            let want = want.unwrap_or_else(|| {
+                let q = s.point(uv);
+                let x = (q.x - 10.0) / 10.0;
+                let slope = 5.0 * 6.0 * x * (1.0 - x) / 10.0;
+                v(-slope, 0.0, 1.0).normalized().unwrap().as_vec()
+            });
+            assert!(n.cross(want).length() <= 1e-5, "normal {n:?} at {uv:?}");
+        }
+        for j in 0..=8 {
+            let w = f64::from(j) / 8.0;
+            let q = s.point(scx_num::vector2d::Point2::new(t, w));
+            let x = (q.x - 10.0) / 10.0;
+            let z = 5.0 * x * x * (3.0 - 2.0 * x);
+            assert!(
+                (q.z - z).abs() <= 1e-4,
+                "{} off the sheet at ({t}, {w})",
+                q.z - z
+            );
+        }
+    }
+}
+
+#[test]
+fn a_network_held_both_ways_refuses_a_creased_corner_and_g2() {
+    let (a, b) = (flat(0.0, 10.0, 0.0), flat(20.0, 30.0, 5.0));
+    let run = |u: &[BoundaryCurve], w: &[BoundaryCurve]| {
+        boundary_surface(u, w, &mut PlainCx::new().cx(&doc())).unwrap_err()
+    };
+    let line = |x: f64, z: f64, body: &Brep, o| held(body, p(x, 3.0, z), o);
+    // The sheet beside y = 0 leans 45 degrees across the S-curve: at the corner with the flat
+    // sheet A the two tangent planes are 45 degrees apart.
+    let (c, d) = (
+        s_sheet(-6.0, 0.0, 0.0, 1.0, true),
+        s_sheet(6.0, 12.0, 6.0, 0.0, false),
+    );
+    let side = |y: f64, body: &Brep, o| held(body, p(15.0, y, 2.5), o);
+    let err = run(
+        &[
+            line(10.0, 0.0, &a, EndOrder::G1),
+            line(20.0, 5.0, &b, EndOrder::G1),
+        ],
+        &[side(0.0, &c, EndOrder::G1), side(6.0, &d, EndOrder::G1)],
+    );
+    let BridgeError::Patch(scx_make::PatchError::Refused(scx_make::PatchRefusal::CreasedCorner {
+        u,
+        v: vv,
+        degrees,
+    })) = err
+    else {
+        panic!("{err:?}");
+    };
+    assert_eq!((u, vv), (0, 2));
+    assert!((degrees - 45.0).abs() < 1e-6, "{degrees}");
+    // G2 on a curve of either family, held both ways: not built (the pin's too).
+    let level = s_sheet(-6.0, 0.0, 0.0, 0.0, false);
+    assert_eq!(
+        run(
+            &[
+                line(10.0, 0.0, &a, EndOrder::G2),
+                line(20.0, 5.0, &b, EndOrder::G1)
+            ],
+            &[side(0.0, &level, EndOrder::G1), side(6.0, &d, EndOrder::G1)],
+        ),
+        BridgeError::Patch(scx_make::PatchError::Unsupported(
+            scx_make::PatchUnsupported::CurvatureBothWays
+        ))
+    );
+}
+
+#[test]
+fn a_network_held_both_ways_follows_faces_that_lean_between_the_corners() {
+    // As above, but the S-curves' sheets lean across them between the corners (level at
+    // them): the fields' residuals over their coarse parts are not zero, and the weighted fit
+    // carries them. The patch's normal on each S-curve is its sheet's, `(-z', -10 L, 10)` at
+    // `s = (x - 10) / 10` with `z' = 30 s (1 - s)`, `L = 3 lean s (1 - s)`; on the lines +z.
+    let lean = 0.4;
+    let (a, b) = (flat(0.0, 10.0, 0.0), flat(20.0, 30.0, 5.0));
+    let (c, d) = (
+        s_sheet(-6.0, 0.0, 0.0, lean, false),
+        s_sheet(6.0, 12.0, 6.0, lean, false),
+    );
+    let made = held_network(
+        &[
+            held(&a, p(10.0, 3.0, 0.0), EndOrder::G1),
+            held(&b, p(20.0, 3.0, 5.0), EndOrder::G1),
+        ],
+        &[
+            held(&c, p(15.0, 0.0, 2.5), EndOrder::G1),
+            held(&d, p(15.0, 6.0, 2.5), EndOrder::G1),
+        ],
+    );
+    let f = made.body.face(made.faces).unwrap();
+    let s = f.surface();
+    let side = [Approach::Above; 2];
+    for i in 0..=16 {
+        let t = f64::from(i) / 16.0;
+        for (uv, line) in [
+            ((t, 0.0), true),
+            ((t, 1.0), true),
+            ((0.0, t), false),
+            ((1.0, t), false),
+        ] {
+            let uv = scx_num::vector2d::Point2::new(uv.0, uv.1);
+            let n = s.normal(uv, side).unwrap().as_vec();
+            let want = if line {
+                v(0.0, 0.0, 1.0)
+            } else {
+                let x = (s.point(uv).x - 10.0) / 10.0;
+                let (dz, l) = (30.0 * x * (1.0 - x), 3.0 * lean * x * (1.0 - x));
+                v(-dz, -10.0 * l, 10.0).normalized().unwrap().as_vec()
+            };
+            assert!(
+                n.cross(want).length() <= 1e-4,
+                "normal {n:?} want {want:?} at {uv:?}"
+            );
+        }
+    }
+}
+
+/// The bilinear sheet through the corners `p00`, `p01` (along v), `p10` (along u) and `p11`.
+fn bilinear(p00: [f64; 3], p01: [f64; 3], p10: [f64; 3], p11: [f64; 3]) -> Brep {
+    use scx_make::{Bound, face};
+    use scx_num::extent1d::Extent1d;
+    use scx_num::extent2d::Extent2d;
+    use scx_nurbs_surface::{Net, NurbsSurface};
+    let linear = || scx_nurbs::KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let s = NurbsSurface::new(
+        linear(),
+        linear(),
+        Net::new(2, 2, vec![p00, p01, p10, p11]).unwrap(),
+        None,
+    )
+    .unwrap();
+    let bound = Bound::Box(Extent2d::from_intervals(
+        Extent1d::new(0.0, 1.0).unwrap(),
+        Extent1d::new(0.0, 1.0).unwrap(),
+    ));
+    face(
+        &Surface::Nurbs(std::sync::Arc::new(s)),
+        &bound,
+        &mut PlainCx::new().cx(&doc()),
+    )
+    .unwrap()
+    .body
+}
+
+/// The polynomial quadratic through the control points `a`, `b`, `c`.
+fn quadratic(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> BoundaryCurve {
+    let knots = scx_nurbs::KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let q = scx_nurbs::NurbsCurve::new(knots, vec![a, b, c], None).unwrap();
+    curve_side(scx_curve::Curve::Nurbs(std::sync::Arc::new(q)), 0.0, 1.0)
+}
+
+/// The pin's `conditions_on_both_ways_leave_both_faces_tangent` (#23840) on real faces: the
+/// first u-curve (y = 0) and the first v-curve (x = 0) of the square [0, 10]^2 held G1, the
+/// far curves `z = 2 t^2` rising from the plane z = 0. With `c` = 0 both faces are that plane;
+/// with `c` = 0.01 the face beside the first v-curve is the saddle `z = c x y` over x < 0,
+/// tangent to the plane at the corner but bending differently there, and the last u-curve
+/// starts along its slope, `dz/dx = 10 c` at (0, 10). The patch leaves both faces tangent all
+/// along both edges, within 0.01 degrees (the pin's bound).
+#[test]
+fn conditions_on_both_ways_leave_both_faces_tangent() {
+    for c in [0.0, 0.01] {
+        let plane = bilinear(
+            [0.0, -10.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [10.0, -10.0, 0.0],
+            [10.0, 0.0, 0.0],
+        );
+        let z = |x: f64, y: f64| c * x * y;
+        let saddle = bilinear(
+            [-10.0, 0.0, z(-10.0, 0.0)],
+            [-10.0, 10.0, z(-10.0, 10.0)],
+            [0.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+        );
+        let made = held_network(
+            &[
+                held(&plane, p(5.0, 0.0, 0.0), EndOrder::G1),
+                quadratic(
+                    [0.0, 10.0, 0.0],
+                    [5.0, 10.0, 50.0 * c],
+                    [10.0, 10.0, 100.0 * c + 2.0],
+                ),
+            ],
+            &[
+                held(&saddle, p(0.0, 5.0, 0.0), EndOrder::G1),
+                quadratic(
+                    [10.0, 0.0, 0.0],
+                    [10.0, 5.0, 0.0],
+                    [10.0, 10.0, 2.0 + 100.0 * c],
+                ),
+            ],
+        );
+        let f = made.body.face(made.faces).unwrap();
+        let s = f.surface();
+        let side = [Approach::Above; 2];
+        let mut seen = [0, 0];
+        for k in 0..=40 {
+            let t = f64::from(k) / 40.0;
+            for uv in [(t, 0.0), (t, 1.0), (0.0, t), (1.0, t)] {
+                let uv = scx_num::vector2d::Point2::new(uv.0, uv.1);
+                let q = s.point(uv);
+                let n = s.normal(uv, side).unwrap().as_vec();
+                let off = |want: Vec3| {
+                    let want = want.normalized().unwrap().as_vec();
+                    n.cross(want).length().asin().to_degrees()
+                };
+                if q.y.abs() < 1e-9 {
+                    seen[0] += 1;
+                    let o = off(v(0.0, 0.0, 1.0));
+                    assert!(o < 0.01, "c = {c}: {o} degrees off the plane at {q:?}");
+                }
+                if q.x.abs() < 1e-9 {
+                    seen[1] += 1;
+                    let o = off(v(-c * q.y, 0.0, 1.0));
+                    assert!(o < 0.01, "c = {c}: {o} degrees off the saddle at {q:?}");
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n >= 41), "{seen:?}");
+    }
+}
+
+/// The pin's `conditions_on_both_ways_with_curves_inside` (#23840): five u-curves and two
+/// v-curves of the flat square [0, 10]^2, the first of each held G1 against the plane z = 0.
+/// The u-curves put breaks inside the v-direction's interpolation, which the weighted fit
+/// takes with its other breaks. The surface is the plane.
+#[test]
+fn conditions_on_both_ways_with_curves_inside() {
+    let below = bilinear(
+        [0.0, -10.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [10.0, -10.0, 0.0],
+        [10.0, 0.0, 0.0],
+    );
+    let left = bilinear(
+        [-10.0, 0.0, 0.0],
+        [-10.0, 10.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 10.0, 0.0],
+    );
+    let mut us = vec![held(&below, p(5.0, 0.0, 0.0), EndOrder::G1)];
+    for y in [2.5, 5.0, 7.5, 10.0] {
+        us.push(pts(&[(0.0, y, 0.0), (10.0, y, 0.0)]));
+    }
+    let vs = [
+        held(&left, p(0.0, 5.0, 0.0), EndOrder::G1),
+        pts(&[(10.0, 0.0, 0.0), (10.0, 10.0, 0.0)]),
+    ];
+    let made = held_network(&us, &vs);
+    let f = made.body.face(made.faces).unwrap();
+    let s = f.surface();
+    for i in 0..=10 {
+        for j in 0..=10 {
+            let q = s.point(scx_num::vector2d::Point2::new(
+                f64::from(i) / 10.0,
+                f64::from(j) / 10.0,
+            ));
+            assert!(q.z.abs() < 1e-9, "{q:?} off the plane");
+        }
+    }
+}
+
+// Tangent strength (#24168) and the fold check (#24168 review), the pin's
+// `nurbs::network` tests on the flat sheets: the held edge of `flat(0, 10, 0)` runs along y at
+// x = 10, its face behind it (outward +x), so a far line at x = 20 in the plane is the step
+// `D = (10, 0, 0)` and the loft's section is `x(v) = 10 + 10 (sigma v + (1 - sigma) v^2)`.
+
+/// `c` at the tangent strength `strength`.
+fn strong(c: BoundaryCurve, strength: f64) -> BoundaryCurve {
+    BoundaryCurve { strength, ..c }
+}
+
+/// The held edge of `flat(0, 10, 0)` at the strength `sigma`.
+fn plane_edge(body: &Brep, sigma: f64) -> BoundaryCurve {
+    strong(held(body, p(10.0, 3.0, 0.0), EndOrder::G1), sigma)
+}
+
+/// The line along y at `x`, height `z`.
+fn y_line(x: f64, z: f64) -> BoundaryCurve {
+    pts(&[(x, 0.0, z), (x, 6.0, z)])
+}
+
+/// The strength and largest that fits of a fold refusal of `curve`.
+fn folds(r: Result<Made<FaceId>, BridgeError>, curve: usize) -> (f64, f64) {
+    match r {
+        Err(BridgeError::Patch(scx_make::PatchError::Refused(
+            scx_make::PatchRefusal::StrengthFolds {
+                curve: c,
+                strength,
+                largest,
+            },
+        ))) if c == curve => (strength, largest),
+        other => panic!("not a fold of {curve}: {:?}", other.map(|m| m.faces)),
+    }
+}
+
+/// `S_v` at `(u, w)` of the sheet's one face.
+fn sv(made: &Made<FaceId>, u: f64, w: f64) -> Vec3 {
+    let f = made.body.face(made.faces).unwrap();
+    let uv = scx_num::vector2d::Point2::new(u, w);
+    f.surface()
+        .jet::<1>(uv, [Approach::Above; 2])
+        .get(0, 1)
+        .unwrap()
+}
+
+/// The least of `S_v . x` over a grid (21 along, 801 across): how fast the section runs
+/// along the step.
+fn least_along_x(made: &Made<FaceId>) -> f64 {
+    let mut least = f64::INFINITY;
+    for i in 0..=20 {
+        for j in 0..=800 {
+            let (u, w) = (f64::from(i) / 20.0, f64::from(j) / 800.0);
+            least = least.min(sv(made, u, w).x);
+        }
+    }
+    least
+}
+
+/// The pin's `strengths_out_of_range_are_refused`: a strength that is not a number from 0.1
+/// to 3 is refused naming the curve, on a loft and on a network; the bounds build. A strength
+/// on a curve not held is refused by the bridge.
+#[test]
+fn strengths_out_of_range_are_refused() {
+    let a = flat(0.0, 10.0, 0.0);
+    for sigma in [
+        0.0,
+        0.099,
+        -1.0,
+        3.001,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let r = surface(&[y_line(20.0, 5.0), plane_edge(&a, sigma)], &[]);
+        assert!(
+            matches!(&r, Err(BridgeError::Patch(scx_make::PatchError::Refused(
+                scx_make::PatchRefusal::StrengthOutOfRange { curve: 1, strength }
+            ))) if strength.to_bits() == sigma.to_bits()),
+            "{sigma}: {:?}",
+            r.map(|m| m.faces)
+        );
+        let r = surface(
+            &[plane_edge(&a, sigma), y_line(20.0, 5.0)],
+            &[s_curve(0.0), s_curve(6.0)],
+        );
+        assert!(
+            matches!(
+                &r,
+                Err(BridgeError::Patch(scx_make::PatchError::Refused(
+                    scx_make::PatchRefusal::StrengthOutOfRange { curve: 0, .. }
+                )))
+            ),
+            "{sigma}: {:?}",
+            r.map(|m| m.faces)
+        );
+    }
+    for sigma in [scx_make::MIN_STRENGTH, scx_make::MAX_STRENGTH] {
+        held_surface(&[plane_edge(&a, sigma), y_line(20.0, 20.0)]);
+    }
+    let r = surface(&[strong(y_line(0.0, 5.0), 2.0), plane_edge(&a, 1.0)], &[]);
+    assert!(
+        matches!(r, Err(BridgeError::StrengthUnheld { curve: 0 })),
+        "{:?}",
+        r.map(|m| m.faces)
+    );
+}
+
+/// The pin's `a_weaker_tangent_rises_less_above_a_neighbour_beside_a_wall`: the edge at the
+/// top of a wall in the plane x = 10 (the surface leaves it straight up), the neighbouring
+/// line 10 mm along x at the same height. The section is the quadratic with the edge's value,
+/// the tangent `sigma` times the step's length up and the neighbour's value, so it rises
+/// `2.5 sigma` mm above the neighbour, falling with the strength.
+#[test]
+fn a_weaker_tangent_rises_less_above_a_neighbour_beside_a_wall() {
+    use scx_make::{Bound, face};
+    use scx_num::extent1d::Extent1d;
+    use scx_num::extent2d::Extent2d;
+    // the plane x = 10, u along y and v along -z, below z = 0
+    let plane = scx_surface::Plane::new(
+        Frame::new(p(10.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap(),
+    );
+    let bound = Bound::Box(Extent2d::from_intervals(
+        Extent1d::new(0.0, 6.0).unwrap(),
+        Extent1d::new(-6.0, 0.0).unwrap(),
+    ));
+    let wall = face(
+        &Surface::Plane(plane),
+        &bound,
+        &mut PlainCx::new().cx(&doc()),
+    )
+    .unwrap()
+    .body;
+    let mut last = f64::INFINITY;
+    for sigma in [3.0, 2.0, 1.0, 0.5, 0.25, 0.1] {
+        let edge = strong(held(&wall, p(10.0, 3.0, 0.0), EndOrder::G1), sigma);
+        let made = held_surface(&[edge, y_line(20.0, 0.0)]);
+        let top = (0..=200)
+            .map(|k| on(&made, 0.5, f64::from(k) / 200.0).z)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!((top - 2.5 * sigma).abs() < 1e-9, "{sigma}: {top}");
+        assert!(top < last, "{sigma}: {top} not below {last}");
+        last = top;
+    }
+}
+
+/// The pin's `tangent_strength_scales_the_cross_derivative_one_way` and
+/// `strength_one_is_the_construction_without_it` on a loft from the flat sheet's edge to a
+/// line above it: `S_v` along the edge is `sigma` times strength 1's (the field is the natural
+/// tangent, scaled), to rounding, and a strength one part in 2^40 above 1 is the surface at 1
+/// to 1e-9 mm. On a network across S-curves the field at 2 is twice the field just above 1
+/// (both refitted, the strands' ends placed at the strength).
+#[test]
+fn tangent_strength_scales_the_cross_derivative_one_way() {
+    let a = flat(0.0, 10.0, 0.0);
+    let near = 1.0 + 2.0_f64.powi(-40);
+    let loft = |sigma: f64| held_surface(&[plane_edge(&a, sigma), y_line(20.0, 5.0)]);
+    let one = loft(1.0);
+    for sigma in [0.25, 0.5, 2.0, 3.0] {
+        let s = loft(sigma);
+        for k in 0..=40 {
+            let u = f64::from(k) / 40.0;
+            let (d, d1) = (sv(&s, u, 0.0), sv(&one, u, 0.0));
+            assert!(
+                d.z.abs() <= 1e-9 * d.length() && d.x > 0.0,
+                "{sigma}: {d:?}"
+            );
+            let off = (d - d1 * sigma).length() / (sigma * d1.length());
+            assert!(off < 1e-9, "{sigma}, u = {u}: {off:e}");
+        }
+    }
+    let nearly = loft(near);
+    for i in 0..=20 {
+        for j in 0..=20 {
+            let (u, w) = (f64::from(i) / 20.0, f64::from(j) / 20.0);
+            let gap = on(&one, u, w).distance(on(&nearly, u, w));
+            assert!(gap < 1e-9, "({u}, {w}): {gap:e}");
+        }
+    }
+    let net = |sigma: f64| {
+        held_network(
+            &[plane_edge(&a, sigma), y_line(20.0, 5.0)],
+            &[s_curve(0.0), s_curve(6.0)],
+        )
+    };
+    let (base, two) = (net(near), net(2.0));
+    let mut worst = 0.0_f64;
+    for k in 0..=40 {
+        let u = f64::from(k) / 40.0;
+        let (d, d1) = (sv(&two, u, 0.0), sv(&base, u, 0.0));
+        let tilt = d.z.abs() / d.length();
+        assert!(tilt < 1e-6 && d.x > 0.0, "u = {u}: {d:?}");
+        worst = worst.max((d - d1 * 2.0).length() / (2.0 * d1.length()));
+    }
+    eprintln!("network: S_v at 2 off twice S_v at 1 + 2^-40 by {worst:e}");
+    assert!(worst < 1e-6, "{worst:e}");
+}
+
+/// The pin's `tangent_strength_both_ways_leaves_both_faces_tangent` on the network of
+/// `a_network_held_g1_both_ways_takes_each_face_s_tangent_plane`: at strengths 0.5 and 2 on
+/// the first line, on the first S-curve and on both, and 0.5 with 2, the patch's normal on the
+/// held edges is the faces'.
+#[test]
+fn tangent_strength_both_ways_leaves_both_faces_tangent() {
+    let (a, b) = (flat(0.0, 10.0, 0.0), flat(20.0, 30.0, 5.0));
+    let (c, d) = (
+        s_sheet(-6.0, 0.0, 0.0, 0.0, false),
+        s_sheet(6.0, 12.0, 6.0, 0.0, false),
+    );
+    let mut cases: Vec<[f64; 2]> = Vec::new();
+    for s in [0.5, 2.0] {
+        cases.extend([[s, 1.0], [1.0, s], [s, s]]);
+    }
+    cases.extend([[0.5, 2.0], [2.0, 0.5]]);
+    for [su, sv_] in cases {
+        let line =
+            |x: f64, z: f64, body: &Brep, s: f64| strong(held(body, p(x, 3.0, z), EndOrder::G1), s);
+        let side =
+            |y: f64, body: &Brep, s: f64| strong(held(body, p(15.0, y, 2.5), EndOrder::G1), s);
+        let made = boundary_surface(
+            &[line(10.0, 0.0, &a, su), line(20.0, 5.0, &b, 1.0)],
+            &[side(0.0, &c, sv_), side(6.0, &d, 1.0)],
+            &mut PlainCx::new().cx(&doc()),
+        )
+        .unwrap_or_else(|e| panic!("[{su}, {sv_}]: {e:?}"));
+        let made = Made {
+            body: made.body,
+            faces: made.faces.face,
+        };
+        let f = made.body.face(made.faces).unwrap();
+        let s = f.surface();
+        let side2 = [Approach::Above; 2];
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            for (uv, want) in [((t, 0.0), Some(v(0.0, 0.0, 1.0))), ((0.0, t), None)] {
+                let uv = scx_num::vector2d::Point2::new(uv.0, uv.1);
+                let n = s.normal(uv, side2).unwrap().as_vec();
+                let want = want.unwrap_or_else(|| {
+                    let q = s.point(uv);
+                    let x = (q.x - 10.0) / 10.0;
+                    let slope = 5.0 * 6.0 * x * (1.0 - x) / 10.0;
+                    v(-slope, 0.0, 1.0).normalized().unwrap().as_vec()
+                });
+                assert!(
+                    n.cross(want).length() <= 1e-4,
+                    "[{su}, {sv_}]: normal {n:?} at {uv:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The pin's `a_strength_that_would_fold_a_loft_is_refused`: the far line at x = 20 in the
+/// plane. At 1.9 the section's slope `10 (2 - sigma)` at the far line is 1 and it builds;
+/// at 2 it is 0 there, at 2.5 and 3 inside: refused, the largest strength that fits 2 less
+/// the field's tolerance.
+#[test]
+fn a_strength_that_would_fold_a_loft_is_refused() {
+    let a = flat(0.0, 10.0, 0.0);
+    let least = least_along_x(&held_surface(&[plane_edge(&a, 1.9), y_line(20.0, 0.0)]));
+    assert!((least - 1.0).abs() < 1e-6, "{least}");
+    for sigma in [2.0, 2.5, 3.0] {
+        let r = surface(&[plane_edge(&a, sigma), y_line(20.0, 0.0)], &[]);
+        let (strength, largest) = folds(r, 0);
+        assert!(
+            strength == sigma && largest < 2.0 && largest > 2.0 - 2e-3,
+            "{sigma}: {largest}"
+        );
+    }
+}
+
+/// The pin's `both_ends_and_three_curves_fold_at_three`: both ends held at 3 stand still at
+/// the midline, refused with the largest that fits just below 3, while 3 and 2.9 build; three
+/// lines at x = 10, 15, 20 with the edge at 3 stand still at the inner line, refused, and 2.9
+/// builds with the slope at least 0.5 there.
+#[test]
+fn both_ends_and_three_curves_fold_at_three() {
+    let (a, b) = (flat(0.0, 10.0, 0.0), flat(20.0, 30.0, 0.0));
+    let far = |sigma: f64| strong(held(&b, p(20.0, 3.0, 0.0), EndOrder::G1), sigma);
+    let (_, largest) = folds(surface(&[plane_edge(&a, 3.0), far(3.0)], &[]), 0);
+    assert!(largest < 3.0 && largest > 3.0 - 3e-3, "{largest}");
+    let least = least_along_x(&held_near_fold(&[plane_edge(&a, 3.0), far(2.9)]));
+    assert!(least > 0.0, "{least}");
+    let three = |sigma: f64| [plane_edge(&a, sigma), y_line(15.0, 0.0), y_line(20.0, 0.0)];
+    let (_, largest) = folds(surface(&three(3.0), &[]), 0);
+    assert!(largest < 3.0 && largest > 3.0 - 3e-3, "{largest}");
+    let least = least_along_x(&held_near_fold(&three(2.9)));
+    assert!((least - 0.5).abs() < 1e-6, "{least}");
+}
+
+/// The pin's `a_fold_past_the_first_neighbour_is_refused`: lines at x = 10 (held), 12.5 and
+/// 20, at the parameters 0, 1/4 and 1. The section's least slope `10 - 65 (sigma - 1) / 6`
+/// is 0 at 25/13, past the end segment: at 2 refused with the largest just below 25/13, at
+/// 1.9 it builds with the least slope 0.25.
+#[test]
+fn a_fold_past_the_first_neighbour_is_refused() {
+    let a = flat(0.0, 10.0, 0.0);
+    let loft = |sigma: f64| [plane_edge(&a, sigma), y_line(12.5, 0.0), y_line(20.0, 0.0)];
+    let (strength, largest) = folds(surface(&loft(2.0), &[]), 0);
+    let fold = 25.0 / 13.0;
+    assert!(
+        strength == 2.0 && largest < fold && largest > fold - 1e-3,
+        "{largest}"
+    );
+    let least = least_along_x(&held_near_fold(&loft(1.9)));
+    assert!(least > 0.25 && least < 0.25 + 1e-4, "{least}");
+}
+
+/// The pin's `a_strength_on_the_far_curve`: the near line at x = 10, z = 5 and the held edge
+/// of `flat(20, 30, 0)` at x = 20, its face beyond. `S_v` along the edge is `sigma L` along
+/// +x, `L = |D| = sqrt(125)`; at 3 the section overhangs and comes back, and it builds.
+#[test]
+fn a_strength_on_the_far_curve() {
+    let b = flat(20.0, 30.0, 0.0);
+    let l = 125.0_f64.sqrt();
+    for sigma in [0.5, 2.0, 3.0] {
+        let edge = strong(held(&b, p(20.0, 3.0, 0.0), EndOrder::G1), sigma);
+        let made = held_surface(&[y_line(10.0, 5.0), edge]);
+        for k in 0..=10 {
+            let u = f64::from(k) / 10.0;
+            let d = sv(&made, u, 1.0);
+            assert!(
+                (d - v(sigma * l, 0.0, 0.0)).length() < 1e-9 * l,
+                "{sigma}, u = {u}: {d:?}"
+            );
+        }
+    }
+}
+
+/// The pin's `crossing_curves_carry_the_section_past_the_operator`: a Coons patch whose cross
+/// lines run along the step, in the plane, the edge at 3. Every section is the cross lines'
+/// placement, the Hermite map of end slopes 3 and 1, slope `10 (3 - 8v + 6v^2)`, least 10/3:
+/// it builds. Both edges at 3 make each placement stand still at the middle: refused naming
+/// the first edge, the largest that fits just below 3.
+#[test]
+fn crossing_curves_carry_the_section_past_the_operator() {
+    let (a, b) = (flat(0.0, 10.0, 0.0), flat(20.0, 30.0, 0.0));
+    let sides = || {
+        [
+            pts(&[(10.0, 0.0, 0.0), (20.0, 0.0, 0.0)]),
+            pts(&[(10.0, 6.0, 0.0), (20.0, 6.0, 0.0)]),
+        ]
+    };
+    let m = boundary_surface(
+        &[plane_edge(&a, 3.0), y_line(20.0, 0.0)],
+        &sides(),
+        &mut PlainCx::new().cx(&doc()),
+    )
+    .unwrap();
+    let made = Made {
+        body: m.body,
+        faces: m.faces.face,
+    };
+    let least = least_along_x(&made);
+    assert!((least - 10.0 / 3.0).abs() < 1e-3, "{least}");
+    let far = strong(held(&b, p(20.0, 3.0, 0.0), EndOrder::G1), 3.0);
+    let r = surface(&[plane_edge(&a, 3.0), far], &sides());
+    let (strength, largest) = folds(r, 0);
+    assert!(
+        strength == 3.0 && largest < 3.0 && largest > 3.0 - 3e-3,
+        "{largest}"
     );
 }

@@ -15,12 +15,13 @@
 use core::f64::consts::{PI, TAU};
 
 use scx_brep::{EdgeId, EdgeShape, Face};
-use scx_curve::Curve;
+use scx_curve::{Curve, Line};
 use scx_num::budget::Budget;
 use scx_num::fmath;
 use scx_num::frame::Frame;
 use scx_num::vector3d::{Point3, Vec3};
 
+use crate::corner::WallCut;
 use crate::error::{BeadError, BeadUnsupported};
 
 /// The joint line in a face's plane: its start, its unit direction `s`, the unit direction
@@ -32,6 +33,11 @@ pub(crate) struct Strip {
     pub into: Vec3,
     pub len: f64,
     pub zone: f64,
+    /// How far off a cut block's face a point still lies in it (the pin's `1e-9 (1 + leg)`).
+    pub slack: f64,
+    /// How far a NURBS trim's control points may stand from its line for it to be read as
+    /// that line: the resolution's approximation tolerance.
+    pub approx: f64,
 }
 
 /// A trim's `s` and `w` as functions of its parameter: `k + a t` for a line,
@@ -119,8 +125,9 @@ fn periodic(t: f64, lo: f64, hi: f64, out: &mut Vec<f64>) {
 /// [`BeadError::Exhausted`], one unit per trim read.
 pub(crate) fn room(
     face: Face<'_>,
-    joint: EdgeId,
+    joint: &[EdgeId],
     strip: &Strip,
+    excused: &[WallCut],
     budget: &mut Budget,
 ) -> Result<f64, BeadError> {
     let mut room = f64::INFINITY;
@@ -128,7 +135,7 @@ pub(crate) fn room(
     let mut turns = Vec::new();
     for u in face.uses() {
         let edge = u.edge();
-        if edge.id() == joint {
+        if joint.contains(&edge.id()) {
             continue;
         }
         budget.charge(1)?;
@@ -136,8 +143,23 @@ pub(crate) fn room(
             continue;
         };
         let rel = |p: Point3| p - strip.start;
-        let (s, w) = match curve {
-            Curve::Line(l) => {
+        let (mut lo, mut hi) = (interval.min(), interval.max());
+        // A NURBS trim proved a line ([`Curve::line_within`], within the approximation
+        // tolerance: the strong convex hull property) is read as that line, by distance from
+        // its start (an exporter writes a flat face's trims so, as the pin reads them).
+        let line = match curve {
+            Curve::Line(l) => Some(*l),
+            Curve::Nurbs(_) => curve
+                .line_within(*interval, strip.approx)
+                .and_then(|(a, d)| {
+                    let len = (curve.point(hi) - a).length();
+                    (lo, hi) = (0.0, len);
+                    Line::new(a, d).ok()
+                }),
+            _ => None,
+        };
+        let (s, w) = match (line, curve) {
+            (Some(l), _) => {
                 let o = rel(l.origin());
                 let d = l.direction();
                 (
@@ -151,11 +173,11 @@ pub(crate) fn room(
                     },
                 )
             }
-            Curve::Circle(c) => {
+            (None, Curve::Circle(c)) => {
                 let r = c.radius().mm();
                 conic(c.frame(), r, r * c.sense().sign(), strip)
             }
-            Curve::Ellipse(e) => conic(
+            (None, Curve::Ellipse(e)) => conic(
                 e.frame(),
                 e.semi_x().mm(),
                 e.semi_y().mm() * e.sense().sign(),
@@ -168,11 +190,20 @@ pub(crate) fn room(
                 }));
             }
         };
-        let (lo, hi) = (interval.min(), interval.max());
         cuts.clear();
         cuts.push(lo);
         s.roots(strip.zone, lo, hi, &mut cuts);
         s.roots(strip.len - strip.zone, lo, hi, &mut cuts);
+        // a line's piece inside a wall's cut block is excused, as the cut removes the toes
+        // there (the pin's excused toes): split it where it enters and leaves each block
+        if let Some(l) = line {
+            for c in excused {
+                if let Some([a, b]) = c.span_of(l.origin(), l.direction(), strip.slack) {
+                    push_in(a, lo, hi, &mut cuts);
+                    push_in(b, lo, hi, &mut cuts);
+                }
+            }
+        }
         cuts.push(hi);
         cuts.sort_by(f64::total_cmp);
         for pair in cuts.windows(2) {
@@ -183,6 +214,12 @@ pub(crate) fn room(
             let mid = s.at(0.5 * (a + b));
             if !(mid > strip.zone && mid < strip.len - strip.zone) {
                 continue;
+            }
+            if let Some(l) = line {
+                let m = l.point(0.5 * (a + b));
+                if excused.iter().any(|c| c.holds(m, strip.slack)) {
+                    continue;
+                }
             }
             let mut least = w.at(a).min(w.at(b));
             let mut most = w.at(a).max(w.at(b));
@@ -276,9 +313,11 @@ mod tests {
             into: Vec3::new(0.0, 1.0, 0.0),
             len: 10.0,
             zone: doc.resolution().zone().mm(),
+            slack: 0.0,
+            approx: doc.resolution().approx().mm(),
         };
         let mut budget = Budget::unlimited();
-        let got = room(cap, joint, &strip, &mut budget).unwrap();
+        let got = room(cap, &[joint], &strip, &[], &mut budget).unwrap();
         let want = 9.0 - 50.0_f64.sqrt();
         assert!((got - want).abs() < 1e-12, "{got} {want}");
         // One unit per trim read: the three trims besides the joint.

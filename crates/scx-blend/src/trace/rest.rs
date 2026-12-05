@@ -9,7 +9,9 @@
 //! the edge.
 //!
 //! A face that the rail uses up, with nothing left beside it either, is not read so: the
-//! blend takes such a face whole.
+//! blend takes such a face whole. A face that runs on past the rail's ends along the edge is
+//! not used up, however narrow across (row `PF989`: an L-shaped face, the wall's front above
+//! the base's).
 //!
 //! Read for a straight edge and its rail on a plane, against the plane's other straight
 //! edges, within the model's zone; a circular rail on a circular edge is not read.
@@ -57,7 +59,7 @@ pub(super) fn rests(
         if tracer.past.get(k) != Some(&false) || !matches!(f.surface(), Surface::Plane(_)) {
             continue;
         }
-        // a face that ends at the rail all over is used up, and the blend takes it whole; its
+        // a face that ends at the rail all over, across it and along it, is used up, and the blend takes it whole; its
         // edges are lines, so its vertices bound it (an arc between two of them may not be)
         let over = foot - middle.p;
         let width = over.length();
@@ -69,7 +71,9 @@ pub(super) fn rests(
                 line_of(curve, *interval, tracer.tol).is_some()
                     && [e.start(), e.end()].iter().all(|v| {
                         let h = (v.point() - middle.p).dot(over);
+                        let s = (v.point() - middle.p).dot(d);
                         (-zone * width..=(width + zone) * width).contains(&h)
+                            && (from - zone..=to + zone).contains(&s)
                     })
             })
         });

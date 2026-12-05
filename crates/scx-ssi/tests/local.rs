@@ -32,13 +32,13 @@ use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
-use scx_num::frame::Sense;
+use scx_num::frame::{Frame, Sense};
 use scx_num::units::{Accuracy, Length, Resolution, coincident};
-use scx_num::vector3d::Point3;
+use scx_num::vector3d::{Point3, Vec3};
 use scx_ssi::SsiError;
 use scx_ssi::analytic::{self, Contact, Intersection};
 use scx_ssi::general::{self, Traced};
-use scx_surface::{Closed, PcurveError, Surface, pcurve_of};
+use scx_surface::{Closed, Cylinder, PcurveError, Surface, pcurve_of};
 
 fn mm(x: f64) -> Length {
     Length::from_mm(x)
@@ -1180,6 +1180,102 @@ fn a_plane_across_a_paraboloid_is_one_loop_of_the_exact_radius() {
                     "r {r}: {q:?}"
                 );
                 assert!((q[2] - r * r).abs() <= claim, "r {r}: {q:?}");
+            }
+        }
+    }
+}
+
+/// Two weld beads' feet on a tube tee (PF1035-A): the main tube's wall, radius 20 about z,
+/// and the branch's, radius 10 about x, each over the window the Boolean reads (to the bit).
+/// Their quartic runs from `(sqrt 300, 10, 0)`, a corner of both windows where it is tangent
+/// to the branch window's `v`-min side, down through `(20, 0, -10)`. At the beads' recorded
+/// accuracy 0.01 and resolution 1e-5 the part inside both windows is within the
+/// coincidence of that side, which is taken as the branch (a sampled answer, the pin's
+/// boundary curve); at accuracy zero it is traced either way.
+#[test]
+fn a_tube_tees_bead_feet_meet_along_their_quartic_at_any_accuracy() {
+    let a = Surface::Cylinder(
+        Cylinder::new(
+            Frame::new(Point3::new(0.0, 0.0, -60.0), Vec3::Z, Vec3::X).unwrap(),
+            mm(20.0),
+            Sense::Forward,
+        )
+        .unwrap(),
+    );
+    let b = Surface::Cylinder(
+        Cylinder::new(
+            Frame::new(Point3::ORIGIN, Vec3::X, Vec3::Y).unwrap(),
+            mm(10.0),
+            Sense::Forward,
+        )
+        .unwrap(),
+    );
+    let ae = Extent2d::from_bounds(
+        -1.612_373_617_865_330_7,
+        37.799_983_117_238_945,
+        22.857_206_318_567_222,
+        60.000_000_000_000_35,
+    )
+    .unwrap();
+    let be = Extent2d::from_bounds(
+        -0.609_945_534_853_480_5,
+        17.320_508_075_688_668,
+        16.602_803_814_054_912,
+        24.000_002_136_471_64,
+    )
+    .unwrap();
+    let res = res_of(1e-5);
+    for tol in [0.0, 0.01] {
+        let acc = if tol == 0.0 {
+            [Accuracy::ZERO; 2]
+        } else {
+            acc_of(tol)
+        };
+        // A certified answer at accuracy 0.01 is not had: the curve runs along the side
+        // within the coincidence.
+        let modes: &[bool] = if tol == 0.0 { &[false, true] } else { &[true] };
+        for &sampled in modes {
+            let got = if sampled {
+                general::intersect_sampled(
+                    &a,
+                    &ae,
+                    &b,
+                    &be,
+                    acc,
+                    res,
+                    mm(5e-6),
+                    &mut Budget::unlimited(),
+                    &Stop::new(),
+                )
+                .map(|(t, _)| t)
+            } else {
+                general::intersect(
+                    &a,
+                    &ae,
+                    &b,
+                    &be,
+                    acc,
+                    res,
+                    mm(5e-6),
+                    &mut Budget::unlimited(),
+                    &Stop::new(),
+                )
+            }
+            .unwrap_or_else(|e| panic!("{tol} {sampled}: {e:?}"));
+            assert!(!got.branches.is_empty(), "{tol} {sampled}: {got:?}");
+            for br in &got.branches {
+                let d = br.curve.domain();
+                for t in [d.min(), d.max(), 0.5 * (d.min() + d.max())] {
+                    let p = br.curve.point(t, scx_nurbs::Approach::Above).unwrap();
+                    assert!(
+                        (fmath::hypot(p[0], p[1]) - 20.0).abs() <= 2.0 * tol + 1e-6,
+                        "{tol}: {p:?}"
+                    );
+                    assert!(
+                        (fmath::hypot(p[1], p[2]) - 10.0).abs() <= 2.0 * tol + 1e-6,
+                        "{tol}: {p:?}"
+                    );
+                }
             }
         }
     }

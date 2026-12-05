@@ -158,7 +158,7 @@ fn a_tapered_ellipse_prism_has_steiners_volume() {
         let (body, f) = built(&r, &plain(), [0.0, h], t);
         assert_eq!(body.faces().len(), 4, "{t}");
         assert_eq!(f.walls[0].len(), 2);
-        assert!(f.end.is_some());
+        assert!(!f.ends.is_empty());
         close(
             volume(&body, Point3::new(0.0, 0.0, h / 2.0)),
             offset_volume(area, len, PI, t, h),

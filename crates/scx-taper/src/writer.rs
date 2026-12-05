@@ -3,7 +3,7 @@
 //! faces whose loops get their exact pcurves from `Draft::exact_loops` (as `scx-make`'s own
 //! writer, which is that crate's).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::{
     Brep, Document, Draft, EdgeGeom, EdgeId, EdgeShape, FaceId, FaceRecord, LoopRecord, RegionId,
@@ -16,13 +16,15 @@ use scx_num::frame::Sense;
 use scx_num::vector3d::Point3;
 use scx_surface::Surface;
 
-use crate::error::TaperError;
+use crate::error::{TaperDefect, TaperError};
 
 pub(crate) struct Writer<'d> {
     draft: Draft,
     doc: &'d Document,
     sides: [ShellId; 2],
     lines: BTreeMap<(VertexId, VertexId), EdgeId>,
+    /// Each edge's ends, as made.
+    ends: BTreeMap<EdgeId, [VertexId; 2]>,
 }
 
 impl<'d> Writer<'d> {
@@ -36,6 +38,7 @@ impl<'d> Writer<'d> {
             doc,
             sides: [outside, solid],
             lines: BTreeMap::new(),
+            ends: BTreeMap::new(),
         })
     }
 
@@ -57,16 +60,20 @@ impl<'d> Writer<'d> {
         interval: Extent1d,
         ends: [VertexId; 2],
     ) -> Result<EdgeId, TaperError> {
-        Ok(self
+        let e = self
             .draft
-            .add_edge(EdgeGeom::new(EdgeShape::Curve { curve, interval }, ends))?)
+            .add_edge(EdgeGeom::new(EdgeShape::Curve { curve, interval }, ends))?;
+        self.ends.insert(e, ends);
+        Ok(e)
     }
 
     /// The collapsed edge at `v`, a cone's apex, used once by the face round it.
     pub(crate) fn collapsed(&mut self, v: VertexId) -> Result<EdgeId, TaperError> {
-        Ok(self
+        let e = self
             .draft
-            .add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v]))?)
+            .add_edge(EdgeGeom::new(EdgeShape::Collapsed, [v, v]))?;
+        self.ends.insert(e, [v, v]);
+        Ok(e)
     }
 
     /// The straight edge between `a` and `b`, made the first time, with the sense of a use
@@ -108,6 +115,88 @@ impl<'d> Writer<'d> {
         Ok(self
             .draft
             .add_face(FaceRecord::new(surface, self.sides, loops))?)
+    }
+
+    /// Removes a face written before (its bands joined into another).
+    pub(crate) fn remove_face(&mut self, f: FaceId) {
+        self.draft.remove_face(f);
+    }
+
+    /// Removes an edge no face uses any more.
+    pub(crate) fn remove_edge(&mut self, e: EdgeId) {
+        self.draft.remove_edge(e);
+        if let Some([a, b]) = self.ends.remove(&e) {
+            self.lines.remove(&(a.min(b), a.max(b)));
+        }
+    }
+
+    /// Removes the vertices no edge ends at any more.
+    pub(crate) fn remove_loose_vertices(&mut self) {
+        let used: BTreeSet<VertexId> = self.ends.values().flatten().copied().collect();
+        let loose: Vec<VertexId> = self
+            .draft
+            .vertices()
+            .map(scx_brep::Vertex::id)
+            .filter(|v| !used.contains(v))
+            .collect();
+        for v in loose {
+            self.draft.remove_vertex(v);
+        }
+    }
+
+    /// `uses` chained into closed loops, each use starting where the one before ends.
+    pub(crate) fn chain(
+        &self,
+        uses: &[(EdgeId, Sense)],
+    ) -> Result<Vec<Vec<(EdgeId, Sense)>>, TaperError> {
+        let defect = || TaperError::Defect(TaperDefect::Plan);
+        let ends = |u: &(EdgeId, Sense)| -> Option<[VertexId; 2]> {
+            let [a, b] = *self.ends.get(&u.0)?;
+            Some(if u.1 == Sense::Forward {
+                [a, b]
+            } else {
+                [b, a]
+            })
+        };
+        let mut from: BTreeMap<VertexId, Vec<usize>> = BTreeMap::new();
+        for (i, u) in uses.iter().enumerate() {
+            from.entry(ends(u).ok_or_else(defect)?[0])
+                .or_default()
+                .push(i);
+        }
+        let mut used = vec![false; uses.len()];
+        let mut loops = Vec::new();
+        // Start each loop on an edge with two ends, so a collapsed edge is never taken for a
+        // loop of its own.
+        let mut order: Vec<usize> = (0..uses.len()).collect();
+        order.sort_by_key(|&i| uses.get(i).and_then(ends).is_some_and(|[a, b]| a == b));
+        for i in order {
+            if used.get(i).copied().unwrap_or(true) {
+                continue;
+            }
+            let first = uses.get(i).and_then(ends).ok_or_else(defect)?[0];
+            let mut lp = Vec::new();
+            let mut k = i;
+            loop {
+                if let Some(slot) = used.get_mut(k) {
+                    *slot = true;
+                }
+                let u = *uses.get(k).ok_or_else(defect)?;
+                lp.push(u);
+                let at = ends(&u).ok_or_else(defect)?[1];
+                let next = from
+                    .get(&at)
+                    .and_then(|l| l.iter().find(|&&j| !used.get(j).copied().unwrap_or(true)))
+                    .copied();
+                match next {
+                    Some(j) => k = j,
+                    None if at == first => break,
+                    None => return Err(defect()),
+                }
+            }
+            loops.push(lp);
+        }
+        Ok(loops)
     }
 
     pub(crate) fn finish(self) -> Result<Brep, TaperError> {

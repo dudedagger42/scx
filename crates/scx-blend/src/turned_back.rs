@@ -1,0 +1,515 @@
+// Written for solidcorex. Apache-2.0.
+//! A corner round's rail that ends past its side edge's far end (the pin's
+//! `rail_passes_side_edge_end`, `fillet_corner/topology/nx1_end.rs`, solidcraft#15767; with
+//! its `leaves_off_e`, `edge_clear_of_segment`, `Cylinder::holds_segment` and
+//! `cylinder_of`).
+//!
+//! At a corner `v` where a round ends on its end face `P`, the rail on support `S` meets `P`
+//! where it crosses `S`'s edge `E` (between `S` and `P`, from `v` to its far vertex `W`). Where
+//! the round is wide enough the rail crosses `E`'s line past `W`, at `R`; and where `P`'s
+//! boundary stops at `W` (the edges `N` at `W` between `P` and another face turn off `E`:
+//! a foot round's contact circle turning back on `P`, or a boss's bottom edge square to `E`),
+//! `P` does not reach `R`. `R` then lies in a lobe of `S` past `W` (under the foot round), and
+//! the round's end is still `P`'s plane: the round is cut by `P`'s surface from the other
+//! rail's end to `R`, `E` goes (`P` lies on both its sides once the round is in), and a new
+//! edge from `R` to `W` along `E`'s line bounds `S`'s lobe and `P` (a cap edge). Before this
+//! the end was read as the rail running past its end face onto the face beyond (the cut
+//! crossing the foot round): a sound solid, its volume wrong.
+//!
+//! **Decided from geometry, in closed form.** It holds where all of these do (the pin's
+//! conditions, in its order):
+//! - the round is of one size (a constant ball, chord width or chamfer offsets) between two
+//!   planes along a straight edge, and `E` is a line: the rail is then a line, and `R` is its
+//!   crossing with `E`'s line, the two lines' nearest points, which must meet within the
+//!   body's tolerance;
+//! - `R` lies past `W` along `E` by more than the tolerance;
+//! - at `W`, at least one open edge `N` between `P` and a face other than `S` leaves, and
+//!   every such `N` leaves more than 45 degrees from running on along `E` ([`leaves_off_e`]);
+//! - `P` is a plane, or a cylinder holding `E`'s line from `W` to `R`
+//!   ([`Cylinder::holds_segment`]);
+//! - `R` lies inside `S`, away from its boundary, and no boundary edge of `S` crosses the
+//!   open segment from `W` to `R` ([`edge_clear_of_segment`]).
+//!
+//! **The clearance, for every curve.** The pin proves a boundary edge clear of the segment
+//! from a line's ends or a B-spline's control points (its other kinds unproved). Here a
+//! line is read the same way, and every other kind by the curve's interval enclosures over
+//! pieces of its interval, halved where they do not decide: a piece wholly before `W`,
+//! past `R`, or to one side of the segment's line by more than the tolerance is clear; a
+//! piece of an edge ending at `W` inside that neighbourhood must lie on one side of the line,
+//! within the rounding, bounded by its second-order Taylor form from its start (an edge
+//! tangent to `E` at `W`, as a foot round's edge on `S` is, leaves the line only to second
+//! order there).
+//!
+//! **Cost.** Only an end of a corner whose round ends on its end face, of one size between
+//! planes along a line, reads it: a few closed forms, one point's classification in `S`, and
+//! `S`'s edges' enclosures.
+
+use scx_brep::{Brep, EdgeId, EdgeShape, FaceId, UvSide, VertexId};
+use scx_curve::Curve;
+use scx_num::budget::{Budget, Stop};
+use scx_num::certified::gamma;
+use scx_num::interval::Ivl;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_surface::Surface;
+
+use crate::Run;
+
+/// A rail that ends past its side edge's far end (module docs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct TurnedBack {
+    /// The rail, 0 or 1.
+    pub(crate) rail: usize,
+    /// `E`, the rail's support's edge on the end face, which goes.
+    pub(crate) side: EdgeId,
+    /// `W`, `E`'s far vertex, which stays.
+    pub(crate) far: VertexId,
+    /// `S`, the rail's support.
+    pub(crate) support: FaceId,
+    /// `P`, the end face.
+    pub(crate) end_face: FaceId,
+    /// The rail's (the spine's) parameter at `R`.
+    pub(crate) t: f64,
+    /// `R`, the rail's end.
+    pub(crate) point: Point3,
+}
+
+/// The rail of `run` that ends past its side edge's far end at corner `v`, whose end face
+/// is `end_face` and whose other edges are `others` (module docs), within `tol` or the
+/// body's resolution, the larger; `None` where neither does.
+pub(crate) fn turned_back(
+    body: &Brep,
+    run: &Run,
+    v: VertexId,
+    end_face: FaceId,
+    others: &[EdgeId],
+    tol: f64,
+) -> Option<TurnedBack> {
+    // the body's tolerance, as the pin's: a cap edge no longer than it is no edge (a rail
+    // ending within it of W ends on E as before)
+    let tol = tol.max(body.resolution().zone().mm());
+    let blend = run.blend();
+    if matches!(blend.size(), scx_surface::blend::Size::Law(_))
+        || !matches!(blend.spine(), Curve::Line(_))
+        || !blend
+            .supports()
+            .iter()
+            .all(|s| matches!(s.surface(), Surface::Plane(_)))
+    {
+        return None;
+    }
+    (0..2).find_map(|k| {
+        others
+            .iter()
+            .find_map(|&e| at_rail(body, run, v, k, e, end_face, tol))
+    })
+}
+
+/// [`turned_back`] for rail `k` and side edge `e`.
+fn at_rail(
+    body: &Brep,
+    run: &Run,
+    v: VertexId,
+    k: usize,
+    e: EdgeId,
+    p_face: FaceId,
+    tol: f64,
+) -> Option<TurnedBack> {
+    let s_face = *run.faces().get(k)?;
+    let support = run.blend().supports().get(k)?;
+    // E: a line from v to W, between S and P
+    let edge = body.edge(e)?;
+    let EdgeShape::Curve {
+        curve: Curve::Line(_),
+        ..
+    } = edge.shape()
+    else {
+        return None;
+    };
+    let far = match (edge.start().id(), edge.end().id()) {
+        (a, b) if a == v && b != v => b,
+        (a, b) if b == v && a != v => a,
+        _ => return None,
+    };
+    let mut faces: Vec<FaceId> = edge.fins().map(|f| f.face).collect();
+    faces.sort_unstable();
+    faces.dedup();
+    if faces.len() != 2 || !faces.contains(&s_face) || !faces.contains(&p_face) {
+        return None;
+    }
+    let s = body.face(s_face)?;
+    let p = body.face(p_face)?;
+    let Surface::Plane(s_plane) = s.surface() else {
+        return None;
+    };
+    let p_cylinder = match p.surface() {
+        Surface::Plane(_) => None,
+        other => Some(cylinder_of(other)?),
+    };
+    // the rail, a line in the spine's parameter: o + t d
+    let [lo, hi] = *run.rails().get(k)?;
+    let over = scx_num::extent1d::Extent1d::new(lo.min(hi), lo.max(hi))?;
+    let Curve::Line(rail) = crate::geom::analytic_rail(run, support, over, tol)? else {
+        return None;
+    };
+    let (o, d) = (rail.origin(), rail.direction());
+    let origin = body.vertex(v)?.point();
+    let w = body.vertex(far)?.point();
+    let u = *(w - origin).normalized()?;
+    // R: the rail's crossing with E's line, origin + l u, the lines' nearest points
+    let (a, b) = (d.dot(u), o - origin);
+    let dd = d.dot(d);
+    let det = dd - a * a;
+    // a NaN fails each of these comparisons, and the end is not read
+    (det > DIR_TOL * dd).then_some(())?;
+    let t = (a * b.dot(u) - b.dot(d)) / det;
+    let l = b.dot(u) + t * a;
+    let r = origin + u * l;
+    let miss = (o + d * t - r).length();
+    (miss <= tol).then_some(())?;
+    let past = l - (w - origin).dot(u);
+    (past > tol).then_some(())?;
+    // a cylindrical P holds E's line from W to R
+    if let Some(c) = p_cylinder
+        && !c.holds_segment(w, r, tol)
+    {
+        return None;
+    }
+    // N at W: between P and a face other than S, one at least, none running on along E
+    let mut stops = false;
+    for n in body.vertex(far)?.edges() {
+        if n.id() == e || n.start().id() == n.end().id() {
+            continue;
+        }
+        let on_p = n.fins().any(|f| f.face == p_face);
+        let on_s = n.fins().any(|f| f.face == s_face);
+        if !on_p || on_s {
+            continue;
+        }
+        let Some(tn) = crate::runout::leaving(body, n.id(), far) else {
+            continue;
+        };
+        if !leaves_off_e(u, tn) {
+            return None;
+        }
+        stops = true;
+    }
+    if !stops {
+        return None;
+    }
+    // R inside S, away from its boundary
+    let foot = s
+        .surface()
+        .invert(
+            r,
+            None,
+            s.uv_box().as_ref(),
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+        .ok()?;
+    if s.contains_uv(foot.foot().at) != Some(UvSide::Inside) {
+        return None;
+    }
+    // the cap edge from R to W on S: no boundary edge of S crosses it
+    let across = *s_plane.frame().z().cross(u).normalized()?;
+    let frame = SegmentFrame {
+        w,
+        along: u,
+        across,
+        length: (r - w).dot(u),
+        tol,
+    };
+    let mut edges: Vec<EdgeId> = s
+        .loops()
+        .flat_map(scx_brep::Loop::uses)
+        .map(|x| x.edge().id())
+        .collect();
+    edges.sort_unstable();
+    edges.dedup();
+    if !edges
+        .iter()
+        .all(|&x| edge_clear_of_segment(body, x, far, &frame))
+    {
+        return None;
+    }
+    Some(TurnedBack {
+        rail: k,
+        side: e,
+        far,
+        support: s_face,
+        end_face: p_face,
+        t,
+        point: r,
+    })
+}
+
+/// The sine squared below which the rail and the side edge count as parallel (no crossing),
+/// as the pin's.
+const DIR_TOL: f64 = 1.0e-9;
+
+/// The cosine of 45 degrees, the margin between an `N` that runs on along `E` and one that
+/// does not ([`leaves_off_e`]).
+const OFF_E_COS: f64 = core::f64::consts::FRAC_1_SQRT_2;
+
+/// Whether `N`'s tangent `tn` leaving `W` does not run on along `E`'s tangent `te` arriving
+/// there: more than 45 degrees from parallel, `te . tn < cos 45° |te| |tn|` (turned back,
+/// square to `E`, or between; the pin's `leaves_off_e`). A zero vector, and NaN, do not
+/// leave off `E`: the comparison fails.
+pub(crate) fn leaves_off_e(te: Vec3, tn: Vec3) -> bool {
+    te.dot(tn) < OFF_E_COS * te.length() * tn.length()
+}
+
+/// A cylinder's axis, through `origin` along the unit `axis`, and its `radius`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Cylinder {
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+}
+
+impl Cylinder {
+    /// Whether every point of the segment from `a` to `b` lies on the cylinder within `tol`,
+    /// in closed form (the pin's `Cylinder::holds_segment`): with `p` and `q` the parts of
+    /// `a - origin` and `b - a` square to the axis, a point's distance from the axis is
+    /// `|p + t q|` for `t` in `[0, 1]`, convex in `t`, so largest at an end and smallest at
+    /// the segment's nearest point to the axis (`t = -p.q / q.q`, clamped). Those three
+    /// distances must lie within `tol` of the radius, less the projections' rounding. NaN
+    /// does not hold.
+    pub(crate) fn holds_segment(&self, a: Point3, b: Point3, tol: f64) -> bool {
+        let square = |v: Vec3| v - self.axis * v.dot(self.axis);
+        let (p, q) = (square(a - self.origin), square(b - a));
+        let qq = q.dot(q);
+        let t = if qq > 0.0 {
+            (-p.dot(q) / qq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let size = (a - self.origin).length() + (b - a).length() + self.radius;
+        let slack = tol - gamma(16) * size;
+        p.length() - self.radius <= slack
+            && (p + q).length() - self.radius <= slack
+            && self.radius - (p + q * t).length() <= slack
+    }
+}
+
+/// The cylinder `surface` is, unbounded along its axis (the pin's `cylinder_of`); `None` for
+/// any other surface, or a radius that is not finite and positive.
+pub(crate) fn cylinder_of(surface: &Surface) -> Option<Cylinder> {
+    let Surface::Cylinder(c) = surface else {
+        return None;
+    };
+    let radius = c.radius().mm();
+    (radius.is_finite() && radius > 0.0).then(|| Cylinder {
+        origin: c.frame().origin(),
+        axis: *c.frame().z(),
+        radius,
+    })
+}
+
+/// The open segment from `W` to `R` on `S`'s plane, in its own frame: `along` from `W`
+/// towards `R`, `across` square to it in the plane, `length` its length, `tol` the body's
+/// tolerance.
+struct SegmentFrame {
+    w: Point3,
+    along: Vec3,
+    across: Vec3,
+    length: f64,
+    tol: f64,
+}
+
+impl SegmentFrame {
+    /// `p` in the frame: along and across the segment from `W`.
+    fn coords(&self, p: Point3) -> (f64, f64) {
+        let v = p - self.w;
+        (v.dot(self.along), v.dot(self.across))
+    }
+
+    /// An enclosure of `p` in the frame.
+    fn coords_ivl(&self, p: Point3<Ivl>) -> (Ivl, Ivl) {
+        let c = Ivl::from;
+        let v = [p.x - c(self.w.x), p.y - c(self.w.y), p.z - c(self.w.z)];
+        let dot = |a: Vec3| v[0] * c(a.x) + v[1] * c(a.y) + v[2] * c(a.z);
+        (dot(self.along), dot(self.across))
+    }
+
+    /// An enclosure of a vector in the frame's across coordinate.
+    fn across_ivl(&self, d: Vec3<Ivl>) -> Ivl {
+        let c = Ivl::from;
+        d.x * c(self.across.x) + d.y * c(self.across.y) + d.z * c(self.across.z)
+    }
+}
+
+/// The most pieces [`edge_clear_of_segment`] reads of one edge.
+const MOST_PIECES: usize = 4096;
+
+/// The most halvings of one piece.
+const MOST_HALVINGS: u32 = 52;
+
+/// Whether the boundary edge `x` of `S` is proved not to cross the open segment of `frame`
+/// (from `W`, the vertex `far`, to `R`; the pin's `edge_clear_of_segment`), with `err` the
+/// rounding of the frame's coordinates:
+/// - an edge with no end at `W` keeps clear by more than the tolerance plus `err`: a line's
+///   two ends both before `W`, both past `R`, or both on one side of the segment's line by
+///   that; another curve's pieces each so (module docs);
+/// - a line from `W` is clear unless it runs along the segment's line toward `R` (its far
+///   end within the tolerance of the line, ahead of `W`: it lies on the segment);
+/// - another curve from `W` lies, where it is near the segment, on one side of its line
+///   within `err` of its own start's side: it never reaches the other side, so it does not
+///   cross the segment. Touching is not crossing.
+///
+/// An edge not proved (a collapsed one, or pieces past [`MOST_PIECES`]) is not clear.
+fn edge_clear_of_segment(body: &Brep, x: EdgeId, far: VertexId, frame: &SegmentFrame) -> bool {
+    let Some(edge) = body.edge(x) else {
+        return false;
+    };
+    let EdgeShape::Curve { curve, interval } = edge.shape() else {
+        return false;
+    };
+    let ends = [edge.start().id(), edge.end().id()];
+    let at_w = ends.contains(&far);
+    let (lo, hi) = (interval.min(), interval.max());
+    let (p0, p1) = (curve.point(lo), curve.point(hi));
+    let size = [p0, p1, frame.w]
+        .iter()
+        .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+        .fold(frame.length.abs(), f64::max);
+    let err = gamma(16) * size;
+    if !err.is_finite() {
+        return false;
+    }
+    let clear = frame.tol + err;
+    if let Curve::Line(_) = curve {
+        let coords = [frame.coords(p0), frame.coords(p1)];
+        if at_w {
+            // the line's end away from W
+            let away = if (p0 - frame.w).length() > (p1 - frame.w).length() {
+                coords[0]
+            } else {
+                coords[1]
+            };
+            let (a, h) = away;
+            return a.is_finite() && h.is_finite() && !(h.abs() <= clear && a > 0.0);
+        }
+        let all = |f: &dyn Fn(f64, f64) -> bool| coords.iter().all(|&(a, h)| f(a, h));
+        return all(&|a, _| a < -clear)
+            || all(&|a, _| a > frame.length + clear)
+            || all(&|_, h| h > clear)
+            || all(&|_, h| h < -clear);
+    }
+    // the curve's start at W, where it is one: a piece near the segment is read from it
+    let from_w = ends[1] == far && ends[0] != far;
+    let mut above = at_w;
+    let mut below = at_w;
+    let mut start_h = 0.0_f64;
+    if at_w {
+        let at = if from_w { hi } else { lo };
+        start_h = frame.coords(curve.point(at)).1;
+        if !start_h.is_finite() {
+            return false;
+        }
+    }
+    let mut stack = vec![(lo, hi, 0_u32)];
+    let mut read = 0_usize;
+    while let Some((a, b, halvings)) = stack.pop() {
+        read += 1;
+        if read > MOST_PIECES {
+            return false;
+        }
+        let (pa, ph) = frame.coords_ivl(curve.enclose_over(a, b));
+        let away =
+            pa.hi < -clear || pa.lo > frame.length + clear || ph.lo > clear || ph.hi < -clear;
+        if away {
+            continue;
+        }
+        if at_w {
+            // one side of the line, from the piece's end nearer W to second order
+            let (t0, span) = if from_w {
+                (b, Ivl::new(a - b, 0.0))
+            } else {
+                (a, Ivl::new(0.0, b - a))
+            };
+            let at0 = curve.enclose_derivs_over::<1>(Ivl::from(t0));
+            let over = curve.enclose_derivs_over::<2>(Ivl::new(a, b));
+            let (_, h0) = frame.coords_ivl(at0.point);
+            let h1 = frame.across_ivl(at0.d[0]);
+            let h2 = frame.across_ivl(over.d[1]);
+            let h = h0 + h1 * span + Ivl::new(0.5, 0.5) * h2 * (span * span);
+            let floor = start_h.min(0.0) - err;
+            let ceiling = start_h.max(0.0) + err;
+            let up = ph.lo >= floor || h.lo >= floor;
+            let down = ph.hi <= ceiling || h.hi <= ceiling;
+            if up || down {
+                above &= up;
+                below &= down;
+                if above || below {
+                    continue;
+                }
+                return false;
+            }
+        }
+        if halvings >= MOST_HALVINGS {
+            return false;
+        }
+        let m = 0.5 * (a + b);
+        if !(a < m && m < b) {
+            return false;
+        }
+        stack.push((a, m, halvings + 1));
+        stack.push((m, b, halvings + 1));
+    }
+    !at_w || above || below
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use scx_num::frame::{Frame, Sense};
+    use scx_num::units::Length;
+
+    /// The pin's `leaving_off_e_needs_to_be_farther_than_45_degrees_from_running_on`.
+    #[test]
+    fn leaving_off_e_needs_to_be_farther_than_45_degrees_from_running_on() {
+        let te = Vec3::new(1.0, 0.0, 0.0);
+        let at = |deg: f64| {
+            let (s, c) = scx_num::fmath::sin_cos(deg.to_radians());
+            Vec3::new(c, s, 0.0)
+        };
+        assert!(!leaves_off_e(te, at(0.0)));
+        assert!(!leaves_off_e(te, at(44.0)));
+        assert!(leaves_off_e(te, at(46.0)));
+        assert!(leaves_off_e(te, at(90.0)));
+        assert!(leaves_off_e(te, at(180.0)));
+        assert!(!leaves_off_e(te, Vec3::new(0.0, 0.0, 0.0)));
+        assert!(!leaves_off_e(te, Vec3::new(f64::NAN, 0.0, 0.0)));
+    }
+
+    /// The pin's `a_cylinder_holds_a_segment_only_within_the_tolerance_all_along_it`: a
+    /// ruling holds; a chord, whose middle dips inside, does not; a ruling off by more than
+    /// the tolerance does not.
+    #[test]
+    fn a_cylinder_holds_a_segment_only_within_the_tolerance_all_along_it() {
+        let frame = Frame::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let s = Surface::Cylinder(
+            scx_surface::Cylinder::new(frame, Length::from_mm(2.0), Sense::Forward).unwrap(),
+        );
+        let c = cylinder_of(&s).unwrap();
+        let tol = 1e-6;
+        let ruling = (Point3::new(2.0, 0.0, -3.0), Point3::new(2.0, 0.0, 5.0));
+        assert!(c.holds_segment(ruling.0, ruling.1, tol));
+        let chord = (Point3::new(2.0, 0.0, 0.0), Point3::new(0.0, 2.0, 0.0));
+        assert!(!c.holds_segment(chord.0, chord.1, tol));
+        let off = (
+            Point3::new(2.0 + 1e-5, 0.0, 0.0),
+            Point3::new(2.0 + 1e-5, 0.0, 1.0),
+        );
+        assert!(!c.holds_segment(off.0, off.1, tol));
+        let plane = Surface::Plane(scx_surface::Plane::new(frame));
+        assert!(cylinder_of(&plane).is_none());
+    }
+}

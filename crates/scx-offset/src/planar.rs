@@ -262,6 +262,12 @@ impl Slabs {
     }
 }
 
+/// Whether `body` and `asks` are this path's input: every face a plane with solid on one side,
+/// every edge a line between two faces ([`inputs`]).
+pub(crate) fn takes(body: &Brep, asks: &[(FaceId, Length)]) -> bool {
+    inputs(body, asks).is_some()
+}
+
 /// Each face's outward plane and distance, or `None` when a face is not a plane with solid
 /// on one side, or an edge is not a line between two faces.
 fn inputs(body: &Brep, asks: &[(FaceId, Length)]) -> Option<Vec<In>> {
@@ -348,6 +354,12 @@ impl Soup {
                 n: me.n,
                 c: me.h + me.d,
             });
+            let Surface::Plane(pl) = face.surface() else {
+                return Ok(None);
+            };
+            // Loops run round the surface's normal: a face whose material is on the
+            // normal's side runs the other way round its outward normal.
+            let turned = pl.frame().z().as_vec().dot(me.n) < 0.0;
             for lp in face.loops() {
                 let uses: Vec<_> = lp.uses().collect();
                 let k = uses.len();
@@ -440,7 +452,11 @@ impl Soup {
                     pts.push(first);
                     pts.push(second);
                     let end = get(&at_start, (i + 1) % k, (0, 0)).0;
-                    ends.insert((u.edge().id(), face.id()), (second, end));
+                    let run = if turned { (end, second) } else { (second, end) };
+                    ends.insert((u.edge().id(), face.id()), run);
+                }
+                if turned {
+                    pts.reverse();
                 }
                 polys.push(Poly {
                     pts,

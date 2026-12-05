@@ -18,8 +18,8 @@ use core::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
 use scx_num::fmath;
 use scx_num::vector3d::Vec3;
 use scx_surface::ruled_strip::{
-    ANGLE_LIMIT, FAR_TOLERANCE, StripError, cut_away, far_tolerance, folds, halved_length,
-    length_between, ruling_angle, strays, strip_folds,
+    ANGLE_LIMIT, FAR_TOLERANCE, Reach, StripError, cut_away, far_tolerance, folds, halved_length,
+    length_between, ruling_angle, strays, strip_folds, up_to_target,
 };
 
 #[test]
@@ -102,4 +102,79 @@ fn lengths_are_halved_and_bisected_and_corners_cut_a_strip_away() {
     assert!(!cut_away(Vec3::new(2.0, 1.0, 0.0), x, 1e-9));
     assert!(cut_away(Vec3::new(0.0, 1.0, 0.0), x, 1e-9));
     assert!(cut_away(Vec3::new(-2.0, 0.0, 0.0), x, 1e-9));
+}
+
+#[derive(Debug, PartialEq)]
+enum Fail {
+    Fold,
+    Other,
+}
+
+/// A strip that folds from `fold` long on, and a target `target` out along it: the cut is the
+/// target's distance.
+fn strip(fold: f64, target: f64) -> impl FnMut(f64) -> Result<Option<f64>, Fail> {
+    move |l| {
+        if l >= fold {
+            Err(Fail::Fold)
+        } else {
+            Ok((l >= target).then_some(target))
+        }
+    }
+}
+
+fn fail_folds(e: &Fail) -> bool {
+    *e == Fail::Fold
+}
+
+/// The pin's ops `a_target_short_of_the_fold_is_reached_and_one_past_it_folds`: the cylinder
+/// strip's arc leaning 60 degrees in folds `10 / sin 60` out. From 2000 long, halved to
+/// 7.8125, it reaches a target 4 out; a target 10 out (past 7.8125, short of the fold) is found
+/// by bisection toward 15.625; one 14 out (past the fold) is a fold. A strip that never folds
+/// and never reaches: missed. Always folding: a fold.
+#[test]
+fn a_target_short_of_the_fold_is_reached_and_one_past_it_folds() {
+    let fold = 10.0 / fmath::sin(FRAC_PI_3);
+    assert_eq!(
+        up_to_target(2000.0, strip(fold, 4.0), fail_folds),
+        Ok(Reach::Cut(4.0))
+    );
+    assert_eq!(
+        up_to_target(2000.0, strip(fold, 10.0), fail_folds),
+        Ok(Reach::Cut(10.0))
+    );
+    assert_eq!(
+        up_to_target(2000.0, strip(fold, 14.0), fail_folds),
+        Ok(Reach::Folded)
+    );
+    assert_eq!(
+        up_to_target(2000.0, strip(f64::INFINITY, 5000.0), fail_folds),
+        Ok(Reach::Missed)
+    );
+    assert_eq!(
+        up_to_target(2000.0, strip(0.0, 1.0), fail_folds),
+        Ok(Reach::<f64>::Folded)
+    );
+}
+
+/// The pin's ops `an_error_that_is_not_a_fold_is_passed_on`, and the same in the bisection
+/// (where the pin took any failure as a fold).
+#[test]
+fn an_error_that_is_not_a_fold_is_passed_on() {
+    let failing = |_: f64| -> Result<Option<f64>, Fail> { Err(Fail::Other) };
+    assert_eq!(up_to_target(10.0, failing, fail_folds), Err(Fail::Other));
+    // Folds from 12 on, misses short of 10, fails otherwise between: the first bisection
+    // (from 7.8125 toward 15.625) tries 11.71875 and passes its failure on.
+    let mut tried = Vec::new();
+    let between = |l: f64| -> Result<Option<f64>, Fail> {
+        tried.push(l);
+        if l >= 12.0 {
+            Err(Fail::Fold)
+        } else if l < 10.0 {
+            Ok(None)
+        } else {
+            Err(Fail::Other)
+        }
+    };
+    assert_eq!(up_to_target(2000.0, between, fail_folds), Err(Fail::Other));
+    assert_eq!(tried.last(), Some(&11.718_75));
 }

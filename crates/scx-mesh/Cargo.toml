@@ -21,6 +21,8 @@ scx-boolean = { path = "../scx-boolean" }
 scx-brep = { path = "../scx-brep" }
 scx-curve = { path = "../scx-curve" }
 scx-make = { path = "../scx-make" }
+# the volume a crossed form's body must share with the mesh
+scx-mass = { path = "../scx-mass" }
 scx-num = { path = "../scx-num" }
 scx-planar = { path = "../scx-planar" }
 scx-surface = { path = "../scx-surface" }
@@ -31,8 +33,6 @@ scx-tess = { path = "../scx-tess" }
 # region scx-planar builds).
 scx-planar = { path = "../scx-planar" }
 scx-testkit = { path = "../scx-testkit", features = ["bodies"] }
-# The recognised prisms' volumes, against the truth.
-scx-mass = { path = "../scx-mass" }
 # The net a face is meshed past the cut of.
 scx-nurbs = { path = "../scx-nurbs" }
 scx-nurbs-surface = { path = "../scx-nurbs-surface" }

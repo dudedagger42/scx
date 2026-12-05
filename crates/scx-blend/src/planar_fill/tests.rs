@@ -7,7 +7,7 @@ use scx_num::budget::{Budget, Stop};
 use scx_num::vector3d::{Point3, Vec3};
 
 use super::saddle::{clear_of_faces, clear_of_kept_face, past_plane, proved_side};
-use super::{FacePlane, FillSide, HomNet, PlanarFill, PlanarFillRefusal, Work, basis, planar_fill};
+use super::{FacePlane, FillSide, HomNet, PlanarFill, Work, basis, planar_fill};
 use crate::fill::FillError;
 
 const TOLERANCE: f64 = 1e-9;
@@ -65,7 +65,7 @@ fn step_corner() -> Vec<FillSide> {
 }
 
 fn filled(sides: &[FillSide]) -> PlanarFill {
-    worked(|w| planar_fill(sides, TOLERANCE, &mut |_| Ok(true), w)).unwrap()
+    worked(|w| planar_fill(sides, TOLERANCE, &mut |_, _| Ok(true), w)).unwrap()
 }
 
 /// The basis of degree 5 sums to one, its derivatives to none, and they are the differences of
@@ -147,25 +147,46 @@ fn the_step_is_filled_with_equal_curvature_across_its_inner_sides() {
 #[test]
 fn rounds_off_their_faces_are_not_filled() {
     let mut sides = step_corner();
-    let run = |s: &[FillSide]| worked(|w| planar_fill(s, TOLERANCE, &mut |_| Ok(true), w));
+    let run = |s: &[FillSide]| worked(|w| planar_fill(s, TOLERANCE, &mut |_, _| Ok(true), w));
     assert!(run(&sides[..2]).is_err());
     sides[0].section[1][1] += 1e-3;
     assert!(run(&sides).is_err());
 }
 
-/// Where no degree has the shape asked, no map is found; the budget and the stop end the search.
+/// Where no degree has the shape asked, the least that builds is taken, marked unshaped (the
+/// pin's certificate as a degree preference, #13775); where a later one has it, that one; the
+/// budget and the stop end the search.
 #[test]
 fn the_shape_the_budget_and_the_stop_end_the_search() {
     let sides = step_corner();
+    let least = filled(&sides);
+    assert!(least.shaped);
     let mut asked = 0;
-    let mut none = |_: &[HomNet]| {
+    let mut none = |_: &[HomNet], _: &mut Work<'_>| {
         asked += 1;
         Ok(false)
     };
-    let found = worked(|w| planar_fill(&sides, TOLERANCE, &mut none, w));
-    assert_eq!(asked, 5);
-    let none = FillError::Planar(PlanarFillRefusal::NoInteriorMap);
-    assert_eq!(found.unwrap_err(), none);
+    let found = worked(|w| planar_fill(&sides, TOLERANCE, &mut none, w)).unwrap();
+    assert_eq!(
+        asked,
+        9 - least.degree + 1,
+        "every degree from the least is asked"
+    );
+    assert!(!found.shaped);
+    assert_eq!((found.degree, &found.nets), (least.degree, &least.nets));
+    let mut asked = 0;
+    let mut second = |_: &[HomNet], _: &mut Work<'_>| {
+        asked += 1;
+        Ok(asked == 2)
+    };
+    let found = worked(|w| planar_fill(&sides, TOLERANCE, &mut second, w)).unwrap();
+    assert!(found.shaped);
+    assert!(
+        found.degree > least.degree,
+        "{} {}",
+        found.degree,
+        least.degree
+    );
     let (stop, set) = (Stop::new(), Stop::new());
     set.set();
     for (budget, stop) in [(0, &stop), (100, &set)] {
@@ -174,7 +195,7 @@ fn the_shape_the_budget_and_the_stop_end_the_search() {
             budget: &mut budget,
             stop,
         };
-        let out = planar_fill(&sides, TOLERANCE, &mut |_| Ok(true), &mut work);
+        let out = planar_fill(&sides, TOLERANCE, &mut |_, _| Ok(true), &mut work);
         assert!(matches!(out, Err(FillError::Patch(_))));
     }
 }
@@ -277,7 +298,7 @@ fn a_patch_past_a_plane_is_bounded_on_itself_where_its_net_passes_the_tolerance(
 #[test]
 fn the_sheet_is_bounded_by_the_hole() {
     let fill = filled(&step_corner());
-    let sheet = super::sheet(&fill.surfaces, scx_brep::Document::default()).unwrap();
+    let sheet = super::sheet(&fill.surfaces, scx_brep::Document::default(), None).unwrap();
     let body = &sheet.body;
     assert_eq!(sheet.faces.len(), 6);
     assert_eq!((body.faces().len(), body.edges().len()), (6, 18));

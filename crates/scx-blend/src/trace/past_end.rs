@@ -2,7 +2,9 @@
 
 //! The trace run on past a net's open end (row `BL7n-a`): where an end face cuts a net
 //! round obliquely, its rib can bulge past where the rails leave their faces, so the net
-//! over the rails alone does not hold it. The pin traces every such end past its faces
+//! over the rails alone does not hold it. Whether it does is known only once the net is
+//! cut, so every such end is run on before the net is built (row `PF1008`), as the pin
+//! traces every such end past its faces
 //! (`extend_before`/`extend_after` at a corner that is neither blending nor degenerate),
 //! by half the trace's own span (`surface_extension_factor`), and cuts the rib on that wider
 //! surface. Here the run is marched on from its last span's end with both rails on their
@@ -32,7 +34,7 @@ const EXTENSION: f64 = 0.5;
 /// the run as it was before any end was run on. `None` where there is nothing to run on: a
 /// closed-form run (its ends are its faces' edges), a run that closes on a vertex at that
 /// end, spans already at the run's limit, or a march that does not go on (its first station
-/// not solved, a fold, a stall); the net's cut then stands refused as it was.
+/// not solved, a fold, a stall); the net is then built over the run as traced.
 ///
 /// # Errors
 ///
@@ -98,10 +100,11 @@ fn march_past(
         entry: None,
         vanish: [None, None],
         zeros: [None, None],
+        runs_out: [false; 2],
         past: [true, true],
         unrolled: [None, None],
+        swapped: [None, None],
         sampled: run.sampled,
-        kept: None,
     };
     // each rail's control at the span's end the march leaves from
     let seeds = from

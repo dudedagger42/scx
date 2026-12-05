@@ -200,6 +200,41 @@ fn flat_corner_is_flagged() {
     );
 }
 
+/// The pin's `face_flat_corners` (ops `check.rs`): the flat corner of the sheet above as its
+/// point, the corner (0, 0, 0); a sheet whose four corners all turn has none, and so has a
+/// sphere, whose corners are its poles (`Su` vanishes there).
+#[test]
+fn flat_corners_name_their_points() {
+    use crate::{Sphere, Surface, flat_corners};
+    use scx_num::frame::{Frame, Sense};
+    use scx_num::units::Length;
+    use scx_num::vector3d::Point3;
+    use std::sync::Arc;
+    let flat = surface(clamped(2, &[]), clamped(2, &[]), |i, j| {
+        #[allow(clippy::cast_precision_loss)]
+        let (x, y) = (i as f64 + j as f64, j as f64);
+        if (i, j) == (0, 1) {
+            [1.0, 0.0, 0.0]
+        } else {
+            [x, y, 0.0]
+        }
+    });
+    assert_eq!(
+        flat_corners(&Surface::Nurbs(Arc::new(flat))),
+        vec![Point3::new(0.0, 0.0, 0.0)]
+    );
+    let square = surface(clamped(1, &[]), clamped(1, &[]), |i, j| {
+        #[allow(clippy::cast_precision_loss)]
+        let (x, y) = (i as f64, j as f64);
+        [x, y, 0.0]
+    });
+    assert!(flat_corners(&Surface::Nurbs(Arc::new(square))).is_empty());
+    let ball: Surface = Sphere::new(Frame::WORLD, Length::from_mm(2.0), Sense::Forward)
+        .unwrap()
+        .into();
+    assert!(flat_corners(&ball).is_empty());
+}
+
 /// A sheet linear in u over `x` (with heights `z`), one knot doubled at 1/2, and v along y.
 fn bent(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> NurbsSurface<3> {
     surface(clamped(1, &[0.5]), clamped(1, &[]), |i, j| {

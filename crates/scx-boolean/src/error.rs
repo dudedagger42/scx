@@ -256,8 +256,9 @@ pub enum BooleanUnsupported {
     Nesting,
     /// Faces that touch where an edge of one dips across the other by less than the
     /// coincidence, so close to a third surface that their section leaves the touch beside
-    /// it, more than the coincidence from the touch's merged point but within it of the edge:
-    /// building it needs merged points that record a spread of a few coincidences (60 §3.1).
+    /// it, more than the coincidence from the touch's merged point but within it of the edge,
+    /// where the edge's dip from the point to there is not proved within the coincidence of
+    /// the face (proved, the point records the spread and the piece ends there, 60 §3.1).
     /// `a`'s face, then `b`'s.
     TouchSpread {
         /// The faces.

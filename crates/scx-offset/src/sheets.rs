@@ -33,6 +33,7 @@ use scx_brep::{
     TableFull, UseGeom, VertexId, VertexRecord,
 };
 use scx_curve::{Circle, Curve, Curve2, Line};
+use scx_num::budget::{Budget, Stop};
 use scx_num::error::ErrorKind;
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::{Frame, Sense};
@@ -41,7 +42,7 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_stitch::{NoItems, SolidFault, StitchError, StitchRefusal, StitchReport, Want, stitch};
 
-use scx_surface::Surface;
+use scx_surface::{Surface, revolution_axis};
 
 use crate::error::OffsetFacesError;
 use crate::faces::{FaceOffset, offset_surfaces};
@@ -289,9 +290,9 @@ fn absent() -> OffsetSheetsError {
 /// shared). A distance of zero copies the face. Faces that close up make a solid
 /// ([`OffsetSheets::closed`]); otherwise the body is sheets. `body` is not changed.
 ///
-/// `aim` is the fit tolerance [`offset_surfaces`] takes for the surfaces it has to fit; the
-/// kinds taken here are closed forms and do not read it, but it must be finite and above
-/// zero.
+/// `aim` is the fit tolerance [`offset_surfaces`] takes for the surfaces it has to fit, here
+/// a revolution's meridian, held to the resolution's approximation at most: the sheet's edges
+/// lie on its surface. It must be finite and above zero.
 ///
 /// # Errors
 ///
@@ -316,12 +317,13 @@ pub fn offset_sheets(
         return Err(OffsetSheetsError::NotAim { aim });
     }
     let mut budget = cx.budget();
+    let aim = aim.min(body.resolution().approx().mm());
     let made =
         offset_surfaces(body, asks, aim, &mut budget, cx.stop).map_err(OffsetSheetsError::Faces)?;
     let mut sheets = Vec::with_capacity(made.len());
     let mut sheet_faces = Vec::with_capacity(made.len());
     for m in &made {
-        let (sheet, face) = sheet_of(body, m, *cx.doc)?;
+        let (sheet, face) = sheet_of(body, m, *cx.doc, &mut budget, cx.stop)?;
         sheets.push(sheet);
         sheet_faces.push(face);
     }
@@ -373,6 +375,8 @@ fn sheet_of(
     body: &Brep,
     made: &FaceOffset,
     doc: Document,
+    budget: &mut Budget,
+    stop: &Stop,
 ) -> Result<(Brep, FaceId), OffsetSheetsError> {
     let route = made.offset.route;
     if matches!(route, Route::Defined | Route::Identity) {
@@ -414,13 +418,27 @@ fn sheet_of(
     let records = if route == Route::Unmoved {
         copied
     } else {
-        sheet
-            .draft
-            .exact_loops(&surface, &loops, &doc)
-            .map_err(|cause| OffsetSheetsError::Pcurves {
-                face: made.face,
-                cause,
-            })?
+        let written = if route == Route::Revolved {
+            // A fitted meridian's revolution: an edge on it is in no closed form.
+            let fitted = sheet
+                .draft
+                .fitted_loops(&surface, &loops, &[], &doc, budget, stop);
+            if let Ok((_, fits)) = &fitted
+                && fits.iter().any(|f| f.raise.is_some())
+            {
+                return Err(OffsetSheetsError::NeedsEdgeCurves {
+                    face: made.face,
+                    route,
+                });
+            }
+            fitted.map(|(records, _)| records)
+        } else {
+            sheet.draft.exact_loops(&surface, &loops, &doc)
+        };
+        written.map_err(|cause| OffsetSheetsError::Pcurves {
+            face: made.face,
+            cause,
+        })?
     };
     let face = sheet
         .draft
@@ -559,6 +577,8 @@ fn point_image(made: &FaceOffset, uv: Point2) -> Point3 {
 /// | cylinder, cone, torus | circle about the axis | centre moved along the axis, radius changed, by the start's move in its meridian |
 /// | sphere | any circle | scaled about the centre by `|start' - c| / |start - c|` |
 /// | torus | meridian circle (the tube's) | scaled about its own centre |
+/// | revolution ([`revolution_axis`]) | circle about the axis | as on a cylinder |
+/// | revolution | circle in a plane through the axis (a meridian) | scaled about its own centre |
 ///
 /// Every other pair is [`EdgeImage::Off`] (a torus's Villarceau circle, a circle on a
 /// cylinder or cone that is not about the axis, a line on a sphere or torus): its image is
@@ -696,7 +716,20 @@ fn circle_image(surface: &Surface, c: &Circle, start: Point3, moved: Point3) -> 
                 about(centre)?
             }
         }
-        _ => return None,
+        _ => {
+            let (o, z) = revolution_axis(surface)?;
+            if let Some(x) = about_axis(o, z) {
+                x
+            } else {
+                // A meridian: its plane holds the axis, and so the normals along it.
+                let holds_axis = axis_c.dot(z).abs() <= IMAGE * z.length()
+                    && (o - centre).dot(axis_c).abs() <= IMAGE * scale;
+                if !holds_axis {
+                    return None;
+                }
+                about(centre)?
+            }
+        }
     };
     if !(radius2.is_finite() && radius2 > 0.0) {
         return None;

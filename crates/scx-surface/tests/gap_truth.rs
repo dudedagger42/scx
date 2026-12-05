@@ -28,7 +28,7 @@ use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::KnotVector;
 use scx_nurbs::NurbsCurve;
-use scx_nurbs_surface::{Net, NurbsSurface};
+use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
 use scx_surface::{Aim, Bracket, Plane, Surface, curve_surface_gap, pcurve_edge_gap, pcurve_of};
 
 const W: f64 = 1e-9;
@@ -362,4 +362,153 @@ fn a_pcurve_along_a_ruling_has_the_larger_end_gap() {
         .unwrap();
         holds(got, truth);
     }
+}
+
+/// A degree 1 net in the plane `x = 0`, its `u` knots `0, 1, 2, 3, 10` with the heights `z`
+/// there: the point at `(u, v)` is `(0, v, z(u))`.
+fn strip(z: [f64; 5]) -> Surface {
+    let u = KnotVector::new(1, vec![0.0, 0.0, 1.0, 2.0, 3.0, 10.0, 10.0]).unwrap();
+    let v = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let p = z
+        .iter()
+        .flat_map(|&z| [[0.0, 0.0, z], [0.0, 1.0, z]])
+        .collect();
+    Surface::from(NurbsSurface::new(u, v, Net::new(5, 2, p).unwrap(), None).unwrap())
+}
+
+fn line3(a: [f64; 3], b: [f64; 3]) -> Curve {
+    nurbs(1, vec![0.0, 0.0, 1.0, 1.0], vec![a, b], None)
+}
+
+fn line2(a: [f64; 2], b: [f64; 2]) -> Curve2 {
+    polyline2(&[0.0, 1.0], vec![a, b])
+}
+
+/// The polyline through `p` at the parameters `t`.
+fn polyline2(t: &[f64], p: Vec<[f64; 2]>) -> Curve2 {
+    let mut knots = vec![t[0]];
+    knots.extend_from_slice(t);
+    knots.push(t[t.len() - 1]);
+    Curve2::Nurbs(Arc::new(
+        NurbsCurve::new(KnotVector::new(1, knots).unwrap(), p, None).unwrap(),
+    ))
+}
+
+fn sampled(s: &Surface, p: &Curve2, c: &Curve) -> f64 {
+    (0..=1000)
+        .map(|i| f64::from(i) / 1000.0)
+        .map(|t| (s.point(p.point(t)) - c.point(t)).length())
+        .fold(0.0, f64::max)
+}
+
+/// The pin's `a_composed_trim_across_knots_is_cut_where_it_crosses_them`: a pcurve across
+/// three cells under its own image has no gap, and moved off the surface has the move.
+#[test]
+fn a_pcurve_across_knots_is_its_image_or_its_height() {
+    let s = strip([0.0, 1.0, 2.0, 3.0, 10.0]);
+    let p = line2([0.25, 0.5], [2.75, 0.5]);
+    for x in [0.0, 1e-3] {
+        let c = line3([x, 0.5, 0.25], [x, 0.5, 2.75]);
+        holds(pgap(&s, &p, &c, over(0.0, 1.0)), x);
+    }
+}
+
+/// The pin's `a_composed_trim_past_its_patchs_neighbours_is_cut_at_the_knots_or_not_bounded`:
+/// a surface that rises by 100 in its first cell, or its third, and is flat in the others.
+/// The pcurve's ends in one cell say nothing of the rise in another.
+#[test]
+fn a_pcurve_over_cells_of_other_speeds_shows_the_rise_in_each() {
+    let top = line3([0.0, 0.5, 100.0], [0.0, 0.5, 100.0 + 1e-9]);
+    for (z, from, rise) in [
+        ([0.0, 100.0, 100.0, 100.0, 100.0], 0.25, 75.0),
+        ([0.0, 0.0, 0.0, 100.0, 100.0], 2.5, 50.0),
+    ] {
+        let s = strip(z);
+        let p = line2([from, 0.5], [9.75, 0.5]);
+        let b = pgap(&s, &p, &top, over(0.0, 1.0));
+        assert!(sampled(&s, &p, &top) <= b.upper(), "{b:?}");
+        assert!((b.upper() - rise).abs() < 2.0 * W, "{b:?} for {rise}");
+    }
+}
+
+/// The pin's `a_trim_past_the_net_end_takes_the_slack`: a pcurve a rounding past the net's
+/// end is bounded at its height over the surface.
+#[test]
+fn a_pcurve_a_rounding_past_the_nets_end_is_its_height() {
+    let (u, v) = (
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+    );
+    let net = vec![
+        [0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+    ];
+    let ramp = Surface::from(NurbsSurface::new(u, v, Net::new(2, 2, net).unwrap(), None).unwrap());
+    let (end, h) = (1.0 + 1e-10, 1e-6);
+    let c = line3([0.5, 0.5, 0.5 + h], [end, 0.5, end + h]);
+    let b = pgap(&ramp, &line2([0.5, 0.5], [end, 0.5]), &c, over(0.0, 1.0));
+    // What is past the end is within the pcurve's own excess of the end.
+    assert!(
+        h - 2e-10 <= b.upper() && b.upper() <= h + 2e-10 + W,
+        "{b:?}"
+    );
+}
+
+/// The pin's `a_trim_that_is_its_curve_taken_back_through_the_net_is_bounded_by_the_composition`:
+/// a polyline in uv through a rational cylinder's knots, under the row it runs along, has no
+/// gap, and that takes the spans' halvings, not the thousands of pieces of a search. Its points a few roundings past the knots
+/// make no gap; a curve off the side, and a point moved along it, do.
+#[test]
+fn a_pcurve_taken_back_through_the_net_is_proved_a_span_at_a_time() {
+    let side = scx_surface::Cylinder::new(tilted(), Length::from_mm(12.5), Sense::Forward).unwrap();
+    let turn = side.domain().u.period().unwrap();
+    let box_ = scx_num::extent2d::Extent2d::from_bounds(0.0, 0.0, turn, 50.0).unwrap();
+    let n = Surface::Cylinder(side).to_nurbs(&box_).unwrap();
+    let us = n.knot_vector(ParamAxis::U).clone();
+    let mut breaks = us.knots().to_vec();
+    breaks.dedup();
+    let net = n.points();
+    let last = net.ncols() - 1;
+    let row = |off: Vec3| {
+        let points = (0..net.nrows())
+            .map(|i| {
+                let [x, y, z] = *net.get(i, last).unwrap();
+                [x + off.x, y + off.y, z + off.z]
+            })
+            .collect();
+        let w = n.weights().unwrap();
+        let w = (0..net.nrows()).map(|i| *w.get(i, last).unwrap()).collect();
+        Curve::Nurbs(Arc::new(
+            NurbsCurve::new(us.clone(), points, Some(w)).unwrap(),
+        ))
+    };
+    let v = *n.knots(ParamAxis::V).last().unwrap();
+    let polyline = |us: &[f64]| polyline2(&breaks, us.iter().map(|&u| [u, v]).collect());
+    let s = Surface::from(n.clone());
+    let whole = over(0.0, turn);
+    let gap = |c: &Curve, p: &Curve2| {
+        let mut budget = Budget::new(300);
+        pcurve_edge_gap(&s, p, c, &whole, Aim::Width(W), &mut budget, &Stop::new()).unwrap()
+    };
+    let on = row(Vec3::ZERO);
+    assert!(gap(&on, &polyline(&breaks)).upper() <= W);
+    for sign in [1.0, -1.0] {
+        let mut past = breaks.clone();
+        let inner = 1..past.len() - 1;
+        for x in &mut past[inner] {
+            *x += sign * 8.0 * f64::EPSILON * x.abs();
+        }
+        assert!(gap(&on, &polyline(&past)).upper() <= W);
+    }
+    let off = *tilted().z() * 1e-3;
+    holds(gap(&row(off), &polyline(&breaks)), 1e-3);
+    // A point moved along the side: at its knot the gap is the chord of the move.
+    let step = 1e-3 * (breaks[2] - breaks[1]);
+    let mut along = breaks.clone();
+    along[2] += step;
+    let b = gap(&on, &polyline(&along));
+    let seen = (s.point(Point2::new(along[2], v)) - on.point(breaks[2])).length();
+    assert!(seen > 0.5 * step && seen <= b.upper(), "{b:?}, {seen}");
 }

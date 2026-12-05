@@ -260,7 +260,8 @@ impl<'d> Assembly<'d> {
         }
     }
 
-    fn point(&self, v: VertexId) -> Result<Point3, MakeError> {
+    /// Where the vertex `v` is.
+    pub(crate) fn point(&self, v: VertexId) -> Result<Point3, MakeError> {
         self.draft
             .vertex(v)
             .map(scx_brep::Vertex::point)

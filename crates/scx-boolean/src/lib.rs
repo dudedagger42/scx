@@ -66,9 +66,11 @@ mod pinch;
 mod planar;
 mod points;
 mod quadric;
+mod reading;
 mod section;
 mod split;
 mod split_faces;
+mod strip_crossing;
 mod trim;
 mod trim_dropped;
 mod wires;
@@ -86,13 +88,14 @@ pub use interference::{
 pub use intersect::intersect;
 pub use merge::{Cells, Merged, merge};
 pub use nary::boolean_all;
+pub use pinch::order_fins;
 pub use planar::{PlanarFaceOn, planar, planar_faces_on};
 pub use section::{
     SectionRefusal, SectionUnsupported, face_section, plane_section_regions, section,
 };
 pub use split::{Sides, SplitRefusal, SplitUnsupported, Tool, split};
 pub use split_faces::split_faces;
-pub use trim::{TrimRefusal, trim};
+pub use trim::{TrimRefusal, split_sheet, trim};
 pub use trim_dropped::{DroppedRefusal, DroppedUnsupported, Source, trim_by_dropped_curves};
 
 #[cfg(test)]

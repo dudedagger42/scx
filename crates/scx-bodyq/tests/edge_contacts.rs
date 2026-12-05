@@ -4,7 +4,12 @@
 //! forms of the boxes' sizes); a gap, an overlap and the reach; the order of the bodies changing
 //! nothing but the order of the fields; a narrow face and a narrow hole on a long edge; a plate
 //! leaning on its edge; faces at two heights not flush; a pair at the edge of the reach found in
-//! neither order.
+//! neither order. Then `open_stretches` (the pin's #24184 and its #24198 follow-up): each
+//! contact's air direction, a third part standing on a corner or lying over a butt joint cutting
+//! its run, a run passing a body closer than the tolerance asked but clear of it kept whole, an
+//! air direction of any finite size, a blocker thinner than the tolerance cutting the run and one
+//! beside it leaving it whole, a thin blocker in the corner of large parts, and the gap at a cut
+//! end.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -15,8 +20,8 @@
 )]
 
 use scx_bodyq::{
-    BodyqError, BodyqRefusal, EdgeOnFace, FacePlane, FlushEdges, SideEdge, edges_on_faces,
-    flush_edges, side_edges,
+    BodyqError, BodyqRefusal, EdgeOnFace, FacePlane, FlushEdges, OpenStretch, SideEdge,
+    edges_on_faces, flush_edges, open_stretches, side_edges,
 };
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, FaceId};
@@ -27,7 +32,7 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::{Region, Segment};
-use scx_testkit::bodies::made::{Span, block, extrude};
+use scx_testkit::bodies::made::{Span, block, extrude, sphere};
 
 const TOL: f64 = 1e-6;
 const REACH: f64 = 5.0;
@@ -278,8 +283,8 @@ fn faces_at_two_heights_are_not_flush() {
 }
 
 /// A side edge from `ends[0]` to `ends[1]`, its facing face's normal `facing`, its other face's
-/// `+z` (only `flush_edges` reads these).
-fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3]) -> SideEdge {
+/// `flush` (only `flush_edges` reads these).
+fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3], flush: [f64; 3]) -> SideEdge {
     let p = |[x, y, z]: [f64; 3]| Point3::new(x, y, z);
     let plane = |normal: [f64; 3]| FacePlane {
         point: p(ends[0]),
@@ -293,7 +298,7 @@ fn side(id: u32, ends: [[f64; 3]; 2], facing: [f64; 3]) -> SideEdge {
         ends: ends.map(p),
         faces: [
             (FaceId::from_raw(2 * id), plane(facing)),
-            (FaceId::from_raw(2 * id + 1), plane([0.0, 0.0, 1.0])),
+            (FaceId::from_raw(2 * id + 1), plane(flush)),
         ],
         inward: [up; 2],
     }
@@ -307,11 +312,13 @@ fn a_pair_at_the_edge_of_the_reach_is_kept_in_both_orders_or_in_neither() {
         1,
         [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
         [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
     )];
     let b = [side(
         2,
         [[0.0, 1.0, 0.0], [10.0, 2.0, 0.0]],
         [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
     )];
     for (reach, want) in [(1.995, 0), (2.5, 1)] {
         let (ab, ba) = (
@@ -324,6 +331,26 @@ fn a_pair_at_the_edge_of_the_reach_is_kept_in_both_orders_or_in_neither() {
             "reach {reach}: {ab:?} {ba:?}"
         );
     }
+}
+
+/// Two edges on one line, the faces beside them both through it: flush when both face +z, not
+/// when one is turned 10 degrees about the edge (pin #23935's test; the height check alone
+/// passes the turned face, so this proves the angle check).
+#[test]
+fn faces_meeting_at_an_angle_on_one_edge_are_not_flush() {
+    let edge = [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]];
+    let a = [side(1, edge, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0])];
+    let level = [side(2, edge, [0.0, -1.0, 0.0], [0.0, 0.0, 1.0])];
+    let turned = [side(
+        2,
+        edge,
+        [0.0, -1.0, 0.0],
+        [0.0, 0.173_648_177_666_930_3, 0.984_807_753_012_208],
+    )];
+    let f = |x: &[SideEdge], y: &[SideEdge]| flush_edges(x, y, mm(REACH), mm(TOL)).unwrap();
+    assert_eq!(f(&a, &level).len(), 1);
+    assert!(f(&a, &turned).is_empty());
+    assert!(f(&turned, &a).is_empty());
 }
 
 /// A flush face must be parallel to its neighbour's (the pin's follow-up commit): two plates
@@ -344,4 +371,207 @@ fn flush_faces_must_be_parallel() {
     assert_eq!(flush(&l, &r, REACH).len(), 4);
     let (l, r) = tilted(1.0);
     assert!(flush(&l, &r, REACH).len() < 4);
+}
+
+/// The stretches of `run` that `body` leaves open.
+fn open(body: &Brep, run: [Point3; 2], gap: [f64; 2], air: Vec3, tol: f64) -> Vec<OpenStretch> {
+    with_cx(|cx| open_stretches(body, run, gap, air, mm(tol), cx)).unwrap()
+}
+
+/// A wall 120 x 10 x 80 standing on a base, and a plate 10 x 40 x 80 standing on the base
+/// against the wall's front face, its foot across the wall's front corner at x -5..5.
+fn wall_and_plate() -> (Brep, Brep, Brep) {
+    (
+        make_box([-60.0, -60.0, -10.0], [120.0, 120.0, 10.0]),
+        make_box([-60.0, 0.0, 0.0], [120.0, 10.0, 80.0]),
+        make_box([-5.0, 10.0, 0.0], [10.0, 40.0, 80.0]),
+    )
+}
+
+/// The corner of the wall on the base whose run lies at `y`.
+fn corner_at(found: &[EdgeOnFace], y: f64) -> EdgeOnFace {
+    *found
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p.y - y).abs() < 1e-6))
+        .unwrap()
+}
+
+/// The front corner of the wall on the base (`wall_and_plate`): the wall's foot edge at y 10.
+fn front_corner() -> EdgeOnFace {
+    let (base, wall, _) = wall_and_plate();
+    corner_at(&on_faces(&wall, &base, REACH), 10.0)
+}
+
+/// The stretches' extents along x, in order.
+fn xs(open: &[OpenStretch]) -> Vec<[f64; 2]> {
+    let mut v: Vec<[f64; 2]> = open
+        .iter()
+        .map(|o| {
+            let [a, b] = o.run;
+            [a.x.min(b.x), a.x.max(b.x)]
+        })
+        .collect();
+    v.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    v
+}
+
+fn air(v: scx_num::vector3d::UnitVec3) -> Vec3 {
+    *v
+}
+
+#[test]
+fn a_corners_air_points_halfway_between_the_face_and_the_rising_face() {
+    let front = front_corner();
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let a = air(front.air);
+    for (got, want) in [a.x, a.y, a.z].into_iter().zip([0.0, h, h]) {
+        close(got, want);
+    }
+}
+
+#[test]
+fn a_third_part_standing_on_a_corner_cuts_its_run_and_one_clear_of_it_does_not() {
+    let (base, wall, plate) = wall_and_plate();
+    let found = on_faces(&wall, &base, REACH);
+    let front = corner_at(&found, 10.0);
+    let got = open(&plate, front.run, front.gap, air(front.air), TOL);
+    assert_eq!(got.len(), 2, "{got:?}");
+    for (l, want) in sorted_lengths(got.iter().map(|o| o.run))
+        .into_iter()
+        .zip([55.0, 55.0])
+    {
+        close(l, want);
+    }
+    for o in &got {
+        close((o.t[1] - o.t[0]) * 120.0, 55.0);
+        assert!(
+            o.run
+                .iter()
+                .all(|p| p.x <= -5.0 + 1e-6 || p.x >= 5.0 - 1e-6)
+        );
+    }
+    let back = corner_at(&found, 0.0);
+    let got = open(&plate, back.run, back.gap, air(back.air), TOL);
+    assert_eq!(got.len(), 1, "{got:?}");
+    close(got[0].t[0], 0.0);
+    close(got[0].t[1], 1.0);
+}
+
+#[test]
+fn a_part_lying_over_a_butt_joint_cuts_it_from_above() {
+    let left = make_box([0.0, 0.0, 0.0], [50.0, 40.0, 5.0]);
+    let right = make_box([52.0, 0.0, 0.0], [48.0, 40.0, 5.0]);
+    let cover = make_box([40.0, 10.0, 5.0], [20.0, 10.0, 3.0]);
+    let found = flush(&left, &right, REACH);
+    let top = *found
+        .iter()
+        .find(|j| j.run.iter().all(|p| (p.z - 5.0).abs() < 1e-6) && length(j.run) > 39.0)
+        .unwrap();
+    let a = air(top.air);
+    for (got, want) in [a.x, a.y, a.z].into_iter().zip([0.0, 0.0, 1.0]) {
+        close(got, want);
+    }
+    let got = open(&cover, top.run, top.gap, a, TOL);
+    assert_eq!(got.len(), 2, "{got:?}");
+    for (l, want) in sorted_lengths(got.iter().map(|o| o.run))
+        .into_iter()
+        .zip([10.0, 20.0])
+    {
+        close(l, want);
+    }
+    let refused = with_cx(|cx| open_stretches(&cover, top.run, top.gap, a, mm(0.0), cx));
+    assert!(matches!(
+        refused,
+        Err(BodyqError::Refused(BodyqRefusal::Tolerance))
+    ));
+}
+
+#[test]
+fn a_run_passing_a_body_clear_of_it_is_open_however_close_the_tolerance_asked() {
+    // The pin's case on #24184: a unit sphere, tol 0.01, the run 0.1 below the equator's plane
+    // passes it 0.005 off at x = 0 (|(0, 1.005, -0.1)| > 1), closer than tol but clear of the
+    // sphere: open all along.
+    let frame = Frame::new(Point3::new(0.0, 0.0, 0.0), Vec3::Z, Vec3::X).unwrap();
+    let ball = sphere(&frame, mm(1.0), &doc()).unwrap().body;
+    let run = [
+        Point3::new(-10.0, 1.005, -0.1),
+        Point3::new(10.0, 1.005, -0.1),
+    ];
+    let got = open(&ball, run, [0.0, 0.0], Vec3::Z, 0.01);
+    assert_eq!(got.len(), 1, "{got:?}");
+    close(got[0].t[0], 0.0);
+    close(got[0].t[1], 1.0);
+}
+
+#[test]
+fn an_air_direction_counts_for_its_way_only_whatever_its_size() {
+    let (_, _, plate) = wall_and_plate();
+    let run = [Point3::new(-60.0, 10.0, 0.0), Point3::new(60.0, 10.0, 0.0)];
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let unit = open(&plate, run, [0.0, 0.0], Vec3::new(0.0, h, h), TOL);
+    let huge = open(&plate, run, [0.0, 0.0], Vec3::new(0.0, 1e200, 1e200), TOL);
+    assert_eq!((unit.len(), huge.len()), (2, 2), "{unit:?} {huge:?}");
+    for (u, v) in unit.iter().zip(&huge) {
+        close(u.t[0], v.t[0]);
+        close(u.t[1], v.t[1]);
+    }
+    for bad in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(f64::NAN, 0.0, 1.0)] {
+        assert!(matches!(
+            with_cx(|cx| open_stretches(&plate, run, [0.0, 0.0], bad, mm(TOL), cx)),
+            Err(BodyqError::Refused(
+                BodyqRefusal::NoDirection | BodyqRefusal::NotFinite
+            ))
+        ));
+    }
+}
+
+#[test]
+fn a_blocker_thinner_than_the_tolerance_cuts_the_run_and_one_beside_it_does_not() {
+    // The pin's case on #24184: a body thinner than tol in the corner must not be passed over
+    // as a short piece; the same sliver standing 0.01 off the wall leaves the run whole.
+    let front = front_corner();
+    let tol = 1e-3;
+    let sliver = make_box([0.0, 10.0, 0.0], [1e-4, 10.0, 10.0]);
+    let x = xs(&open(&sliver, front.run, front.gap, air(front.air), tol));
+    assert_eq!(x.len(), 2, "{x:?}");
+    close(x[0][0], -60.0);
+    close(x[0][1], 0.0);
+    close(x[1][0], 1e-4);
+    close(x[1][1], 60.0);
+    let beside = make_box([0.0, 10.01, 0.0], [1e-4, 10.0, 10.0]);
+    let x = xs(&open(&beside, front.run, front.gap, air(front.air), tol));
+    assert_eq!(x.len(), 1, "{x:?}");
+    close(x[0][0], -60.0);
+    close(x[0][1], 60.0);
+}
+
+#[test]
+fn a_thin_blocker_in_the_corner_of_large_parts_cuts_the_run() {
+    // The pin's case on #24198: parts a million across take a tolerance near 1, and a blocker 1
+    // wide and 3 high standing in their corner sits inside any standoff of 10 tol off the run.
+    let base = make_box([-1e6, -1e6, -1e4], [2e6, 2e6, 1e4]);
+    let wall = make_box([-1e6, 0.0, 0.0], [2e6, 1e4, 1e5]);
+    let blocker = make_box([-0.5, 1e4, 0.0], [1.0, 3.0, 3.0]);
+    let front = corner_at(&on_faces(&wall, &base, REACH), 1e4);
+    let x = xs(&open(&blocker, front.run, front.gap, air(front.air), 1.0));
+    assert_eq!(x.len(), 2, "{x:?}");
+    close(x[0][1], -0.5);
+    close(x[1][0], 0.5);
+}
+
+#[test]
+fn a_cut_end_takes_the_runs_gap_along_it() {
+    // The gap is linear along a straight contact: 1 at the run's start, 3 at its end; the plate
+    // cuts the 120 long run at x -5 and 5.
+    let (_, _, plate) = wall_and_plate();
+    let front = front_corner();
+    let [a, b] = front.run;
+    let gap = if a.x < b.x { [1.0, 3.0] } else { [3.0, 1.0] };
+    let got = open(&plate, front.run, gap, air(front.air), TOL);
+    assert_eq!(got.len(), 2, "{got:?}");
+    for o in &got {
+        for (p, g) in o.run.iter().zip(o.gap) {
+            close(g, 1.0 + 2.0 * (p.x + 60.0) / 120.0);
+        }
+    }
 }

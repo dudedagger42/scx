@@ -44,6 +44,7 @@ use scx_surface::Surface;
 use crate::binary::{Reader, Writer};
 use crate::error::{ReadCause, ReadError, WriteError};
 use crate::geom::{Record, put_all, put_sense, take_sense};
+use crate::tag::Tag;
 use crate::tags;
 use crate::text::{TextReader, TextWriter};
 use crate::wire::{Magic, Sink, Source};
@@ -156,51 +157,26 @@ tags! {
     }
 }
 
-tags! {
-    /// [`Owed`] on the wire: the proof a [`Basis::Sampled`] record owes.
-    enum OwedKind: "owed" {
-        RibTrace = 0, "rib_trace";
-        OverflowNotLine = 1, "overflow_not_line";
-        SetbackNotPlanar = 2, "setback_not_planar";
-        TraceAtSeam = 3, "trace_at_seam";
-        RailsCross = 4, "rails_cross";
-        FarNetSpan = 5, "far_net_span";
-        RibTangentEnd = 6, "rib_tangent_end";
-        NurbsEdgeFoot = 7, "nurbs_edge_foot";
-        MitreNet = 8, "mitre_net";
-        TracedSpan = 9, "traced_span";
-        SideFaceTurn = 10, "side_face_turn";
-        MatchSeam = 11, "match_seam";
-        MixedCorner = 12, "mixed_corner";
-        VertexGapCap = 13, "vertex_gap_cap";
-        ProjectTrim = 14, "project_trim";
-        ChannelFill = 15, "channel_fill";
-        ApexCrossing = 16, "apex_crossing";
-        SurfaceHealth = 17, "surface_health";
-        TraceContraction = 22, "trace_contraction";
-        PaperGaps = 23, "paper_gaps";
-        ProjectFit = 25, "project_fit";
-        SurfaceCover = 26, "surface_cover";
-        HelixTilt = 30, "helix_tilt";
-        BoundaryContinuity = 32, "boundary_continuity";
-        PathSkin = 37, "path_skin";
-        SurfaceClosure = 40, "surface_closure";
-        ThreeTwoRib = 27, "three_two_rib";
-        GeodesicOffset = 44, "geodesic_offset";
-        CreaseTrim = 33, "crease_trim";
-        TangentContact = 45, "tangent_contact";
-        ChordTouch = 36, "chord_touch";
-        CoincidentRange = 47, "coincident_range";
-        MorphFit = 48, "morph_fit";
-        FootNet = 50, "foot_net";
-        ColumnRise = 51, "column_rise";
-        CrestMarch = 52, "crest_march";
-        FacesJoint = 54, "faces_joint";
-        TrimShape = 56, "trim_shape";
-        SpineFrame = 60, "spine_frame";
-        FootRamp = 62, "foot_ramp";
-        RailMeetings = 100, "rail_meetings";
-        RailEnd = 101, "rail_end";
+/// [`Owed`] on the wire: the proof a [`Basis::Sampled`] record owes. Each kind's byte and word
+/// are fixed in `scx-num`'s table of kinds (`Owed::record_code`, `Owed::record_word`), so a new
+/// kind needs nothing here.
+impl Tag for Owed {
+    const RECORD: &'static str = "owed";
+
+    fn code(self) -> u8 {
+        self.record_code()
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Self::from_record_code(code)
+    }
+
+    fn name(self) -> &'static str {
+        self.record_word()
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::from_record_word(name)
     }
 }
 
@@ -359,50 +335,7 @@ fn put_recorded<S: Sink>(w: &mut S, rec: Option<&Recorded>) -> Result<(), WriteE
         }
         Basis::Sampled { owed } => {
             w.tag(BasisKind::Sampled);
-            w.tag(match owed {
-                Owed::RibTrace => OwedKind::RibTrace,
-                Owed::OverflowNotLine => OwedKind::OverflowNotLine,
-                Owed::SetbackNotPlanar => OwedKind::SetbackNotPlanar,
-                Owed::TraceAtSeam => OwedKind::TraceAtSeam,
-                Owed::RailsCross => OwedKind::RailsCross,
-                Owed::FarNetSpan => OwedKind::FarNetSpan,
-                Owed::RibTangentEnd => OwedKind::RibTangentEnd,
-                Owed::NurbsEdgeFoot => OwedKind::NurbsEdgeFoot,
-                Owed::MitreNet => OwedKind::MitreNet,
-                Owed::TracedSpan => OwedKind::TracedSpan,
-                Owed::SideFaceTurn => OwedKind::SideFaceTurn,
-                Owed::MatchSeam => OwedKind::MatchSeam,
-                Owed::MixedCorner => OwedKind::MixedCorner,
-                Owed::VertexGapCap => OwedKind::VertexGapCap,
-                Owed::ProjectTrim => OwedKind::ProjectTrim,
-                Owed::SurfaceHealth => OwedKind::SurfaceHealth,
-                Owed::PaperGaps => OwedKind::PaperGaps,
-                Owed::SurfaceCover => OwedKind::SurfaceCover,
-                Owed::HelixTilt => OwedKind::HelixTilt,
-                Owed::PathSkin => OwedKind::PathSkin,
-                Owed::ChordTouch => OwedKind::ChordTouch,
-                Owed::CoincidentRange => OwedKind::CoincidentRange,
-                Owed::ChannelFill => OwedKind::ChannelFill,
-                Owed::ApexCrossing => OwedKind::ApexCrossing,
-                Owed::TraceContraction => OwedKind::TraceContraction,
-                Owed::ProjectFit => OwedKind::ProjectFit,
-                Owed::BoundaryContinuity => OwedKind::BoundaryContinuity,
-                Owed::SurfaceClosure => OwedKind::SurfaceClosure,
-                Owed::ThreeTwoRib => OwedKind::ThreeTwoRib,
-                Owed::GeodesicOffset => OwedKind::GeodesicOffset,
-                Owed::CreaseTrim => OwedKind::CreaseTrim,
-                Owed::TangentContact => OwedKind::TangentContact,
-                Owed::MorphFit => OwedKind::MorphFit,
-                Owed::FootNet => OwedKind::FootNet,
-                Owed::ColumnRise => OwedKind::ColumnRise,
-                Owed::CrestMarch => OwedKind::CrestMarch,
-                Owed::FacesJoint => OwedKind::FacesJoint,
-                Owed::TrimShape => OwedKind::TrimShape,
-                Owed::SpineFrame => OwedKind::SpineFrame,
-                Owed::FootRamp => OwedKind::FootRamp,
-                Owed::RailMeetings => OwedKind::RailMeetings,
-                Owed::RailEnd => OwedKind::RailEnd,
-            });
+            w.tag(owed);
         }
     }
     Ok(())
@@ -619,52 +552,7 @@ fn take_recorded<R: Source>(r: &mut R) -> Result<Option<Arc<Recorded>>, ReadErro
         BasisKind::Stated => Basis::Stated,
         BasisKind::Certified => Basis::Certified(take_cert(r)?),
         BasisKind::Unproven => Basis::Unproven(take_cert(r)?),
-        BasisKind::Sampled => Basis::Sampled {
-            owed: match r.tag()? {
-                OwedKind::RibTrace => Owed::RibTrace,
-                OwedKind::OverflowNotLine => Owed::OverflowNotLine,
-                OwedKind::SetbackNotPlanar => Owed::SetbackNotPlanar,
-                OwedKind::TraceAtSeam => Owed::TraceAtSeam,
-                OwedKind::RailsCross => Owed::RailsCross,
-                OwedKind::FarNetSpan => Owed::FarNetSpan,
-                OwedKind::RibTangentEnd => Owed::RibTangentEnd,
-                OwedKind::NurbsEdgeFoot => Owed::NurbsEdgeFoot,
-                OwedKind::MitreNet => Owed::MitreNet,
-                OwedKind::TracedSpan => Owed::TracedSpan,
-                OwedKind::SideFaceTurn => Owed::SideFaceTurn,
-                OwedKind::MatchSeam => Owed::MatchSeam,
-                OwedKind::MixedCorner => Owed::MixedCorner,
-                OwedKind::VertexGapCap => Owed::VertexGapCap,
-                OwedKind::ProjectTrim => Owed::ProjectTrim,
-                OwedKind::SurfaceHealth => Owed::SurfaceHealth,
-                OwedKind::PaperGaps => Owed::PaperGaps,
-                OwedKind::SurfaceCover => Owed::SurfaceCover,
-                OwedKind::HelixTilt => Owed::HelixTilt,
-                OwedKind::PathSkin => Owed::PathSkin,
-                OwedKind::ChordTouch => Owed::ChordTouch,
-                OwedKind::CoincidentRange => Owed::CoincidentRange,
-                OwedKind::ChannelFill => Owed::ChannelFill,
-                OwedKind::ApexCrossing => Owed::ApexCrossing,
-                OwedKind::TraceContraction => Owed::TraceContraction,
-                OwedKind::ProjectFit => Owed::ProjectFit,
-                OwedKind::BoundaryContinuity => Owed::BoundaryContinuity,
-                OwedKind::SurfaceClosure => Owed::SurfaceClosure,
-                OwedKind::ThreeTwoRib => Owed::ThreeTwoRib,
-                OwedKind::GeodesicOffset => Owed::GeodesicOffset,
-                OwedKind::CreaseTrim => Owed::CreaseTrim,
-                OwedKind::TangentContact => Owed::TangentContact,
-                OwedKind::MorphFit => Owed::MorphFit,
-                OwedKind::FootNet => Owed::FootNet,
-                OwedKind::ColumnRise => Owed::ColumnRise,
-                OwedKind::CrestMarch => Owed::CrestMarch,
-                OwedKind::FacesJoint => Owed::FacesJoint,
-                OwedKind::TrimShape => Owed::TrimShape,
-                OwedKind::SpineFrame => Owed::SpineFrame,
-                OwedKind::FootRamp => Owed::FootRamp,
-                OwedKind::RailMeetings => Owed::RailMeetings,
-                OwedKind::RailEnd => Owed::RailEnd,
-            },
-        },
+        BasisKind::Sampled => Basis::Sampled { owed: r.tag()? },
     };
     Ok(Some(Arc::new(Recorded { acc, basis })))
 }

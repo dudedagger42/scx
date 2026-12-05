@@ -264,3 +264,34 @@ fn a_short_budget_leaves_the_ball_undecided_and_a_stop_cancels() {
         CheckError::Cancelled
     );
 }
+
+/// `tube_clearance` asks one ball or tube at its reach whatever its width (the pin's
+/// `vertex_ball_reaches`, as `heal::bad_gaps` probes each growth): a ball at the zone or
+/// under half a side is clear, one wider than the block reaches what the check finds it
+/// reaching; a face is not asked.
+#[test]
+fn one_ball_is_asked_at_any_width() {
+    let ask = |b: &Brep, e: Entity| {
+        let doc = Document::with_resolution(b.resolution());
+        let settings = Settings::new();
+        let mut scratch = Scratch::default();
+        let stop = Stop::new();
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        scx_check::tube_clearance(b, e, &mut cx).unwrap()
+    };
+    let plain = finish(generate(Kind::Block, 0, 1).unwrap().draft);
+    for v in plain.vertices() {
+        assert!(ask(&plain, Entity::Vertex(v.id())).is_clean());
+    }
+    for e in plain.edges() {
+        assert!(ask(&plain, Entity::Edge(e.id())).is_clean());
+    }
+    let f = plain.faces().next().unwrap().id();
+    assert!(ask(&plain, Entity::Face(f)).is_clean());
+    let (b, v) = wide_vertex(Kind::Block, 0.3);
+    assert!(ask(&b, v).is_clean());
+    let (b, v) = wide_vertex(Kind::Block, 2.0);
+    let one = ask(&b, v);
+    assert!(one.undecided.is_empty(), "{one:?}");
+    assert_eq!(tubes(&one), tubes(&found(&b, Scope::Import)));
+}

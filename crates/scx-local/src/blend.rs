@@ -32,7 +32,7 @@
 //! *closed* when no round in it has an end (a ring, a loop of turns). A ring needs no class of
 //! its own (the pin's `RingFilletRemoval`).
 //!
-//! **Three routes, strongest first (research 80 `BL19`).** A face is read:
+//! **Four routes, strongest first (research 80 `BL19`).** A face is read:
 //!
 //! 1. by its *stored definition* ([`Identified::Stored`]): a procedural face carrying a
 //!    [`Definition::Blend`] is a round ([`RoundKind::Blend`]) when its net is certified
@@ -44,19 +44,22 @@
 //!    from the supports (module `certify`) is exactly the face's surface by
 //!    [`Blend::exact`];
 //! 3. by the predicate alone ([`Identified::ByPredicate`]): cones, balls, and rounds whose
-//!    supports `BL4` has no exact class for (a NURBS support, a support split along a side).
+//!    supports `BL4` has no exact class for (a NURBS support, a support split along a side);
+//! 4. a NURBS face, by the pin's sampled test ([`Identified::Sampled`], module `nurbs`; the
+//!    pin's `identify_fillet`, which its offset calls): its boundary iso curves across one
+//!    direction carry tangent edges to its supports, and its ribs at the knots are fillet
+//!    cross sections of one shape. Read at samples, so not proved:
+//!    [`FilletChain::owed`] names the proof.
 //!
-//! Nothing else is a round. A NURBS face that sampling would agree with a round (the pin's
-//! `identify_fillet` fits circles through iso curves and cross sections, a sampled fit with a
-//! `9999` sentinel, `identify_fillet.rs:508`, and no caller in ops or the app) is
-//! [`NotAFillet::Kind`]: a face is read exactly or not at all.
+//! Nothing else is a round.
 //!
 //! **Removal** is [`delete_faces`](crate::delete_faces) (`LO5`) over every face of the chains:
-//! the supports close the gap at their closed-form meet. `LO5` extends only analytic supports,
-//! whose surfaces are unbounded closed forms, so a grown support is exact and no face is grown
-//! without a bound; a gap it does not close (a NURBS or procedural support) comes back with
-//! its own typed cause ([`DeleteUnsupported`](crate::DeleteUnsupported)), never a
-//! grown net. Recertifying a grown procedural support is open (research 80 "BL19 as built").
+//! the supports close the gap where they meet. Analytic supports are unbounded closed forms;
+//! a NURBS support is continued past its domain by its end pieces, exactly and by a bounded
+//! growth (the pin's `grow_face`; `delete` module docs, "Continued neighbours"). A gap it
+//! does not close (a procedural support) comes back with its own typed cause
+//! ([`DeleteUnsupported`](crate::DeleteUnsupported)). Recertifying a grown procedural
+//! support is open (research 80 "BL19 as built").
 //!
 //! The cost of [`identify`] is the tangency proofs: one per rail of each face reached and of
 //! each round met across a transverse edge, and one per transverse edge between two rounds;
@@ -80,10 +83,16 @@ use scx_nurbs::Approach;
 use scx_surface::blend::{Blend, Section, Side, Size, Support};
 use scx_surface::{BlendSurface, Definition, Surface};
 
+use scx_num::cert::Owed;
+use scx_nurbs_surface::NurbsSurface;
+
 use crate::delete::{Deleted, delete_faces};
 use crate::error::{LocalDefect, LocalError, LocalRefusal};
 use crate::motion::TANGENT_ANGLE;
 use crate::replace::absent;
+
+mod nurbs;
+pub(crate) use nurbs::one_turn;
 
 /// What [`identify`] found: a chain, or why the face is not a fillet. Never `None` (R14).
 #[derive(Debug, Clone, PartialEq)]
@@ -101,9 +110,8 @@ pub enum Recognised<T> {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum NotAFillet {
-    /// Its surface is not a cylinder, cone, torus or sphere, nor a stored blend definition
-    /// (planes, NURBS, other procedural faces). A NURBS face that samples agree with a round
-    /// is this: a round is read exactly or not at all.
+    /// Its surface is not a cylinder, cone, torus, sphere or NURBS surface, nor a stored
+    /// blend definition (planes, other procedural faces).
     Kind,
     /// A stored blend definition whose net is not certified within its aim: the face is only
     /// near the round, by a bound that may be infinite.
@@ -155,12 +163,18 @@ pub enum RoundKind {
     /// A face carrying a stored blend definition (any section and size; research 80
     /// `BL19`): [`FilletChain::definitions`] holds it.
     Blend,
+    /// A NURBS face read as a round by the pin's sampled test ([`Identified::Sampled`]).
+    Nurbs,
 }
 
 /// How a face (or, weakest over its faces, a chain) was recognised. Ordered weakest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Identified {
+    /// A NURBS face by the pin's sampled test (the module docs' fourth route): its rails
+    /// and supports read exactly, its ribs at the knots and each at samples
+    /// ([`Owed::FilletRibs`]). No definition.
+    Sampled,
     /// By the module's exact predicates on the body alone: a cone, a ball, or a cylinder or
     /// torus round whose supports `BL4` has no exact class for. No definition.
     ByPredicate,
@@ -220,6 +234,16 @@ impl FilletChain {
     #[must_use]
     pub const fn how(&self) -> Identified {
         self.how
+    }
+
+    /// The proof owed where a face was read at samples ([`Identified::Sampled`]); none for a
+    /// chain read exactly.
+    #[must_use]
+    pub const fn owed(&self) -> Option<Owed> {
+        match self.how {
+            Identified::Sampled => Some(Owed::FilletRibs),
+            _ => None,
+        }
     }
 }
 
@@ -409,21 +433,44 @@ struct Reader<'b, 'c, 'd> {
 impl Reader<'_, '_, '_> {
     /// Whether the faces across `e` are tangent all along it: `Ok(())`, or the reason not.
     fn tangent(&mut self, e: EdgeId) -> Result<Result<(), NotAFillet>, LocalError> {
-        if let Some(t) = self.tangent.get(&e) {
-            return Ok(t.clone());
-        }
-        let t = match tangent_all_along(self.body, e, TANGENT_ANGLE, &mut self.budget, self.cx.stop)
-        {
-            Ok(Tangency::Tangent { .. }) => Ok(()),
-            Ok(Tangency::NotTangent { .. }) => Err(NotAFillet::NotTangent { edge: e }),
-            Ok(_) | Err(BodyqError::Exhausted { .. }) => {
-                Err(NotAFillet::TangencyUndecided { edge: e })
-            }
-            Err(BodyqError::Cancelled) => return Err(LocalError::Stopped),
-            Err(other) => return Err(LocalDefect::Tangency(other).into()),
+        let stop = self.cx.stop;
+        tangent_of(self.body, &mut self.tangent, e, (&mut self.budget, stop))
+    }
+
+    /// A NURBS face read the pin's way (module `nurbs`): a round of [`RoundKind::Nurbs`],
+    /// [`Identified::Sampled`], or [`NotAFillet::NoRails`] where no direction has rails on
+    /// both sides.
+    fn nurbs(&mut self, f: FaceId, s: &NurbsSurface<3>) -> Result<Local, LocalError> {
+        let (body, stop) = (self.body, self.cx.stop);
+        let mut proves = |e: EdgeId, budget: &mut Budget| -> Result<bool, LocalError> {
+            nurbs::tangent(body, e, budget, stop)
         };
-        self.tangent.insert(e, t.clone());
-        Ok(t)
+        let read = nurbs::read(body, f, s, self.zone, &mut proves, (&mut self.budget, stop))?;
+        let Some(round) = read else {
+            return Ok(Local::Not(NotAFillet::NoRails));
+        };
+        let supports = nurbs::supports(body, f, &round.rails);
+        let face = body.face(f).ok_or_else(|| absent(f.into()))?;
+        let mut transverse = Vec::new();
+        for u in face.uses() {
+            let e = u.record().edge;
+            if round.rails.iter().any(|r| r.contains(&e)) {
+                continue;
+            }
+            let edge = body.edge(e).ok_or_else(|| absent(e.into()))?;
+            let others: Vec<FaceId> = edge.fins().map(|x| x.face).filter(|&g| g != f).collect();
+            if let [g] = others[..] {
+                transverse.push((e, g));
+            }
+        }
+        Ok(Local::Round(Box::new(Round {
+            kind: RoundKind::Nurbs,
+            radius: round.radius,
+            supports,
+            transverse,
+            how: Identified::Sampled,
+            definition: None,
+        })))
     }
 
     /// The face read on its own, memoised.
@@ -452,6 +499,7 @@ impl Reader<'_, '_, '_> {
                 Axial::Tube(*t.frame(), t.major().mm()),
             ),
             Surface::Sphere(s) => return self.ball(f, s.radius().mm()),
+            Surface::Nurbs(n) => return self.nurbs(f, n),
             Surface::Procedural(p) => {
                 return Ok(match p.definition() {
                     Definition::Blend(b) => self.stored(f, b),
@@ -695,6 +743,45 @@ impl Reader<'_, '_, '_> {
         }
     }
 }
+/// Whether the faces across `e` are tangent all along it (`Ok(())`, or the reason not),
+/// memoised in `memo`; the proof charges `budget`.
+fn tangent_of(
+    body: &Brep,
+    memo: &mut BTreeMap<EdgeId, Result<(), NotAFillet>>,
+    e: EdgeId,
+    (budget, stop): (&mut Budget, &scx_num::budget::Stop),
+) -> Result<Result<(), NotAFillet>, LocalError> {
+    if let Some(t) = memo.get(&e) {
+        return Ok(t.clone());
+    }
+    // An edge with a NURBS face across it is proved the pin's way, within its 5 degrees
+    // (module `nurbs`): the closed-form proof has no NURBS normal field.
+    let nurbs_side = body.edge(e).is_some_and(|x| {
+        x.fins().any(|f| {
+            body.face(f.face)
+                .is_some_and(|g| matches!(g.surface(), Surface::Nurbs(_)))
+        })
+    });
+    if nurbs_side {
+        let t = if nurbs::tangent(body, e, budget, stop)? {
+            Ok(())
+        } else {
+            Err(NotAFillet::TangencyUndecided { edge: e })
+        };
+        memo.insert(e, t.clone());
+        return Ok(t);
+    }
+    let t = match tangent_all_along(body, e, TANGENT_ANGLE, budget, stop) {
+        Ok(Tangency::Tangent { .. }) => Ok(()),
+        Ok(Tangency::NotTangent { .. }) => Err(NotAFillet::NotTangent { edge: e }),
+        Ok(_) | Err(BodyqError::Exhausted { .. }) => Err(NotAFillet::TangencyUndecided { edge: e }),
+        Err(BodyqError::Cancelled) => return Err(LocalError::Stopped),
+        Err(other) => return Err(LocalDefect::Tangency(other).into()),
+    };
+    memo.insert(e, t.clone());
+    Ok(t)
+}
+
 /// A face carrying the stored blend `b`: a round by its definition, when its net is
 /// certified and its supports are the faces beside it. Its rails are the edges to a face
 /// on a support's surface (its base's, moved by the net's `place`), every other edge is

@@ -22,14 +22,13 @@ use scx_curve::{Curve, Curve2};
 use scx_num::budget::{Budget, Stop};
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::{Frame, Sense};
-use scx_num::units::Resolution;
+use scx_num::units::{Length, Resolution};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::Point3;
 use scx_planar::{Atom, Bbox, CrossError, Place, Region, Segment, Which, crossings, point_on};
 use scx_surface::{OnSurface, Surface, curve_on_surface};
 
 use crate::boolean::{Interference, NoItems};
-use crate::classify::inner_uv_of;
 use crate::contact::On;
 use crate::error::{BooleanError, BooleanRefusal, BooleanUnsupported};
 use crate::faceface::{FaceFace, Section};
@@ -327,6 +326,7 @@ pub(crate) fn imprint_kept(
                 pcurves: [k.pcurve.clone(), None],
                 sampled: None,
                 stated: None,
+                near: Length::ZERO,
             })
             .collect(),
         ..FaceFace::default()
@@ -340,7 +340,7 @@ pub(crate) fn imprint_kept(
             .body
             .face(id)
             .ok_or(BooleanError::Defect(crate::error::BooleanDefect::Draft))?;
-        let uv = inner_uv_of(f.record()).ok_or(BooleanError::Defect(
+        let uv = f.record().inner_uv().ok_or(BooleanError::Defect(
             crate::error::BooleanDefect::Trace {
                 operand: Side::A.operand(),
                 face: id,

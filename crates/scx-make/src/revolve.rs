@@ -22,7 +22,8 @@
 //!   in its `(u, v)` and its pcurves are written out, not fitted. A cubic Bezier segment (row
 //!   `PT1004`, the pin's revolve of a B-spline profile) revolves the same way, the exact
 //!   procedural revolution of the curve, its generator parameter `[0, 1]`; one whose control
-//!   polygon reaches the axis (a pole or a tangent touch) is [`Unsupported::Segment`]. An ellipse that touches
+//!   polygon's inner points reach the axis (a tangent touch) is [`Unsupported::Segment`]; an
+//!   end on the axis is a pole, as an ellipse arc's is. An ellipse that touches
 //!   the axis inside itself, or leaves it tangent at an end, is
 //!   [`Unsupported::EllipseTouch`].
 //! - **Poles.** A profile vertex on the axis is one vertex of the body: each face round it
@@ -132,7 +133,7 @@ pub struct RevolveSheetFaces {
 /// - [`Refusal::CrossesAxis`] when the region reaches more than the resolution across the
 ///   axis, at the first segment that does.
 /// - [`Unsupported::Segment`] for a segment kind other than a line, an arc, a circle, an
-///   ellipse arc or a cubic whose control points are all off the axis, [`Unsupported::EllipseTouch`] for an ellipse, or an arc whose circle
+///   ellipse arc or a cubic whose inner control points are off the axis, [`Unsupported::EllipseTouch`] for an ellipse, or an arc whose circle
 ///   crosses the axis outside it, that touches the axis, and [`Unsupported::SpindleTorus`]
 ///   for a whole circle that crosses it.
 /// - A [`Defect`] when the body does not finish, or [`MakeError::Full`].
@@ -968,9 +969,11 @@ fn pieces_of(
         }
         Segment::Cubic { start, c1, c2, end } => {
             let pts = [rh(start), rh(c1), rh(c2), rh(end)];
-            // A control point on the axis leaves a pole or a tangent touch this does not
-            // build; the hull off the axis keeps the whole curve off it.
-            if pts.iter().any(|q| q.r == 0.0) {
+            // An end on the axis is a pole the curve crosses the axis at: its tangent there
+            // runs to the next control point, off the axis. An inner control point on the
+            // axis leaves a tangent touch this does not build; the inner points off the
+            // axis keep the curve off it between its ends.
+            if pts[1].r == 0.0 || pts[2].r == 0.0 {
                 return Err(MakeError::Unsupported(Unsupported::Segment(at)));
             }
             out.push(Piece {

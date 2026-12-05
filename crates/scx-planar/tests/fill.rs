@@ -604,3 +604,163 @@ fn a_concave_faces_fit_keeps_the_margin_the_fill_gives() {
         .unwrap();
     }
 }
+
+// --- blended toes on sides at two levels (#23749, T142; the pin's `close_beside`, `two_level_*`) ---
+
+fn deg_tan(deg: f64) -> f64 {
+    deg.to_radians().tan()
+}
+
+fn loop_segs(f: &scx_planar::fill::Filled) -> &[scx_planar::Segment] {
+    f.region.outer().segments()
+}
+
+fn has_corner(f: &scx_planar::fill::Filled, at: Point2) -> bool {
+    loop_segs(f).iter().any(|s| s.start().distance(at) < 1e-9)
+}
+
+fn arc_radii(f: &scx_planar::fill::Filled) -> Vec<f64> {
+    loop_segs(f)
+        .iter()
+        .filter_map(|s| match s {
+            scx_planar::Segment::Arc { centre, start, .. } => Some(centre.distance(*start)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Arcs that meet each other share their tangent there: the face is smooth.
+fn smooth_arcs(f: &scx_planar::fill::Filled) {
+    let segs = loop_segs(f);
+    for (s, t) in segs.iter().zip(segs.iter().cycle().skip(1)) {
+        if let (scx_planar::Segment::Arc { .. }, scx_planar::Segment::Arc { .. }) = (s, t) {
+            let (d1, d2) = (s.derivative_at(1.0), t.derivative_at(0.0));
+            let (d1, d2) = (d1 * (1.0 / d1.length()), d2 * (1.0 / d2.length()));
+            assert!(s.end().distance(t.start()) < 1e-9);
+            assert!(
+                (d1.x * d2.y - d1.y * d2.x).abs() < 1e-9 && d1.x * d2.x + d1.y * d2.y > 0.0,
+                "a kink where arcs meet"
+            );
+        }
+    }
+}
+
+/// T142 (brett19's point 3 on #18947): blended toes on plates not level, the right one 2 lower,
+/// and on the root side of plates of unequal thickness (10 and 8, faces flush). Each blend runs
+/// out the overlap along its own plate's surface and meets the crest's arc smoothly.
+#[test]
+fn blended_toes_on_sides_at_two_levels_are_tangent_to_each_side() {
+    let g = 1.0;
+    let (h, o) = (1.5, 2.0);
+    let (l0, lb) = (p(-(g / 2.0 + 8.0 * deg_tan(30.0)), 0.0), p(-g / 2.0, -8.0));
+    let (r0, rb) = (p(g / 2.0 + 8.0 * deg_tan(30.0), -2.0), p(g / 2.0, -10.0));
+    let ch = Channel {
+        left: vec![line(l0, lb)],
+        right: vec![line(r0, rb)],
+        depth_normal: Some(Vec2::new(0.0, 1.0)),
+    };
+    let f = fill(
+        &ch,
+        &opts(
+            Contour::ConvexBlended {
+                height: h,
+                overlap: o,
+            },
+            None,
+            None,
+        ),
+        res(),
+    )
+    .unwrap();
+    // the run-outs end on each plate's surface, o past its toe
+    assert!(has_corner(&f, p(l0.x - o, 0.0)) || has_corner(&f, p(r0.x + o, -2.0)));
+    let pts: Vec<Point2> = loop_segs(&f)
+        .iter()
+        .flat_map(|s| (0..=4096).map(move |i| s.point_at(f64::from(i) / 4096.0)))
+        .collect();
+    let (lo_x, hi_x) = pts
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(a, b), q| (a.min(q.x), b.max(q.x)));
+    near(lo_x, l0.x - o, 1e-9);
+    near(hi_x, r0.x + o, 1e-9);
+    // nothing of the face dips below either plate's surface beside the groove
+    assert!(pts.iter().filter(|q| q.x < l0.x).all(|q| q.y >= -1e-9));
+    assert!(
+        pts.iter()
+            .filter(|q| q.x > r0.x)
+            .all(|q| q.y >= -2.0 - 1e-9)
+    );
+    // the crest: h off the chord
+    let chord = r0 - l0;
+    let up = Vec2::new(-chord.y, chord.x) * (1.0 / chord.length());
+    let top = pts
+        .iter()
+        .map(|q| (*q - l0).dot(up))
+        .fold(f64::MIN, f64::max);
+    assert!(top <= h + 1e-9 && top > h - 1e-6, "crest {top}");
+    smooth_arcs(&f);
+    assert_eq!(arc_radii(&f).len(), 3);
+
+    // the root side of plates of unequal thickness: the second face blended, 1 high, 1 past each
+    // root toe along that plate's underside
+    let (l0, lb) = (
+        p(-(g / 2.0 + 10.0 * deg_tan(30.0)), 0.0),
+        p(-g / 2.0, -10.0),
+    );
+    let (r0, rb) = (p(g / 2.0 + 8.0 * deg_tan(30.0), 0.0), p(g / 2.0, -8.0));
+    let ch = Channel {
+        left: vec![line(l0, lb)],
+        right: vec![line(r0, rb)],
+        depth_normal: Some(Vec2::new(0.0, 1.0)),
+    };
+    let f = fill(
+        &ch,
+        &opts(
+            Contour::Flat,
+            Some(Contour::ConvexBlended {
+                height: 1.0,
+                overlap: 1.0,
+            }),
+            None,
+        ),
+        res(),
+    )
+    .unwrap();
+    assert!(has_corner(&f, p(rb.x + 1.0, -8.0)) || has_corner(&f, p(lb.x - 1.0, -10.0)));
+    smooth_arcs(&f);
+}
+
+/// Review on #23749: toes 2000 apart, the right one 2 lower, a crest asked 1e-4 high with blends
+/// 1 out. Too shallow for an arc, but the fit that would be offered (about 5e-4) gives one blend
+/// no circle: refused as blended toes the sides cannot take, with no fit, rather than with a fit
+/// that does not build.
+#[test]
+fn a_two_level_fit_the_blends_cannot_take_is_not_offered() {
+    let ch = Channel {
+        left: vec![line(p(-1000.0, 0.0), p(-999.0, -6.0))],
+        right: vec![line(p(1000.0, -2.0), p(999.0, -8.0))],
+        depth_normal: Some(Vec2::new(0.0, 1.0)),
+    };
+    let e = fill(
+        &ch,
+        &opts(
+            Contour::ConvexBlended {
+                height: 1e-4,
+                overlap: 1.0,
+            },
+            None,
+            None,
+        ),
+        res(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        e,
+        FillError::Refused {
+            why: FillFailure::BlendedToesOffChord {
+                side: FillSide::Face
+            },
+            fit: None
+        }
+    );
+}

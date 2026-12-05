@@ -40,7 +40,7 @@ use scx_num::budget::{Budget, Stop};
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::Resolution;
-use scx_num::vector2d::Point2;
+use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::{Loop, Region, RegionBooleanError, RegionOp, Segment, boolean};
 use scx_surface::{CREASE, Cone, Plane, Surface, plane_bound};
@@ -576,7 +576,11 @@ fn region(loops: Vec<Vec<Segment>>, by: (f64, f64), res: Resolution) -> Option<R
     } else {
         loops
             .into_iter()
-            .map(|l| l.iter().map(|s| shifted(s, by)).collect())
+            .map(|l| {
+                l.iter()
+                    .map(|s| s.translated(Vec2::new(by.0, by.1)))
+                    .collect()
+            })
             .collect()
     };
     let size =
@@ -590,26 +594,6 @@ fn region(loops: Vec<Vec<Segment>>, by: (f64, f64), res: Resolution) -> Option<R
         .map(|(i, _)| i)?;
     let outer = moved.swap_remove(at);
     Region::new(outer, moved, res).ok()
-}
-
-/// `s` moved by `(dx, dy)`.
-fn shifted(s: &Segment, (dx, dy): (f64, f64)) -> Segment {
-    let m = |p: Point2| Point2::new(p.x + dx, p.y + dy);
-    match *s {
-        Segment::Line { start, end } => Segment::line(m(start), m(end)),
-        Segment::Arc {
-            centre,
-            start,
-            end,
-            sense,
-        } => Segment::arc(m(centre), m(start), m(end), sense),
-        Segment::Circle {
-            centre,
-            radius,
-            sense,
-        } => Segment::circle(m(centre), radius, sense),
-        _ => *s,
-    }
 }
 
 /// `p` in the plane `frame`: its coordinates and its height above.

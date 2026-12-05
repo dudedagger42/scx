@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use scx_algo::box_tree::BoxTree;
 use scx_num::budget::{Budget, Exhausted, Stop};
+use scx_num::cert::{Basis, Owed};
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::frame::Sense;
@@ -34,6 +35,7 @@ use scx_num::hash::FixedState;
 use scx_num::units::Resolution;
 use scx_num::vector2d::Point2;
 
+use crate::profiles::{Origin, at, chords, exact_loop_on};
 use crate::{CrossError, Curve2 as Conic, Place, PlanarError, Region, Segment, Which, crossings};
 
 /// Both operands, in order.
@@ -102,7 +104,15 @@ pub struct RegionPiece {
     /// For each operand (`[a, b]`), the indices of its regions on the left of some piece of
     /// this region's boundary: those it lies in, or is bounded by.
     pub left: [Vec<usize>; 2],
+    /// `None` where the region is exact; [`CHORDED`] where an ellipse arc or a cubic of an
+    /// operand was cut as chords and put back exact.
+    pub basis: Option<Basis>,
 }
+
+/// The basis of a result whose operands had an ellipse arc or a cubic ([`boolean_chorded`]).
+pub const CHORDED: Basis = Basis::Sampled {
+    owed: Owed::ChordArrangement,
+};
 
 /// The Boolean `op` of the regions `a` and `b`, as regions.
 ///
@@ -118,7 +128,8 @@ pub struct RegionPiece {
 /// - [`RegionBooleanError::Exhausted`] and [`RegionBooleanError::Stopped`] from the
 ///   budget and the stop.
 /// - [`RegionBooleanError::Defect`] where the kept pieces do not close.
-/// - [`RegionBooleanError::GeneralCurve`] where an operand has an ellipse arc or a cubic.
+/// - [`RegionBooleanError::GeneralCurve`] where an operand has an ellipse arc or a cubic
+///   ([`boolean_chorded`] takes them).
 pub fn boolean(
     a: &[&Region],
     b: &[&Region],
@@ -127,17 +138,74 @@ pub fn boolean(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Vec<RegionPiece>, RegionBooleanError> {
+    arrange_boolean(a, b, op, res, budget, stop, false)
+}
+
+/// [`boolean`] for operands that may have ellipse arcs and cubics.
+///
+/// Each such curve is cut as chords (24 to a cubic, 96 to an ellipse's turn, as the pin's
+/// `find_profiles` and `ellipse_polyline` draw them), the arrangement runs on the chords, and
+/// each stretch of a result's loop that lies on chords of one curve is put back as the exact
+/// curve between where it meets its neighbours (Newton on the exact curves). The regions are
+/// then exact curves checked by [`Region::new`], but the chords decided which crossings there
+/// are: a crossing between two samples of a curve is not seen. Such a result's
+/// [`RegionPiece::basis`] is [`CHORDED`], owing [`Owed::ChordArrangement`]; operands with
+/// only lines and arcs give the exact answer of [`boolean`], basis `None`.
+///
+/// # Errors
+///
+/// As [`boolean`] but for `GeneralCurve`; [`RegionBooleanError::Undecided`] also where a
+/// chorded operand is no region.
+pub fn boolean_chorded(
+    a: &[&Region],
+    b: &[&Region],
+    op: RegionOp,
+    res: Resolution,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Vec<RegionPiece>, RegionBooleanError> {
+    arrange_boolean(a, b, op, res, budget, stop, true)
+}
+
+fn arrange_boolean(
+    a: &[&Region],
+    b: &[&Region],
+    op: RegionOp,
+    res: Resolution,
+    budget: &mut Budget,
+    stop: &Stop,
+    chord: bool,
+) -> Result<Vec<RegionPiece>, RegionBooleanError> {
     let general = a.iter().chain(b).any(|r| {
         core::iter::once(r.outer())
             .chain(r.holes())
             .any(|l| l.segments().iter().any(Segment::is_general))
     });
-    if general {
+    if general && !chord {
         return Err(RegionBooleanError::GeneralCurve);
     }
-    let sides = Pair {
-        a: a.to_vec(),
-        b: b.to_vec(),
+    let mut origins: Vec<Origin> = Vec::new();
+    let chorded: Option<[Vec<Region>; 2]> = if general {
+        let mut piece = 0;
+        let mut one = |rs: &[&Region]| -> Result<Vec<Region>, RegionBooleanError> {
+            rs.iter()
+                .map(|r| chorded_region(r, res, &mut piece, &mut origins))
+                .collect()
+        };
+        let (ca, cb) = (one(a)?, one(b)?);
+        Some([ca, cb])
+    } else {
+        None
+    };
+    let sides = match &chorded {
+        Some([ca, cb]) => Pair {
+            a: ca.iter().collect(),
+            b: cb.iter().collect(),
+        },
+        None => Pair {
+            a: a.to_vec(),
+            b: b.to_vec(),
+        },
     };
     let atoms = atoms(&sides);
     let cuts = cut(&atoms, res, Touches::Crossings, &|_, _| None, budget, stop)?;
@@ -153,7 +221,13 @@ pub fn boolean(
             Unplaced::Refuse,
             Touches::Crossings,
             res,
-            &|segs, _| segs.to_vec(),
+            &|segs, _| {
+                if origins.is_empty() {
+                    segs.to_vec()
+                } else {
+                    exact_loop_on(segs, &origins, res.zone().mm())
+                }
+            },
         )
         .map_err(|e| match e {
             RegionBooleanError::Pinched => RegionBooleanError::Undecided,
@@ -163,12 +237,51 @@ pub fn boolean(
         .map(|b| RegionPiece {
             region: b.region,
             left: [b.faces.a, b.faces.b],
+            basis: general.then_some(CHORDED),
         })
         .collect(),
     )
 }
 
-/// Whether `a` and `b` share area: their [`boolean`] intersection at `res` is not empty.
+/// `r` with each ellipse arc and cubic drawn as chords, each chord recorded in `origins`
+/// under the piece number of its curve (`piece` counts curves over both operands).
+fn chorded_region(
+    r: &Region,
+    res: Resolution,
+    piece: &mut usize,
+    origins: &mut Vec<Origin>,
+) -> Result<Region, RegionBooleanError> {
+    let mut flat = |segs: &[Segment]| -> Vec<Segment> {
+        let mut out = Vec::with_capacity(segs.len());
+        for seg in segs {
+            if seg.is_general() {
+                let n = chords(seg);
+                let mut from = seg.start();
+                for i in 1..=n {
+                    let s1 = i as f64 / n as f64;
+                    let to = at(seg, s1);
+                    out.push(Segment::line(from, to));
+                    origins.push(Origin::Chord {
+                        piece: *piece,
+                        seg: *seg,
+                        s0: (i - 1) as f64 / n as f64,
+                        s1,
+                    });
+                    from = to;
+                }
+                *piece += 1;
+            } else {
+                out.push(*seg);
+            }
+        }
+        out
+    };
+    let outer = flat(r.outer().segments());
+    let holes = r.holes().iter().map(|h| flat(h.segments())).collect();
+    Region::new(outer, holes, res).map_err(|_| RegionBooleanError::Undecided)
+}
+
+/// Whether `a` and `b` share area: their [`boolean_chorded`] intersection at `res` is not empty.
 /// Regions that only touch, along a stretch of boundary or at a point, share none. The
 /// pin's `regions_overlap` (LP3-C), which walked chords of the boundaries against a band
 /// of `eps`, answered here by the certified arrangement: no band, and no undecided answer
@@ -176,9 +289,10 @@ pub fn boolean(
 ///
 /// # Errors
 ///
-/// As [`boolean`]: [`RegionBooleanError::GeneralCurve`] for an ellipse arc or a cubic in
-/// either, [`RegionBooleanError::Undecided`] where a meet is not settled within `res`, and
-/// the budget's and the stop's.
+/// As [`boolean`]: [`RegionBooleanError::Undecided`] where a meet is not settled within
+/// `res`, and the budget's and the stop's. With an ellipse arc or a cubic in either the
+/// answer is read off chords of it ([`CHORDED`], owing [`Owed::ChordArrangement`]), which
+/// this `bool` does not report: a caller that needs the basis calls [`boolean_chorded`].
 pub fn regions_overlap(
     a: &Region,
     b: &Region,
@@ -186,7 +300,7 @@ pub fn regions_overlap(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<bool, RegionBooleanError> {
-    boolean(&[a], &[b], RegionOp::Intersect, res, budget, stop).map(|v| !v.is_empty())
+    boolean_chorded(&[a], &[b], RegionOp::Intersect, res, budget, stop).map(|v| !v.is_empty())
 }
 
 impl Atom {
@@ -1648,4 +1762,103 @@ pub(crate) fn regions(
         });
     }
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------
+// Directed loops.
+
+/// For each loop of a region (the outer first, then the holes) and each of its segments,
+/// the tags of the pieces it lies on.
+pub(crate) type LoopTags = Vec<Vec<Vec<usize>>>;
+
+/// The regions that directed pieces bound, each piece with its material on its left (an
+/// offset's moved loops at an event, [`Offset::past`](crate::Offset::past)): the pieces are
+/// cut where they meet, a stretch two pieces run along in opposite directions has material
+/// on neither side and is dropped, and the rest is traced into regions as [`boolean`]
+/// traces its answer, touches within the resolution decided ([`Touches::Decided`]). With
+/// each region, for each of its loops (the outer first, then the holes in the region's
+/// order) and each loop's segment, the tags of the pieces it lies on, least first.
+pub(crate) fn directed_regions(
+    tagged: &[(Segment, usize)],
+    res: Resolution,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Vec<(Region, LoopTags)>, RegionBooleanError> {
+    let zone = res.zone().mm();
+    let atoms: Vec<Atom> = tagged
+        .iter()
+        .flat_map(|&(s, tag)| Atom::split(s, Which::A, tag))
+        .collect();
+    let cuts = cut(&atoms, res, Touches::Decided, &|_, _| None, budget, stop)?;
+    // No operand region to test a point against: every piece is a member of its own group.
+    let arrangement = arrange(&atoms, &cuts, &Pair::<Vec<&Region>>::default(), res)?;
+    let kept = select(&arrangement, RegionOp::Union);
+    let loops = trace(&kept, Touches::Decided, &|_, _| None)?;
+    let built = regions(
+        &loops,
+        &single_exits(&kept),
+        Unplaced::Refuse,
+        Touches::Decided,
+        res,
+        &|segs, _| segs.to_vec(),
+    )?;
+    let mids: Vec<(Point2, &[usize])> = kept
+        .iter()
+        .map(|k| (mid(k.geo, k.from.at, k.to.at), k.faces.a.as_slice()))
+        .collect();
+    Ok(built
+        .into_iter()
+        .map(|b| {
+            let tags = core::iter::once(b.region.outer())
+                .chain(b.region.holes())
+                .map(|l| {
+                    l.segments()
+                        .iter()
+                        .map(|s| {
+                            let mut t: Vec<usize> = mids
+                                .iter()
+                                .filter(|(m, _)| holds(s, *m, zone))
+                                .flat_map(|(_, f)| f.iter().copied())
+                                .collect();
+                            t.sort_unstable();
+                            t.dedup();
+                            t
+                        })
+                        .collect()
+                })
+                .collect();
+            (b.region, tags)
+        })
+        .collect())
+}
+
+/// Whether `p` lies on `seg` within `zone`, between its ends.
+fn holds(seg: &Segment, p: Point2, zone: f64) -> bool {
+    match *seg {
+        Segment::Line { start, end } => {
+            let t = place_along(Geo::Line, start, end, p);
+            let foot = Point2::new(
+                start.x + t * (end.x - start.x),
+                start.y + t * (end.y - start.y),
+            );
+            (0.0..=1.0).contains(&t) && dist(foot, p) <= zone
+        }
+        Segment::Arc {
+            centre,
+            start,
+            end,
+            sense,
+        } => {
+            let r = 0.5 * (dist(centre, start) + dist(centre, end));
+            let geo = Geo::Arc {
+                c: centre,
+                r,
+                ccw: sense == Sense::Forward,
+            };
+            (dist(centre, p) - r).abs() <= zone
+                && place_along(geo, start, end, p) <= place_along(geo, start, end, end)
+        }
+        Segment::Circle { centre, radius, .. } => (dist(centre, p) - radius).abs() <= zone,
+        Segment::Ellipse { .. } | Segment::Cubic { .. } => false,
+    }
 }

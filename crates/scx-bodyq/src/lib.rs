@@ -52,7 +52,8 @@
 //! **Combs, curvature, seams and chains** (research 74 §52). [`edge_comb`] and [`iso_comb`] give
 //! the curvature vectors a comb is drawn from, [`principal_curvatures`] a face's at a point,
 //! [`sheet_seams`] where separate sheets meet and the order of contact proved along each seam,
-//! and [`tangent_face_chain_ordered`] the faces joined across smooth edges.
+//! [`tangent_face_chain_ordered`] the faces joined across smooth edges, and
+//! [`tangent_edge_chain`] and [`curve_chain`] the edges a pick runs on into.
 //!
 //! **Picking and stored references** (research 74 §44). [`pick_at`] returns every face, edge
 //! or vertex within an aperture of each point, sorted by (distance, id); [`still_names`] says
@@ -106,7 +107,9 @@ mod continuity;
 mod convex_along;
 mod curvature;
 mod cylinder_wall;
+mod edge_chain;
 mod edge_contacts;
+mod edge_end;
 mod error;
 mod face_chain;
 mod face_pair;
@@ -114,11 +117,14 @@ mod face_surface;
 mod flush;
 mod geom;
 mod joint;
+mod measure;
 mod mid_joint;
 mod mid_sheet;
 mod near;
+mod net_use;
 mod on;
 mod one_surface;
+mod outline_cuts;
 mod pick;
 mod pick_at;
 mod project;
@@ -128,6 +134,7 @@ mod reads;
 mod recognize;
 mod rise;
 mod round_face;
+mod round_joint;
 mod sheet_seam;
 mod shell_side;
 mod side;
@@ -137,6 +144,7 @@ mod straight;
 mod tangent;
 mod thin;
 mod tight;
+mod tube;
 
 pub use betti::{Betti, betti};
 pub use cap::{
@@ -151,16 +159,22 @@ pub use contact::{
 pub use continuity::{Continuity, ContinuityTolerances, Limit, Measured, Order, continuity};
 pub use convex_along::{ConvexAlong, convex_along};
 pub use curvature::{Principal, principal_curvatures};
-pub use cylinder_wall::{WallFrame, Wrap, wall_frame};
-pub use edge_contacts::{
-    EdgeOnFace, FacePlane, FlushEdges, SideEdge, edges_on_faces, flush_edges, side_edges,
+pub use cylinder_wall::{
+    WallFrame, Wave, Wrap, angle_about, circle_round_axis, ellipse_on_wall, height_along,
+    line_along_axis, wall_frame,
 };
+pub use edge_chain::{EdgeChain, curve_chain, tangent_edge_chain};
+pub use edge_contacts::{
+    EdgeOnFace, FacePlane, FlushEdges, OpenStretch, SideEdge, edges_on_faces, flush_edges,
+    open_stretches, side_edges,
+};
+pub use edge_end::{EdgeEnd, MAX_PICK_TOLERANCE, edge_end};
 pub use error::{BodyqDefect, BodyqError, BodyqRefusal, BodyqUnsupported};
 pub use face_chain::{Doubt, FaceChain, Undecided, tangent_face_chain_ordered};
 pub use face_pair::{
-    Apart, CylinderFace, Directions, Facing, FacingCylinders, FacingPlanes, OutwardPlane,
-    axial_range_in, cylinder_face, facing_cylinders, facing_planes, material_toward_axis,
-    outward_plane, round_directions,
+    Apart, CylinderFace, Directions, DraftedPlanes, Facing, FacingCylinders, FacingPlanes,
+    OutwardPlane, axial_range_in, cylinder_face, drafted_planes, facing_cylinders, facing_planes,
+    material_toward_axis, outward_plane, round_directions,
 };
 pub use face_surface::{Closest, FaceSurface, face_surface};
 pub use flush::{Chart, Flush, FlushContact, FlushDoubt, Unsettled, flush_contact};
@@ -168,11 +182,18 @@ pub use joint::{
     Convexity, FrameMoved, Leaving, Missing, Turn, convex_at, convex_mid, frame_moved, joint_turn,
     leaving, pose_moved, turn_at,
 };
+pub use measure::{
+    AxisSpan, ClassifiedPoint, EDGE_POINTS_MAX, MaterialSides, NormalFace, SQUARE_TILT,
+    SquareFaceLevel, classify_with_normals, coaxial_overlap, distance_across_surface, edge_points,
+    face_normal_at, face_plane_normal, face_square_level, levels_along, material_sides_at,
+};
 pub use mid_joint::{Line3, Meeting, Moved, move_edge_onto_line, planes_meeting};
 pub use mid_sheet::{Holds, Wall, from_frame, in_frame, onto_plane, polygon_area, wall_holds};
 pub use one_surface::{
-    NotCrossed, NotOneSurface, OneSurface, Stopped, face_covers, faces_on_one_surface,
+    NotCrossed, NotOneSurface, OneSurface, Stopped, face_covers, face_covers_grown,
+    faces_on_one_surface,
 };
+pub use outline_cuts::outline_cuts;
 pub use pick::{RayPicked, pick};
 pub use pick_at::{Picked, pick_at};
 pub use project::{OnFace, STEPS, project_curve_onto_body};
@@ -195,6 +216,11 @@ pub use round_face::{
     SeatFrame, beside_clear, extent, extent_in, far_end, grow_block, into_seat, past_end,
     stands_over, whole_band,
 };
+pub use round_joint::{
+    CircleJoints, Conic2, Coverage, Ellipse3, JointBands, JointCircle, PlaneCylinder,
+    along_axis_to_plane, area_left, band_coverage, circle_joint_bands, circle_off_plane,
+    circle_on_plane, ellipse_in_frame, join_on_circles, onto_cylinder, plane_meets_cylinder,
+};
 pub use sheet_seam::{SheetMeet, SheetSeam, SheetSeams, sheet_seams};
 pub use shell_side::{ShellSide, shell_box, shell_side};
 pub use side::{Along, Sides, side_at_touch, sides_along};
@@ -207,6 +233,7 @@ pub use straight::{
 pub use tangent::{Tangency, tangent_all_along};
 pub use thin::{Across, Cut, ThinError, ThinPlace, Under, thin_places};
 pub use tight::{tight_body_box, tight_box, tight_box_charged};
+pub use tube::{MAX_TUBE_HALVINGS, MAX_TUBE_PIECES, TubeRegularity, tube_regularity};
 
 #[cfg(test)]
 mod tests;

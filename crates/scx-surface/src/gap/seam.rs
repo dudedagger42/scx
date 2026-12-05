@@ -208,6 +208,9 @@ struct Apex {
     /// The side is at the domain's upper end of `across`.
     at_max: bool,
     point: [f64; 3],
+    /// The net proves fact 3's normal line has a limit all along the side
+    /// ([`apex_regular`]); where not, a seam reaching the side is [`Short::DegenerateApex`].
+    regular: bool,
 }
 
 /// The sides of `n` collapsed to a point (the pin's `NetSurface::collapsed_sides`).
@@ -249,15 +252,62 @@ fn apexes(n: &NurbsSurface<3>) -> Vec<Apex> {
                 continue;
             };
             if (1..others).all(|k| at(k) == Some(&first)) {
+                let next = if at_max {
+                    row.checked_sub(1)
+                } else {
+                    Some(row + 1)
+                };
+                let beside = next.filter(|&r| r < count).map(|r| {
+                    (0..others)
+                        .filter_map(|k| {
+                            if across == 0 {
+                                net.get(r, k)
+                            } else {
+                                net.get(k, r)
+                            }
+                        })
+                        .copied()
+                        .collect::<Vec<_>>()
+                });
+                let positive = n
+                    .weights()
+                    .is_none_or(|w| w.points().iter().all(|&x| x > 0.0));
                 out.push(Apex {
                     across,
                     at_max,
                     point: first,
+                    regular: positive
+                        && beside.is_some_and(|q| q.len() == others && apex_regular(first, &q)),
                 });
             }
         }
     }
     out
+}
+
+/// Whether the net proves fact 3 holds all along a side collapsed to `a`, from the row of
+/// control points `q` beside it (weights positive). At the side, `S_t = f (C − A)` with `f >
+/// 0` and `C` the rational curve of `q`, so `C − A` lies in the cone of the `q_k − A`; and
+/// `M = S_st × S_t = f² C' × (C − A)`, `C'` in the cone of the consecutive differences `q_{k+1}
+/// − q_k` (a rational B-spline's derivative is a nonnegative combination of them). The side
+/// is regular where every `(q_{k+1} − q_k) × (q_j − A)` has a positive dot product with
+/// their sum, so `M` is not zero there; that also keeps `S_t` from vanishing. Outward
+/// rounded.
+fn apex_regular(a: [f64; 3], q: &[[f64; 3]]) -> bool {
+    let a = vec(a.map(lift));
+    let q: Vec<V> = q.iter().map(|x| vec(x.map(lift))).collect();
+    let mut terms = Vec::with_capacity(q.len() * q.len());
+    for (x, y) in q.iter().zip(q.iter().skip(1)) {
+        for z in &q {
+            terms.push((*y - *x).cross(*z - a));
+        }
+    }
+    let Some(&first) = terms.first() else {
+        return false;
+    };
+    let sum = terms.iter().skip(1).fold(first, |acc, &t| acc + t);
+    let dir = sum.map(|x| lift(x.mid()));
+    finite(sum) && terms.iter().all(|t| t.dot(dir).lo > 0.0)
 }
 
 /// One side prepared: its surface, domain and collapsed sides.
@@ -561,15 +611,31 @@ struct Cone {
 }
 
 /// The cones of `side` over the feet of a correspondence sweeping `w` with gap at most
-/// `gap` (facts 1 and 2), else near a collapsed side (fact 3); `c` encloses the curve's
-/// points. `None` where neither closes.
-fn cones(side: &Side, w: Box2, gap: f64, c: V) -> Option<Vec<Cone>> {
+/// `gap` (facts 1 and 2), else near a collapsed side (fact 3), each cut to within `aim`
+/// where that converges; `c` encloses the curve's points. `None` where neither closes.
+///
+/// # Errors
+///
+/// [`Short::DegenerateApex`] where the correspondence reaches a collapsed side the net does
+/// not prove regular; the budget and stop of fact 3's cuts.
+fn cones(
+    side: &Side,
+    w: Box2,
+    gap: f64,
+    c: V,
+    aim: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Vec<Cone>>, Short> {
     if let Some(regular) = regular_cones(side, w, gap, c) {
-        return Some(regular);
+        return Ok(Some(regular));
     }
-    side.apexes
-        .iter()
-        .find_map(|&apex| apex_cones(side, apex, w, gap, c))
+    for &apex in &side.apexes {
+        if let Some(found) = apex_cones(side, apex, w, gap, c, aim, budget, stop)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
 }
 
 /// [`cones`] by facts 1 and 2 alone.
@@ -607,8 +673,9 @@ fn regular_cones(side: &Side, w: Box2, gap: f64, c: V) -> Option<Vec<Cone>> {
 }
 
 /// The cones over the feet near a side collapsed to the point `apex.point` (fact 3), for a
-/// correspondence sweeping `w` with gap at most `gap` and curve points in `c`; `None` where
-/// they are not proved.
+/// correspondence sweeping `w` with gap at most `gap` and curve points in `c`, each part cut
+/// until its cone is within half of `aim` where the cuts converge (`Ok(None)` where they are
+/// not proved).
 ///
 /// Write `s` for the parameter along the side and `t` across it, `t_e` its value there.
 /// `S(s, t_e) = A`, so `S_s(s, t_e) = 0` and `S_s(s, t) = (t − t_e) Ā`, `Ā` a mean of
@@ -624,13 +691,90 @@ fn regular_cones(side: &Side, w: Box2, gap: f64, c: V) -> Option<Vec<Cone>> {
 /// of the side, the largest over the parts. Where that is under `η` (and the correspondence
 /// is in the strip) the feet are inside it; the strip is regrown to twice that otherwise, at
 /// most [`FOOT_GROWTHS`] strips.
-fn apex_cones(side: &Side, apex: Apex, w: Box2, gap: f64, c: V) -> Option<Vec<Cone>> {
+///
+/// The cuts: the side starts in [`APEX_PARTS`] parts and at its lines across which the
+/// surface is not C1. A part whose cone is wider than half of `aim` (the two sides share
+/// it) is halved, one budget unit each, while its last halving at least halved its excess
+/// over that: the hull's error is first order in the part's width plus a floor from the
+/// strip's depth, and halving the width halves the excess exactly while the floor is
+/// under the target, so the cuts stop where they no longer converge to it (the floor
+/// above it) and otherwise reach it in a halving per halving of the excess.
+///
+/// # Errors
+///
+/// [`Short::DegenerateApex`] where the correspondence reaches a side the net does not prove
+/// regular ([`apex_regular`]); [`Short::Exhausted`] and [`Short::Stopped`] in the cuts.
+#[allow(clippy::too_many_arguments)]
+fn apex_cones(
+    side: &Side,
+    apex: Apex,
+    w: Box2,
+    gap: f64,
+    c: V,
+    aim: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Vec<Cone>>, Short> {
+    let Some(strip) = apex_strip(side, apex, w, gap, c)? else {
+        return Ok(None);
+    };
+    let target = round_down(0.5 * aim);
+    let mut out = Vec::with_capacity(strip.parts.len());
+    // each part with the excess its parent had over the target (none for a first part)
+    let mut todo: Vec<(Ivl, f64)> = strip
+        .parts
+        .iter()
+        .rev()
+        .map(|&p| (p, f64::INFINITY))
+        .collect();
+    while let Some((ps, parent)) = todo.pop() {
+        let Some(cone) = apex_cone(side, &strip, ps) else {
+            return Ok(None);
+        };
+        let excess = cone.delta - target;
+        let m = ps.lo + (ps.hi - ps.lo) / 2.0;
+        if excess > 0.0 && excess <= 0.5 * parent && m > ps.lo && m < ps.hi {
+            stop.check().map_err(|_| Short::Stopped)?;
+            budget.charge(1).map_err(Short::Exhausted)?;
+            todo.push((Ivl::new(m, ps.hi), excess));
+            todo.push((Ivl::new(ps.lo, m), excess));
+        } else {
+            out.push(cone);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Fact 3's strip near a collapsed side: the side's parts and the strip that holds the feet.
+struct ApexStrip {
+    parts: Vec<Ivl>,
+    along: usize,
+    across: usize,
+    /// The feet's strip across the side.
+    feet: Ivl,
+}
+
+/// The strip of [`apex_cones`]: `Ok(None)` where the feet are not proved inside one.
+///
+/// # Errors
+///
+/// [`Short::DegenerateApex`] where the correspondence reaches the side and the side is not
+/// regular.
+fn apex_strip(
+    side: &Side,
+    apex: Apex,
+    w: Box2,
+    gap: f64,
+    c: V,
+) -> Result<Option<ApexStrip>, Short> {
     if !(gap.is_finite() && gap >= 0.0) {
-        return None;
+        return Ok(None);
     }
     let (along_i, across_i) = (1 - apex.across, apex.across);
     let (along, across) = (coord(side.dom, along_i), coord(side.dom, across_i));
-    let w_across = meet(coord(w, across_i), across)?;
+    let Some(w_across) = meet(coord(w, across_i), across) else {
+        return Ok(None);
+    };
     let edge = if apex.at_max { across.hi } else { across.lo };
     let w_off = if apex.at_max {
         round_up(edge - w_across.lo)
@@ -638,8 +782,67 @@ fn apex_cones(side: &Side, apex: Apex, w: Box2, gap: f64, c: V) -> Option<Vec<Co
         round_up(w_across.hi - edge)
     };
     if !w_off.is_finite() {
-        return None;
+        return Ok(None);
     }
+    let reaches = if apex.at_max {
+        w_across.hi >= edge
+    } else {
+        w_across.lo <= edge
+    };
+    if reaches && !apex.regular {
+        return Err(Short::DegenerateApex);
+    }
+    Ok(
+        feet_strip(side, apex, along, across, w_off, gap, c).map(|feet| ApexStrip {
+            parts: apex_parts(side, along_i, along),
+            along: along_i,
+            across: across_i,
+            feet,
+        }),
+    )
+}
+
+/// The side's starting parts: [`APEX_PARTS`] and the lines along it across which the
+/// surface is not C1.
+fn apex_parts(side: &Side, along_i: usize, along: Ivl) -> Vec<Ivl> {
+    let kv = side.kv(along_i);
+    let mut cuts: Vec<f64> = (1..APEX_PARTS)
+        .map(|i| along.lo + (along.hi - along.lo) * (i as f64) / (APEX_PARTS as f64))
+        .filter(|&x| x > along.lo && x < along.hi)
+        .collect();
+    cuts.extend(lines(kv, along, kv.degree()));
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    cut(along, &cuts)
+}
+
+/// `S_t`'s and `S_st`'s places in the jet, `t` the parameter `across`.
+const fn across_partials(across: usize) -> ((usize, usize), (usize, usize)) {
+    if across == 0 {
+        ((1, 0), (1, 1))
+    } else {
+        ((0, 1), (1, 1))
+    }
+}
+
+/// The box of `s` along the side and `t` across it.
+const fn apex_box(along: usize, s: Ivl, t: Ivl) -> Box2 {
+    with([s, s], 1 - along, t)
+}
+
+/// The strip across the side that holds the feet ([`apex_cones`]' feet), `None` where it
+/// is not proved: the correspondence is `w_off` off the side, the curve's points in `c`.
+fn feet_strip(
+    side: &Side,
+    apex: Apex,
+    along: Ivl,
+    across: Ivl,
+    w_off: f64,
+    gap: f64,
+    c: V,
+) -> Option<Ivl> {
+    let (along_i, across_i) = (1 - apex.across, apex.across);
+    let edge = if apex.at_max { across.hi } else { across.lo };
     let a = vec(apex.point.map(lift));
     let r = round_up(norm_hi(c - a)? + gap);
     if !r.is_finite() {
@@ -653,29 +856,12 @@ fn apex_cones(side: &Side, apex: Apex, w: Box2, gap: f64, c: V) -> Option<Vec<Co
             Ivl::new(edge, round_up(edge + eta).min(across.hi))
         }
     };
-    let box_of = |s: Ivl, t: Ivl| with([s, s], across_i, t);
-    // the parts: the side's parameter cut into APEX_PARTS and at the lines along it across
-    // which the surface is not C1
-    let kv = side.kv(along_i);
-    let mut cuts: Vec<f64> = (1..APEX_PARTS)
-        .map(|i| along.lo + (along.hi - along.lo) * (i as f64) / (APEX_PARTS as f64))
-        .filter(|&x| x > along.lo && x < along.hi)
-        .collect();
-    cuts.extend(lines(kv, along, kv.degree()));
-    cuts.sort_by(f64::total_cmp);
-    cuts.dedup();
-    let parts = cut(along, &cuts);
-    // S_t's and S_st's place in the jet
-    let (t1, st) = if across_i == 0 {
-        ((1, 0), (1, 1))
-    } else {
-        ((0, 1), (1, 1))
-    };
+    let parts = apex_parts(side, along_i, along);
+    let (t1, _) = across_partials(across_i);
     if !side.continuous(side.dom) {
         return None;
     }
     let mut eta = round_up(2.0 * w_off).max(round_up(width * 1.0e-6));
-    let mut feet: Option<f64> = None;
     for _ in 0..FOOT_GROWTHS {
         if !(eta.is_finite() && eta > 0.0) || eta < w_off {
             return None;
@@ -683,7 +869,7 @@ fn apex_cones(side: &Side, apex: Apex, w: Box2, gap: f64, c: V) -> Option<Vec<Co
         let eta_c = eta.min(width);
         let mut need = 0.0_f64;
         for &ps in &parts {
-            let (p, _) = side.partials::<1>(box_of(ps, strip(eta_c)))?;
+            let (p, _) = side.partials::<1>(apex_box(along_i, ps, strip(eta_c)))?;
             let s_t = d(&p, t1.0, t1.1)?;
             let e = s_t.map(|x| lift(x.mid()));
             let kappa = e.dot(s_t).lo;
@@ -698,43 +884,43 @@ fn apex_cones(side: &Side, apex: Apex, w: Box2, gap: f64, c: V) -> Option<Vec<Co
             need = need.max(part);
         }
         if need < eta_c || (eta_c == width && need <= width) {
-            feet = Some(need.min(width));
-            break;
+            return Some(strip(need.min(width)));
         }
         eta = round_up(2.0 * need);
     }
-    let fstrip = strip(feet?);
-    let mut out = Vec::with_capacity(parts.len());
-    for &ps in &parts {
-        let (p, _) = side.partials::<2>(box_of(ps, fstrip))?;
-        let m_box = d(&p, st.0, st.1)?.cross(d(&p, t1.0, t1.1)?);
-        if !finite(m_box) {
-            return None;
-        }
-        let m = m_box.map(|x| lift(x.mid()));
-        let (m_lo, m_hi) = (norm_lo(m)?, norm_hi(m)?);
-        if !(m_lo.is_finite() && m_lo > 0.0) {
-            return None;
-        }
-        let n = m * (lift(1.0) / Ivl::new(m_lo, m_hi));
-        // M = m + E: the angle from m is atan(|E_perp| / |m + E_par|), E_par = E . n
-        let e = m_box - m;
-        let along_m = e.dot(n);
-        let perp = norm_hi(e - n * along_m)?;
-        let base = round_down(m_lo - along_m.mag());
-        if !(base.is_finite() && base > 0.0) {
-            return None;
-        }
-        let tan = (lift(perp) / lift(base)).hi;
-        if !tan.is_finite() {
-            return None;
-        }
-        out.push(Cone {
-            n,
-            delta: round_up(fmath::atan(tan)),
-        });
+    None
+}
+
+/// The cone of fact 3 over the part `ps` of the side and the feet's strip.
+fn apex_cone(side: &Side, strip: &ApexStrip, ps: Ivl) -> Option<Cone> {
+    let (t1, st) = across_partials(strip.across);
+    let (p, _) = side.partials::<2>(apex_box(strip.along, ps, strip.feet))?;
+    let m_box = d(&p, st.0, st.1)?.cross(d(&p, t1.0, t1.1)?);
+    if !finite(m_box) {
+        return None;
     }
-    Some(out)
+    let m = m_box.map(|x| lift(x.mid()));
+    let (m_lo, m_hi) = (norm_lo(m)?, norm_hi(m)?);
+    if !(m_lo.is_finite() && m_lo > 0.0) {
+        return None;
+    }
+    let n = m * (lift(1.0) / Ivl::new(m_lo, m_hi));
+    // M = m + E: the angle from m is atan(|E_perp| / |m + E_par|), E_par = E . n
+    let e = m_box - m;
+    let along_m = e.dot(n);
+    let perp = norm_hi(e - n * along_m)?;
+    let base = round_down(m_lo - along_m.mag());
+    if !(base.is_finite() && base > 0.0) {
+        return None;
+    }
+    let tan = (lift(perp) / lift(base)).hi;
+    if !tan.is_finite() {
+        return None;
+    }
+    Some(Cone {
+        n,
+        delta: round_up(fmath::atan(tan)),
+    })
 }
 
 /// The acute angle between the lines of two unit normals enclosed in `a`, `b`: `(lower,
@@ -865,10 +1051,28 @@ impl<'a> Seam<'a> {
         }
     }
 
-    /// Both sides' cones over the correspondence boxes `w`, gaps `gaps`, curve points `c`.
-    fn both_cones(&self, w: [Box2; 2], gaps: [f64; 2], c: V) -> Option<[Vec<Cone>; 2]> {
+    /// Both sides' cones over the correspondence boxes `w`, gaps `gaps`, curve points `c`,
+    /// each cut to within half of the aim where that converges ([`cones`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`cones`].
+    fn both_cones(
+        &self,
+        w: [Box2; 2],
+        gaps: [f64; 2],
+        c: V,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<[Vec<Cone>; 2]>, Short> {
         let [s1, s2] = &self.sides;
-        Some([cones(s1, w[0], gaps[0], c)?, cones(s2, w[1], gaps[1], c)?])
+        let Some(one) = cones(s1, w[0], gaps[0], c, self.enough, budget, stop)? else {
+            return Ok(None);
+        };
+        let Some(two) = cones(s2, w[1], gaps[1], c, self.enough, budget, stop)? else {
+            return Ok(None);
+        };
+        Ok(Some([one, two]))
     }
 }
 
@@ -905,20 +1109,61 @@ impl Field for Seam<'_> {
         }
         let w = uv.map(|p| [lift(p.x), lift(p.y)]);
         let b = self
-            .both_cones(w, g.map(|x| x.hi), c)
+            .both_cones(w, g.map(|x| x.hi), c, budget, stop)?
             .map_or(open, |[one, two]| cones_bracket(&one, &two));
         Ok((b, Feet { uv, g }))
     }
 
-    fn over(&self, (ta, fa): (f64, Feet), (tb, fb): (f64, Feet)) -> f64 {
-        self.piece_upper(ta, tb, fa, fb).unwrap_or(f64::INFINITY)
+    fn over(
+        &self,
+        (ta, fa): (f64, Feet),
+        (tb, fb): (f64, Feet),
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<f64, Short> {
+        Ok(self
+            .piece_upper(ta, tb, fa, fb, budget, stop)?
+            .unwrap_or(f64::INFINITY))
     }
 }
 
 impl Seam<'_> {
     /// The upper bound over the piece `[ta, tb]`: fact 4's where it is at most `enough`,
     /// else the least of it and the cones'. `None` where neither is proved.
-    fn piece_upper(&self, ta: f64, tb: f64, fa: Feet, fb: Feet) -> Option<f64> {
+    ///
+    /// # Errors
+    ///
+    /// As [`cones`].
+    fn piece_upper(
+        &self,
+        ta: f64,
+        tb: f64,
+        fa: Feet,
+        fb: Feet,
+        budget: &mut Budget,
+        stop: &Stop,
+    ) -> Result<Option<f64>, Short> {
+        let Some(bounds) = self.piece_terms(ta, tb, fa, fb) else {
+            return Ok(None);
+        };
+        let PieceTerms { w, gaps, c, along } = bounds;
+        if let Some(x) = along
+            && x <= self.enough
+        {
+            return Ok(Some(x));
+        }
+        let cones = self
+            .both_cones(w, gaps, c, budget, stop)?
+            .map(|[one, two]| cones_bracket(&one, &two).upper);
+        Ok(match (along, cones) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        })
+    }
+
+    /// A piece's correspondence boxes, gaps and curve points, and fact 4's bound; `None`
+    /// where the piece cannot be cut or a gap is not finite.
+    fn piece_terms(&self, ta: f64, tb: f64, fa: Feet, fb: Feet) -> Option<PieceTerms> {
         let m = ta + (tb - ta) / 2.0;
         if !(ta < m && m < tb) {
             return None;
@@ -958,19 +1203,17 @@ impl Seam<'_> {
             (Some(a), Some(b)) => seam_piece_upper(&a, &b, round_up((tb - m).max(m - ta))),
             _ => None,
         };
-        if let Some(x) = along
-            && x <= self.enough
-        {
-            return Some(x);
-        }
-        let cones = self
-            .both_cones(w, gaps, c)
-            .map(|[one, two]| cones_bracket(&one, &two).upper);
-        match (along, cones) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (x, y) => x.or(y),
-        }
+        Some(PieceTerms { w, gaps, c, along })
     }
+}
+
+/// [`Seam::piece_terms`]: a piece's correspondence boxes, gaps, curve points and fact 4's
+/// bound.
+struct PieceTerms {
+    w: [Box2; 2],
+    gaps: [f64; 2],
+    c: V,
+    along: Option<f64>,
 }
 
 #[cfg(test)]

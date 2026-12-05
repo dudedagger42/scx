@@ -14,7 +14,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{KnotVector, NurbsCurve};
 use scx_nurbs_surface::{Net, NurbsSurface};
 
-use super::{ImageBound, ImageRefusal, certify_image};
+use super::{ImageBound, ImageRefusal, STRETCH_SLIVER_ULPS, certify_image, certify_stretch};
 use crate::{Plane, Sphere, Surface};
 
 /// The bilinear NURBS patch over the unit square spanning `x` by `y`.
@@ -334,4 +334,202 @@ fn a_turn_past_a_collapsed_end_span_is_not_cleared() {
     )
     .unwrap();
     assert!(!radius(&trim, &unit, 2e-3, 3e-3, 1e-6));
+}
+
+/// The unit square as a bilinear patch, and a cubic trim through `pts` on `[lo, lo + 1]`.
+fn cubic_on(pts: &[[f64; 2]; 4], lo: f64) -> NurbsCurve<2> {
+    let knots = vec![lo, lo, lo, lo, lo + 1.0, lo + 1.0, lo + 1.0, lo + 1.0];
+    NurbsCurve::new(KnotVector::new(3, knots).unwrap(), pts.to_vec(), None).unwrap()
+}
+
+/// The pin's cubic with `P0 = P1`: a genuine zero-speed start, its radius on the plane on
+/// the growth line `4.8 |t|` to first order (`12 |a|^3 / |a x b|`, `a = P2 - P0`,
+/// `b = P3 - 3 P2 + 2 P0`), so its WR-668 stretch for the tolerance `tol` is `tol / 4.8`.
+const ZERO_SPEED: [[f64; 2]; 4] = [[0.2, 0.2], [0.2, 0.2], [0.6, 0.2], [0.6, 0.6]];
+
+/// The pin's zero-speed stretch certificate over a stretch taken as the whole trim: a
+/// latitude arc halfway up the r 6 ball clears half the growth line of the tolerance 1e-3,
+/// from either end, and the V cusp near the pole of [`a_cusp_near_a_sphere_pole_is_not_cleared`]
+/// does not.
+#[test]
+fn a_corner_inside_a_zero_speed_stretch_is_not_cleared() {
+    let (surface, _) = sphere();
+    let arc = bezier(&[[0.1, 0.5], [0.7, 0.5]]);
+    for end in [0, 1] {
+        assert_eq!(
+            certify_stretch(&arc, &surface, end, 1.0, 1e-3),
+            Ok(()),
+            "{end}"
+        );
+    }
+    let (u, v, e, h) = (0.5, 1.0 - 0.015, 1e-5, 2e-3);
+    let cusp = bezier(&[[u - e, v + h], [u, v - h], [u + e, v + h]]);
+    for end in [0, 1] {
+        assert!(
+            certify_stretch(&cusp, &surface, end, 1.0, 1e-3).is_err(),
+            "{end}"
+        );
+    }
+}
+
+/// The pin's genuine zero-speed end: the cubic's stretch for 1e-3 (`1e-3 / 4.8`) clears
+/// down to the rounding-level sliver at the start, and the reversed cubic's at its far
+/// end, on the domain [0, 1] and on [1000, 1001], a domain end far from 0 (where pieces cut
+/// at `2^-52` of the stretch would round onto the end).
+#[test]
+fn a_genuine_zero_speed_end_clears_its_stretch() {
+    let unit = patch(1.0, 1.0);
+    let mut back = ZERO_SPEED;
+    back.reverse();
+    let tol = 1e-3;
+    for (trim, end, lo) in [
+        (cubic_on(&ZERO_SPEED, 0.0), 0, 0.0),
+        (cubic_on(&back, 0.0), 1, 0.0),
+        (cubic_on(&back, 1000.0), 1, 1000.0),
+    ] {
+        let got = certify_stretch(&trim, &unit, end, tol / 4.8, tol);
+        assert_eq!(got, Ok(()), "end {end} on [{lo}, {}]", lo + 1.0);
+    }
+}
+
+/// The pin's half-line definition reports a real defect: the zero-speed cubic read against
+/// a growth line 2.5 times as steep as its own (the stretch 0.4 times its own), so that its
+/// radius is 0.4 times the line, does not clear (a piece of the stretch is refused); against its
+/// own line it does.
+#[test]
+fn a_radius_below_half_the_growth_line_is_reported() {
+    let unit = patch(1.0, 1.0);
+    let trim = cubic_on(&ZERO_SPEED, 0.0);
+    let (tol, stretch) = (1e-3, 1e-3 / 4.8);
+    assert_eq!(certify_stretch(&trim, &unit, 0, stretch, tol), Ok(()));
+    let got = certify_stretch(&trim, &unit, 0, 0.4 * stretch, tol);
+    // A piece that does not clear is halved until the piece budget refuses it.
+    let refused = matches!(
+        got,
+        Err(ImageRefusal::NotCleared { .. } | ImageRefusal::TooManyPieces)
+    );
+    assert!(refused, "{got:?}");
+}
+
+/// The pin's knot cap: the zero-speed cubic with the knot `a`, 0.9 times its sliver, inserted
+/// (Boehm: the same curve to rounding). The sliver ends at `a`, inside one span, and the
+/// stretch (the plain cubic's) clears.
+#[test]
+fn a_zero_speed_end_with_a_knot_inside_its_sliver_clears() {
+    let unit = patch(1.0, 1.0);
+    let pts = ZERO_SPEED;
+    let plain = cubic_on(&pts, 0.0);
+    let [_, _, d2] = plain.derivs::<3>(0.0, scx_nurbs::Approach::Above).unwrap();
+    let accel = (d2[0] * d2[0] + d2[1] * d2[1]).sqrt();
+    let p_max = (0.6_f64 * 0.6 + 0.6 * 0.6).sqrt();
+    let quarter = 0.25 * STRETCH_SLIVER_ULPS * f64::EPSILON * p_max;
+    let a = 0.9 * (2.0 * quarter / accel).sqrt();
+    let lerp =
+        |x: [f64; 2], y: [f64; 2]| [(1.0 - a) * x[0] + a * y[0], (1.0 - a) * x[1] + a * y[1]];
+    let trim = NurbsCurve::new(
+        KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, a, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+        vec![
+            [0.2, 0.2],
+            lerp(pts[0], pts[1]),
+            lerp(pts[1], pts[2]),
+            lerp(pts[2], pts[3]),
+            [0.6, 0.6],
+        ],
+        None,
+    )
+    .unwrap();
+    assert_eq!(certify_stretch(&trim, &unit, 0, 1e-3 / 4.8, 1e-3), Ok(()));
+}
+
+/// Where `ulp(t_end)` binds the sliver it is not at the trim's rounding: the zero-speed
+/// cubic on [2^33, 2^33 + 1], where `ulp(2^33)` (1.9e-6) is far above the 2e-7 sliver of
+/// [0, 1], moves about 4.3e-12 within it, above `L` (1.9e-13), and is refused.
+#[test]
+fn a_stretch_whose_sliver_the_ulp_binds_is_not_cleared() {
+    let unit = patch(1.0, 1.0);
+    let lo = 8_589_934_592.0; // 2^33
+    let trim = cubic_on(&ZERO_SPEED, lo);
+    assert!(matches!(
+        certify_stretch(&trim, &unit, 0, 1e-3 / 4.8, 1e-3),
+        Err(ImageRefusal::SliverNotWithin { .. })
+    ));
+}
+
+/// The pin's sliver at a collapsed end span is one polynomial piece: on the cubic of
+/// [`a_turn_past_a_collapsed_end_span_is_not_cleared`] (first span within two ulps of
+/// (0.2, 0.2), a sharp turn inside 2e-3 to 3e-3), a sliver from the end's derivatives alone
+/// would run past 3e-3 and cover the turn; capped at the knot 1e-4 it does not, the turn is
+/// in the pieces, and the stretch 0.05 does not clear.
+#[test]
+fn a_stretch_past_a_collapsed_end_span_is_not_cleared() {
+    let unit = patch(1.0, 1.0);
+    let a1 = f64::from_bits(0.2_f64.to_bits() + 1);
+    let a2 = f64::from_bits(0.2_f64.to_bits() + 2);
+    let trim = NurbsCurve::new(
+        KnotVector::new(
+            3,
+            vec![
+                0.0, 0.0, 0.0, 0.0, 1e-4, 1e-3, 2e-3, 3e-3, 1.0, 1.0, 1.0, 1.0,
+            ],
+        )
+        .unwrap(),
+        vec![
+            [0.2, 0.2],
+            [0.2, 0.2],
+            [a1, 0.2],
+            [a2, 0.2],
+            [0.6, 0.2],
+            [0.6, 0.201],
+            [0.2, 0.202],
+            [0.2, 0.6],
+        ],
+        None,
+    )
+    .unwrap();
+    let [_, d1, d2] = trim.derivs::<3>(0.0, scx_nurbs::Approach::Above).unwrap();
+    let accel = (d2[0] * d2[0] + d2[1] * d2[1]).sqrt();
+    assert!(d1 == [0.0, 0.0] && accel > 0.0, "{d1:?} {accel:e}");
+    let p_max = (0.6_f64 * 0.6 + 0.201 * 0.201).sqrt();
+    let quarter = 0.25 * STRETCH_SLIVER_ULPS * f64::EPSILON * p_max;
+    assert!((2.0 * quarter / accel).sqrt() > 3e-3);
+    let got = certify_stretch(&trim, &unit, 0, 0.05, 1e-3);
+    // The sliver is certified; a piece over the turn is refused.
+    let refused = matches!(
+        got,
+        Err(ImageRefusal::NotCleared { .. } | ImageRefusal::TooManyPieces)
+    );
+    assert!(refused, "{got:?}");
+}
+
+/// An end other than 0 or 1, a stretch not finite and positive, and a rational trim are
+/// refused by name.
+#[test]
+fn bad_stretch_asks_are_refused() {
+    let unit = patch(1.0, 1.0);
+    let trim = cubic_on(&ZERO_SPEED, 0.0);
+    for (end, stretch) in [
+        (2, 1e-4),
+        (0, 0.0),
+        (0, -1.0),
+        (1, f64::NAN),
+        (0, f64::INFINITY),
+    ] {
+        assert!(
+            matches!(
+                certify_stretch(&trim, &unit, end, stretch, 1e-3),
+                Err(ImageRefusal::BadInput { .. })
+            ),
+            "{end} {stretch}"
+        );
+    }
+    let rational = NurbsCurve::new(
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap(),
+        vec![[0.2, 0.2], [0.6, 0.2]],
+        Some(vec![1.0, 2.0]),
+    )
+    .unwrap();
+    assert_eq!(
+        certify_stretch(&rational, &unit, 0, 1e-4, 1e-3),
+        Err(ImageRefusal::RationalTrim)
+    );
 }

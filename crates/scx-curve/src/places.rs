@@ -23,7 +23,7 @@ use crate::Curve;
 use crate::proximity::{TangentCone, angle, hull_points};
 
 /// How many reaches long a piece is when it is no longer halved.
-const LEAF: f64 = 64.0;
+pub(crate) const LEAF: f64 = 64.0;
 
 /// The most pairs of pieces looked at: a crossing takes about a hundred, and curves that run
 /// along each other would take one for every piece of the stretch.
@@ -113,13 +113,13 @@ impl Piece {
 
 /// A curve's pieces, the whole first, each with the index of its first half once it is halved:
 /// a piece is halved once, however many pieces of the other curve it is held against.
-struct Pieces<'a> {
+pub(crate) struct Pieces<'a> {
     curve: &'a Curve,
     all: Vec<(Piece, Option<usize>)>,
 }
 
 impl<'a> Pieces<'a> {
-    fn of(curve: &'a Curve, over: Extent1d) -> Option<Self> {
+    pub(crate) fn of(curve: &'a Curve, over: Extent1d) -> Option<Self> {
         let whole = Piece::of(curve, (over.min(), over.max()))?;
         Some(Self {
             curve,
@@ -151,6 +151,42 @@ fn split(x: &mut Pieces<'_>, y: &mut Pieces<'_>, [i, j]: [usize; 2]) -> Option<[
     } else {
         y.halves(j).map(|h| h.map(|h| [i, h]))
     }
+}
+
+/// The ranges of two pieces, one of each curve.
+pub(crate) type Beside = [(f64, f64); 2];
+
+/// The pairs of pieces, each [`LEAF`] reaches long at most, that are not proved further than
+/// `reach` apart. `None` where a piece has no hull or cannot be halved, or `go`, asked for
+/// each pair looked at, says no.
+pub(crate) fn near<E>(
+    x: &mut Pieces<'_>,
+    y: &mut Pieces<'_>,
+    reach: f64,
+    mut go: impl FnMut() -> Result<bool, E>,
+) -> Result<Option<Vec<Beside>>, E> {
+    let mut left = Vec::new();
+    let mut work = vec![[0, 0]];
+    while let Some(pair) = work.pop() {
+        if !go()? {
+            return Ok(None);
+        }
+        let (Some(a), Some(b)) = (x.get(pair[0]), y.get(pair[1])) else {
+            return Ok(None);
+        };
+        if a.apart(b, reach) {
+            continue;
+        }
+        if a.size.max(b.size) <= LEAF * reach {
+            left.push([a.over, b.over]);
+            continue;
+        }
+        let Some(halves) = split(x, y, pair) else {
+            return Ok(None);
+        };
+        work.extend(halves);
+    }
+    Ok(Some(left))
 }
 
 /// From the segment `a` to the segment `b` where they are nearest: the direction tried, so
@@ -217,30 +253,15 @@ impl Curve {
         if !(reach > 0.0 && reach.is_finite()) {
             return Ok(None);
         }
-        let mut left: Vec<[(f64, f64); 2]> = Vec::new();
-        let mut work = vec![[0, 0]];
         let mut seen = 0;
-        while let Some(pair) = work.pop() {
+        let left = near(&mut x, &mut y, reach, || {
             stop.check()?;
             seen += 1;
-            if seen > MAX_PAIRS {
-                return Ok(None);
-            }
-            let (Some(a), Some(b)) = (x.get(pair[0]), y.get(pair[1])) else {
-                return Ok(None);
-            };
-            if a.apart(b, reach) {
-                continue;
-            }
-            if a.size.max(b.size) <= LEAF * reach {
-                left.push([a.over, b.over]);
-                continue;
-            }
-            let Some(halves) = split(&mut x, &mut y, pair) else {
-                return Ok(None);
-            };
-            work.extend(halves);
-        }
+            Ok::<_, Stopped>(seen <= MAX_PAIRS)
+        })?;
+        let Some(left) = left else {
+            return Ok(None);
+        };
         let mut places = Vec::new();
         for [p, q] in joined(left) {
             let (Some(ca), Some(cb)) = (self.tangent_cone(p.0, p.1), other.tangent_cone(q.0, q.1))
@@ -385,8 +406,8 @@ impl Curve {
 }
 
 /// The pairs of ranges, those that touch in both made one.
-fn joined(pairs: Vec<[(f64, f64); 2]>) -> Vec<[(f64, f64); 2]> {
-    let mut out: Vec<[(f64, f64); 2]> = Vec::new();
+pub(crate) fn joined(pairs: Vec<Beside>) -> Vec<Beside> {
+    let mut out: Vec<Beside> = Vec::new();
     for mut x in pairs {
         while let Some(i) = out
             .iter()

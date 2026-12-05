@@ -72,7 +72,12 @@ fn thread(walls: Walls, turns: f64) -> Brep {
 
 /// The rod about the y axis, radius `r`, from `y = -10` to `10`.
 fn rod(r: f64) -> Brep {
-    let f = frame([0.0, -10.0, 0.0], [0.0, 1.0, 0.0], [0.6, 0.0, 0.8]);
+    rod_with_seam(r, [0.6, 0.0, 0.8])
+}
+
+/// [`rod`] with its seam in the direction `x`.
+fn rod_with_seam(r: f64, x: [f64; 3]) -> Brep {
+    let f = frame([0.0, -10.0, 0.0], [0.0, 1.0, 0.0], x);
     cylinder(
         &f,
         Length::from_mm(r),
@@ -158,6 +163,31 @@ fn a_rod_about_the_axis_cuts_the_walls_along_helices() {
             &run(&t, &rod(5.5), BooleanOp::Subtract),
             PI * (36.0 - 30.25),
         );
+    }
+}
+
+/// The same rod through a thread a hair over a turn long, the rod's seam at the thread's start
+/// (PF940). Its wall outside the thread is a strip winding once round with its two ends
+/// overlapping in height, so it spans more than the rod's period while it covers each place
+/// once. The check read the span and refused the body. Outside the rod is
+/// `turns pi (36 - 30.25)`, inside it `turns pi (30.25 - 25)`.
+#[test]
+fn a_rod_through_a_thread_a_hair_over_a_turn() {
+    let core = PI * 30.25 * 20.0;
+    for walls in [Walls::Pieces, Walls::Joined] {
+        for turns in [1.001, 1.0058, 1.02] {
+            let (t, r) = (thread(walls, turns), rod_with_seam(5.5, [1.0, 0.0, 0.0]));
+            let (over, inside) = (turns * PI * 5.75, turns * PI * 5.25);
+            for (what, a, b, op, want) in [
+                ("united", &t, &r, BooleanOp::Union, core + over),
+                ("rod less", &r, &t, BooleanOp::Subtract, core - inside),
+                ("thread less", &t, &r, BooleanOp::Subtract, over),
+                ("common", &t, &r, BooleanOp::Intersect, inside),
+            ] {
+                let what = format!("{walls:?} {turns} {what}");
+                assert_cut_within(&what, &run(a, b, op), want, 1e-6);
+            }
+        }
     }
 }
 
@@ -709,6 +739,33 @@ fn a_block_grown_from_the_start_face_builds_on_any_edge_parameter() {
         ] {
             let got = run(a, b, BooleanOp::Union);
             assert_cut_within(&format!("{what}, {order}"), &got, 5.5 * PI + gain, uv);
+        }
+    }
+}
+
+/// A block on the start face that runs past the thread's inner corner `x = 5` (`PF745`). The
+/// inner helix leaves that corner along the block's wall `z = 0`, so stage 2 reads a short span
+/// of the helix on the wall. It reads it through the screw wall's net, so a net's gap farther
+/// than the coincidence, and the span's open end stands that much off the wall's edge. The two
+/// bodies share no volume: `V = turns 11 pi + 2`, whichever comes first.
+#[test]
+fn a_block_past_the_threads_inner_corner_is_united() {
+    for (turns, x) in [(0.5, 4.0), (0.5, 4.5), (0.75, 4.0)] {
+        let grown = block(
+            &frame([x, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            [2.0, 1.0, 1.0].map(Length::from_mm),
+            &mut PlainCx::new().cx(&Document::default()),
+        )
+        .unwrap()
+        .body;
+        let wound = thread(Walls::Pieces, turns);
+        for (what, a, b) in [
+            ("thread first", &wound, &grown),
+            ("block first", &grown, &wound),
+        ] {
+            let got = run(a, b, BooleanOp::Union);
+            let what = format!("turns {turns}, x {x}, {what}");
+            assert_cut(&what, &got, turns * 11.0 * PI + 2.0);
         }
     }
 }

@@ -534,3 +534,58 @@ fn a_smooth_seam_onto_a_nurbs_round_is_left_across_its_fence() {
     // every other leave crosses a transversal edge
     assert!(got.iter().filter(|l| !l.smooth()).all(|l| l.onto() != wall));
 }
+
+/// `body` with its planar face `f` rewritten as a line's extrusion, which has no implicit form.
+fn as_extrusion(body: &Brep, f: FaceId) -> Brep {
+    use scx_surface::{Extrusion, Procedural};
+    let face = body.faces().find(|x| x.id() == f).unwrap();
+    let b = face.uv_box().unwrap();
+    let at = |u: f64, v: f64| face.surface().point(Point2::new(u, v));
+    let o = at(0.0, 0.0);
+    let line = scx_curve::Curve::Line(scx_curve::Line::new(o, at(1.0, 0.0) - o).unwrap());
+    let ex = Extrusion::new(&line, b.x_interval(), at(0.0, 1.0) - o, b.y_interval()).unwrap();
+    let mut draft = body.clone().into_draft();
+    draft.face_mut(f).unwrap().surface =
+        Surface::Procedural(Arc::new(Procedural::new(ex).unwrap()));
+    draft
+        .finish(&Document::default())
+        .map_err(|u| u.cause)
+        .unwrap()
+        .0
+}
+
+/// A slab whose back edge is `off` past the cap's rail, its back face an extrusion: the leaves
+/// of its front top edge's round (row PF901).
+fn before_a_procedural_face(off: f64) -> Result<Vec<Leave>, TraceError> {
+    let back = 1.0 + off;
+    let body = cuboid([0.0; 3], [10.0, back, 10.0]);
+    let f = body
+        .faces()
+        .find(|f| {
+            let b = f.uv_box().unwrap();
+            let p = f.surface().point(b.min().midpoint(b.max()));
+            (p.y - back).abs() < 1e-9
+        })
+        .unwrap()
+        .id();
+    let body = as_extrusion(&body, f);
+    let run = run_of(&body, edge_at(&body, Point3::new(5.0, 0.0, 10.0)), 1.0);
+    leaves_of(&body, &run)
+}
+
+#[test]
+fn a_rail_passes_a_procedural_face_it_is_clear_of_by_the_tolerance() {
+    for off in [5.0, 1.5 * TOL] {
+        let got = before_a_procedural_face(off).unwrap();
+        assert_eq!(got.len(), 4);
+        for lv in got {
+            let x = lv.point().x;
+            assert!(x.abs() < 1e-6 || (x - 10.0).abs() < 1e-6, "{lv:?}");
+        }
+    }
+    let near = before_a_procedural_face(0.99 * TOL);
+    assert!(
+        matches!(near, Err(TraceError::Procedural { .. })),
+        "{near:?}"
+    );
+}

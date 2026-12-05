@@ -23,6 +23,8 @@
 //!   along a NURBS trajectory the carried frame, its rate and the cross tangent (R10K6).
 //! - [`spine_skin`]: profiles placed on a spine's frames and skinned, with the spine's
 //!   derivatives at the ends or every profile (R10K5).
+//! - [`skinned`]: the pin's skinned surface through sections, free, on rails or along a
+//!   spine, with derivative strips at its ends and the sections' knot maps.
 //! - Inversion: each analytic kind's `closest` (a [`Closest`]: one foot or a set) and
 //!   `invert` against a uv domain ([`Inversion`] of a [`Foot`]) are closed forms and the
 //!   global nearest; [`Surface::invert`] adds a NURBS surface's, a certified search over its
@@ -92,6 +94,7 @@
 //! The pin's other layouts (swapped or reversed directions, part turns, reparameterised
 //! knots) are not kinds here; reading them is the reader's map, as STEP's is.
 
+mod about_axis;
 mod any_curve;
 mod approximate;
 mod axial;
@@ -103,10 +106,12 @@ mod common;
 mod cone;
 mod cover;
 mod cylinder;
+pub mod datum;
 mod edit;
 mod enclose;
 mod error;
 mod extend;
+pub mod extended_levels;
 mod fit_pcurve;
 pub mod frames;
 mod gap;
@@ -132,9 +137,14 @@ mod read;
 mod recognize;
 mod revolution;
 pub mod ruled_strip;
+mod same;
+pub mod skinned;
 mod sphere;
+mod spindle;
 pub mod spine_skin;
+mod spline_seam;
 mod surface;
+pub mod sweep_along;
 mod tangent_field;
 mod to_nurbs;
 mod torus;
@@ -142,6 +152,7 @@ mod trim_image;
 mod trough;
 mod volume_map;
 
+pub use about_axis::{AxisSpread, points_round_axis, spread_about_axis, turns_about};
 pub use any_curve::{AnyCurve, CurveOnSurface};
 pub use approximate::{
     ApproximateError, Approximation, Bound, CellBound, Ended, MAX_CONTROL_POINTS, MAX_PIECES,
@@ -152,25 +163,30 @@ pub use axial::{
 };
 pub use closed::Closed;
 pub use cone::Cone;
-pub use cover::{COVER_SAMPLES, Cover};
+pub use cover::{COVER_SAMPLES, Cover, GrownCover, Growth};
 pub use cylinder::Cylinder;
 pub use edit::UvMap;
 pub use enclose::Along;
 pub use error::{Size, SurfaceError};
 pub use extend::{
-    Continuity, Extended, Joint, MARGIN_ANGLE, MARGIN_STATIONS, extend, extend_by_margin,
+    ACROSS_STOP, ByDistance, ContinueAs, Continuity, Extended, Joint, MARGIN_ANGLE, MARGIN_BASIS,
+    MARGIN_STATIONS, extend, extend_by_distance, extend_by_margin, extend_offset_by_distance,
+    grown_by,
 };
 pub use fit_pcurve::{
     FittedPcurve, PCURVE_DEGREE, PcurveAim, PcurveFit, PcurveFitError, fit_pcurve, spline_pcurve,
 };
 pub use gap::{
-    Aim, Bracket, GapError, Short, curve_curve_gap, curve_surface_gap, fitted_pcurve_gap,
-    pcurve_edge_gap, point_curve_gap, seam_angle, vertex_curve_gap,
+    Aim, Bracket, GapError, Short, curve_curve_gap, curve_surface_gap, pcurve_edge_gap,
+    point_curve_gap, seam_angle, vertex_curve_gap,
 };
 pub use geodesic_offset::{
     GeodesicOffset, GeodesicOffsetError, MAX_STATIONS, MAX_STEPS, Side, geodesic_offset,
 };
-pub use health::{Flaw, Health, net_turns_back, nurbs_health, procedural_health};
+pub use health::{
+    Flaw, Health, flat_corners, net_turns_back, nurbs_health, procedural_health,
+    step_has_direction, step_turns_back,
+};
 pub use hull::{BezierPatch, Hull, Hulls};
 pub use intersect::{
     Contact, CurveSurfaceHit, OnSurface, curve_on_surface, curve_within_nurbs, intersect_curve,
@@ -183,25 +199,31 @@ pub use normal_angle::{ANGLE_SPLITS, FINE_ANGLE};
 pub use offset::{Collapse, OffsetError};
 pub use one_plane::{CREASE, NotNear, plane_bound};
 pub use pcurve::{
-    Check, CurveKind, PcurveError, Standing, SurfaceKind, near_form, pcurve_of,
-    pcurve_of_projection, pcurve_standing, standing_of,
+    Check, CurveKind, PcurveError, Standing, SurfaceKind, is_projection, near_form, pcurve_of,
+    pcurve_of_projection, pcurve_standing, pcurve_through, spline_off_plane, standing_of,
 };
 pub use plane::Plane;
 pub use procedural::{
     BlendSurface, Definition, DraftWall, Extrusion, Fold, Generator, InVolume, MAX_DRAFT_PIECES,
-    MAX_FOLD_PIECES, MAX_REVOLVED_PIECES, Motion, NetProof, Offset, OffsetProof, PathMotion,
-    Procedural, ProceduralError, REVOLVED_PLANE, REVOLVED_RECOGNISED, RadialLaw, Revolution,
-    RevolvedError, RevolvedOffset, Screw, Sweep, offset_revolved, revolution_axis,
+    MAX_FOLD_PIECES, MAX_REVOLVED_PIECES, MAX_SUPPORT_SPANS, Motion, NetProof, Offset, OffsetProof,
+    PathMotion, Procedural, ProceduralError, REVOLVED_PLANE, REVOLVED_RECOGNISED, RadialLaw,
+    Revolution, RevolvedError, RevolvedOffset, Screw, Sweep, collapses_everywhere, offset_revolved,
+    revolution_axis,
 };
 pub use project::{ProjectError, Projected, drop_curve, project_curve};
 pub use read::{one_period, read_as};
-pub use recognize::{Candidate, Recognized, Written, candidates, recognize, recognize_written};
+pub use recognize::{
+    Candidate, Recognized, RevolvedShape, RuledShape, Rulings, SurfaceShape, Written, candidates,
+    recognize, recognize_written, surface_shape,
+};
 pub use revolution::{Profile, Turned};
+pub use same::same_surface;
 pub use sphere::Sphere;
+pub use spindle::{SpindlePart, TorusPart};
 pub use surface::{IsoU, NormalBend, Surface, SurfaceJets};
 pub use tangent_field::{CurveEnd, TangentField, TangentFieldError};
 pub use torus::Torus;
-pub use trim_image::{ImageBound, ImageRefusal, certify_image};
+pub use trim_image::{ImageBound, ImageRefusal, KNOT_RANGE_SLACK, certify_image, certify_stretch};
 pub use trough::{Half, MARGIN, Trough, TroughError, facing_trough};
 pub use volume_map::{
     BSplineVolume, Bend, CurveImage, CurveNot, CurveParam, Fit, HelixImage, Image, MapError,

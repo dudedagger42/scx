@@ -1,0 +1,154 @@
+// Written for solidcorex. Apache-2.0.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::float_cmp)]
+
+use scx_nurbs::{Approach, KnotVector};
+
+use super::{cross, dot};
+use crate::{Net, NurbsSurface, ParamAxis};
+
+/// A Bezier net from Cartesian points and weights, rows along `u`.
+pub(crate) fn rational(du: usize, dv: usize, rows: &[&[([f64; 3], f64)]]) -> NurbsSurface<3> {
+    let k = |d: usize| {
+        let mut t = vec![0.0; d + 1];
+        t.extend(vec![1.0; d + 1]);
+        KnotVector::new(d, t).unwrap()
+    };
+    let (r, c) = (rows.len(), rows[0].len());
+    let pts = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|&(p, _)| p))
+        .collect();
+    let ws = rows
+        .iter()
+        .flat_map(|row| row.iter().map(|&(_, w)| w))
+        .collect();
+    NurbsSurface::new(
+        k(du),
+        k(dv),
+        Net::new(r, c, pts).unwrap(),
+        Some(Net::new(r, c, ws).unwrap()),
+    )
+    .unwrap()
+}
+
+/// The pin's smooth order-1 polar cap (`sheets.rs`,
+/// `smooth_order1_pole_patch_is_certified_and_offset`): a rational biquadratic whose `v = 0`
+/// side is the point (5, 5, 0), the tight corner of an r = 2, R = 5 box.
+pub(crate) fn polar_cap() -> NurbsSurface<3> {
+    let c = core::f64::consts::FRAC_1_SQRT_2;
+    rational(
+        2,
+        2,
+        &[
+            &[
+                ([5.0, 5.0, 0.0], 1.0),
+                ([0.0, 2.0, 0.0], c),
+                ([0.0, 2.0, 5.0], 1.0),
+            ],
+            &[
+                ([5.0, 5.0, 0.0], c),
+                ([0.0, 0.0, 0.0], c * c),
+                ([0.0, 0.0, 5.0], c),
+            ],
+            &[
+                ([5.0, 5.0, 0.0], 1.0),
+                ([2.0, 0.0, 0.0], c),
+                ([2.0, 0.0, 5.0], 1.0),
+            ],
+        ],
+    )
+}
+
+/// The pin's `sharp_cone_pole_is_not_falsely_certified`: a quarter cone, its `v = 0` side its
+/// apex, whose leaving directions span a cone, not a plane.
+pub(crate) fn cone() -> NurbsSurface<3> {
+    let c = core::f64::consts::FRAC_1_SQRT_2;
+    rational(
+        2,
+        1,
+        &[
+            &[([0.0, 0.0, 0.0], 1.0), ([2.0, 0.0, 2.0], 1.0)],
+            &[([0.0, 0.0, 0.0], c), ([2.0, 2.0, 2.0], c)],
+            &[([0.0, 0.0, 0.0], 1.0), ([0.0, 2.0, 2.0], 1.0)],
+        ],
+    )
+}
+
+fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn unit(a: [f64; 3]) -> [f64; 3] {
+    let l = dot(a, a).sqrt();
+    a.map(|x| x / l)
+}
+
+/// The cap has one factor, on its `v = 0` side; with it the surface is `A + λ R` over the
+/// band, and `m~` is along `S_u x S_v` inside it and finite on the side, along the cap's
+/// normal there.
+#[test]
+fn a_smooth_pole_is_factored_and_the_factor_gives_the_surface_and_its_normal() {
+    let s = polar_cap();
+    let poles = s.pole_factors();
+    assert_eq!(poles.len(), 1);
+    let p = &poles[0];
+    assert_eq!(p.across(), ParamAxis::V);
+    assert_eq!((p.band(), p.end(), p.slope()), ((0.0, 1.0), 0.0, 1.0));
+    assert!(p.residual() < 1e-13, "{}", p.residual());
+    let apex = [5.0, 5.0, 0.0];
+    let side = [Approach::Above; 2];
+    for &(u, v) in &[(0.1, 0.2), (0.5, 0.5), (0.9, 0.95), (0.3, 1e-6)] {
+        let r = p.factor().point([u, v], side).unwrap();
+        let l = p.lambda(v);
+        let image = p.world([r[0], r[1], l * r[2]]);
+        let rebuilt = [0, 1, 2].map(|k| apex[k] + l * image[k]);
+        let at = s.point([u, v], side).unwrap();
+        assert!(
+            dot(sub(rebuilt, at), sub(rebuilt, at)).sqrt() < 1e-12,
+            "{u} {v}"
+        );
+        let m = p.normal_at([u, v], side).unwrap();
+        let j = s.jet::<1>([u, v], side).unwrap();
+        let n = cross(j.get(1, 0).unwrap(), j.get(0, 1).unwrap());
+        assert!(dot(unit(m), unit(n)) > 1.0 - 1e-9, "{u} {v}");
+    }
+    // On the side the normal is the limit: the leaving directions lie in `z = 0`.
+    for u in [0.0, 0.5, 1.0] {
+        let m = unit(p.normal_at([u, 0.0], side).unwrap());
+        assert!(dot(m, [0.0, 0.0, 1.0]).abs() > 1.0 - 1e-12, "{u}: {m:?}");
+    }
+}
+
+/// A cone's apex is collapsed but not smooth: no factor.
+#[test]
+fn a_sharp_pole_has_no_factor() {
+    assert!(cone().pole_factors().is_empty());
+}
+
+/// A pole factored on the high side of `u` reads as on the low side of `v`: the cap
+/// transposed and reversed has its one factor across `u` at its high end.
+#[test]
+fn a_pole_at_the_high_end_of_u_is_factored() {
+    let s = polar_cap();
+    let pts = s.points();
+    let ws = s.weights().unwrap();
+    let mut rows: Vec<Vec<([f64; 3], f64)>> = Vec::new();
+    for j in (0..3).rev() {
+        rows.push(
+            (0..3)
+                .map(|i| (*pts.get(i, j).unwrap(), *ws.get(i, j).unwrap()))
+                .collect(),
+        );
+    }
+    let rows: Vec<&[([f64; 3], f64)]> = rows.iter().map(Vec::as_slice).collect();
+    let t = rational(2, 2, &rows);
+    let poles = t.pole_factors();
+    assert_eq!(poles.len(), 1);
+    let p = &poles[0];
+    assert_eq!((p.across(), p.end(), p.slope()), (ParamAxis::U, 1.0, -1.0));
+    let side = [Approach::Above; 2];
+    let m = p.normal_at([0.7, 0.4], side).unwrap();
+    let j = t.jet::<1>([0.7, 0.4], side).unwrap();
+    let n = cross(j.get(1, 0).unwrap(), j.get(0, 1).unwrap());
+    assert!(dot(unit(m), unit(n)) > 1.0 - 1e-9);
+}

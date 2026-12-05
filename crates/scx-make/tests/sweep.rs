@@ -650,8 +650,9 @@ fn deterministic() {
 #[test]
 fn refuses_a_tight_arc() {
     let pieces = bent(0.0, 2.0, 0.0);
+    // A circle crossing the axis; one that only touches it is a horn (sweep_horn.rs).
     let e = refusal(
-        &[vec![circle([0.0, 0.0], 2.0, true)]],
+        &[vec![circle([0.5, 0.0], 2.0, true)]],
         &plain(),
         &pieces[1..],
     );

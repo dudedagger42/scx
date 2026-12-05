@@ -22,8 +22,12 @@
 //!   by its major radius times the axis's tip). Where the old plane cut the side at an angle
 //!   (inside the extent by the tolerance) and the new one is past it by the tolerance, no
 //!   extension of the side meets it; `largest` is the distance from the old plane to the end.
+//! - **A wall missed** ([`scx_local::missed_wall`], row `PF885`, the pin's `corner_refusal`,
+//!   #18252). Of the faces the join's refusal names, a moved face whose new surface is proved
+//!   apart from a kept cylinder or cone near the corner they shared with a plane: the wall
+//!   would have to be cut back or closed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::op::Cx;
 use scx_brep::{Brep, FaceId};
@@ -36,11 +40,13 @@ use crate::error::OffsetError;
 use crate::faces::offsets_by;
 use crate::surface::offset_over;
 
-/// The named refusal for the move of `asks` on `body`, if the band check or the side check
-/// finds one (module docs); `None` otherwise, and wherever a surface has no closed-form offset.
+/// The named refusal for the move of `asks` on `body`, if the band check, the side check or
+/// the wall check on the faces `found` (where the join found the change) finds one (module
+/// docs); `None` otherwise, and wherever a surface has no closed-form offset.
 pub(crate) fn named(
     body: &Brep,
     asks: &[(FaceId, Length)],
+    found: &[FaceId],
     cx: &mut Cx<'_>,
 ) -> Option<OffsetError> {
     let moved = moved_surfaces(body, asks, cx)?;
@@ -52,10 +58,22 @@ pub(crate) fn named(
             largest: Length::from_mm(largest),
         });
     }
-    past_side(body, &moved, tol).map(|(face, side, largest)| OffsetError::PastSide {
-        face,
-        side,
-        largest: Length::from_mm(largest),
+    if let Some((face, side, largest)) = past_side(body, &moved, tol) {
+        return Some(OffsetError::PastSide {
+            face,
+            side,
+            largest: Length::from_mm(largest),
+        });
+    }
+    // A kept wall the moved face no longer meets near their corner (`scx_local::missed_wall`).
+    let with: Vec<(FaceId, Surface)> = moved.into_iter().collect();
+    let found: BTreeSet<FaceId> = found.iter().copied().collect();
+    let m = scx_local::missed_wall(body, &with, &found).ok()??;
+    Some(OffsetError::MissesWall {
+        face: m.face,
+        wall: m.wall,
+        vertex: m.vertex,
+        clear: m.clear,
     })
 }
 

@@ -9,7 +9,7 @@ use scx_num::budget::Stopped;
 use scx_num::error::ErrorKind;
 use scx_num::units::{Length, Resolution};
 use scx_num::vector3d::Point3;
-use scx_planar::SegmentRef;
+use scx_planar::{PastError, SegmentRef};
 use scx_surface::SurfaceError;
 
 use scx_brep::PcurveWriteError;
@@ -55,27 +55,6 @@ pub enum TaperRefusal {
         /// The resolution.
         floor: Length,
     },
-    /// Two walls meet, or a wall closes, below the span's end, and the section goes on
-    /// in another shape (or closes in a shape other than a point or a segment): `at` is
-    /// the height above the start where they meet, the first event's exact root.
-    WallsMeet {
-        /// The height above the span's start.
-        at: Length,
-        /// Where, in space.
-        point: Point3,
-        /// The two segments whose walls meet (equal for an arc whose cone closes).
-        between: [SegmentRef; 2],
-    },
-    /// The walls of a corner [`Corner::Extend`](scx_planar::Corner::Extend) continues
-    /// part below the span's end: there they no longer meet, and nothing fills the gap.
-    CornerParts {
-        /// The height above the span's start.
-        at: Length,
-        /// Where, in space.
-        point: Point3,
-        /// The segment ending at the corner, and the one starting there.
-        between: [SegmentRef; 2],
-    },
     /// The drafted wall of an ellipse arc or a cubic folds below the span's end: its offset
     /// passes a radius of curvature on its side ([`scx_surface::DraftWall`]'s fold check).
     Folds {
@@ -116,6 +95,40 @@ pub enum TaperUnsupported {
         /// The two segments (equal for one).
         between: [SegmentRef; 2],
     },
+    /// The walls of a corner [`Corner::Extend`](scx_planar::Corner::Extend) continues
+    /// part below the span's end: there they no longer meet, and the rule has nothing to
+    /// fill the gap with.
+    CornerParts {
+        /// The height above the span's start.
+        at: Length,
+        /// Where, in space.
+        point: Point3,
+        /// The segment ending at the corner, and the one starting there (of the region
+        /// given, where the corner opened above an event).
+        between: [SegmentRef; 2],
+    },
+    /// In a region with an ellipse arc or a cubic, a wall's length or an arc's radius
+    /// reaches 0 below the span's end: that build has no event search and does not go on
+    /// past it (a region of lines and arcs goes on in stages).
+    WallsMeet {
+        /// The height above the span's start.
+        at: Length,
+        /// Where, in space.
+        point: Point3,
+        /// The two segments whose walls meet (equal for an arc whose cone closes).
+        between: [SegmentRef; 2],
+    },
+    /// Walls meet below the span's end and the section at that height makes no regions to
+    /// go on from ([`PastError`]): a hole touching the outer loop at a point, which no
+    /// region holds, or a meet the arrangement cannot settle.
+    Past {
+        /// The event's height above the span's start.
+        at: Length,
+        /// Where the walls meet, in space.
+        point: Point3,
+        /// Why.
+        why: PastError,
+    },
 }
 
 /// The constructor's own fault.
@@ -154,14 +167,15 @@ impl TaperError {
                 TaperRefusal::AngleOutOfRange { .. } => "AngleOutOfRange",
                 TaperRefusal::Resolution { .. } => "Resolution",
                 TaperRefusal::Span { .. } => "Span",
-                TaperRefusal::WallsMeet { .. } => "WallsMeet",
-                TaperRefusal::CornerParts { .. } => "CornerParts",
                 TaperRefusal::Folds { .. } => "Folds",
             },
             Self::Unsupported(u) => match u {
                 TaperUnsupported::GeneralCurve { .. } => "GeneralCurve",
                 TaperUnsupported::Seam { .. } => "Seam",
                 TaperUnsupported::Undecided { .. } => "Undecided",
+                TaperUnsupported::CornerParts { .. } => "CornerParts",
+                TaperUnsupported::WallsMeet { .. } => "WallsMeet",
+                TaperUnsupported::Past { .. } => "Past",
             },
             Self::Defect(d) => match d {
                 TaperDefect::Build(_) => "Build",
@@ -177,11 +191,20 @@ impl TaperError {
 impl fmt::Display for TaperError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Refused(TaperRefusal::WallsMeet { at, .. }) => {
-                write!(f, "two walls meet at height {} mm", at.mm())
-            }
-            Self::Refused(TaperRefusal::CornerParts { at, .. }) => {
+            Self::Unsupported(TaperUnsupported::WallsMeet { at, .. }) => write!(
+                f,
+                "two walls meet at height {} mm, past which a region with an ellipse arc or a cubic is not built",
+                at.mm()
+            ),
+            Self::Unsupported(TaperUnsupported::CornerParts { at, .. }) => {
                 write!(f, "the walls at a corner part at height {} mm", at.mm())
+            }
+            Self::Unsupported(TaperUnsupported::Past { at, why, .. }) => {
+                write!(
+                    f,
+                    "walls meet at height {} mm and the section there makes no regions: {why}",
+                    at.mm()
+                )
             }
             Self::Refused(TaperRefusal::Folds { at, radius, .. }) => write!(
                 f,

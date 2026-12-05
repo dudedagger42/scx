@@ -28,7 +28,8 @@ use std::borrow::Cow;
 use scx_boolean::{BooleanError, BooleanOp, boolean_all, section};
 use scx_brep::op::{Cx, Outcome};
 use scx_brep::{
-    Brep, Changes, Document, EdgeId, EdgeShape, Face, FaceId, FinishCause, TransformError,
+    Brep, Changes, Document, EdgeId, EdgeShape, Entity, Face, FaceId, FinishCause, TransformError,
+    VertexId,
 };
 use scx_curve::Curve;
 use scx_hlr::{HlrError, Lean, sweep_rim};
@@ -198,6 +199,54 @@ pub enum SweepSolidRefusal {
         /// The face.
         face: FaceId,
     },
+    /// [`sweep_selected`](crate::sweep_selected) was given no face, edge or vertex. The whole
+    /// body's sweep is [`sweep_solid`].
+    NothingSelected,
+    /// A selected face, edge or vertex is not one of the body's.
+    NotInBody {
+        /// The entity given.
+        entity: Entity,
+    },
+    /// A selected planar face of a solid is slid into its own body: the slab it sweeps
+    /// would lie inside the body, on the body's own faces (the pin's
+    /// `FaceSweptIntoBody`, not upstream).
+    IntoBody {
+        /// The face.
+        face: FaceId,
+        /// How far the slide runs against the face's outward normal, in millimetres.
+        depth: f64,
+    },
+    /// A selected face is slid or turned within the resolution of its own plane: it sweeps
+    /// no volume (the pin's `FaceTurnedInItsPlane`, not upstream; a slide along the
+    /// face is the same case).
+    InItsPlane {
+        /// The face.
+        face: FaceId,
+        /// A bound on how far the motion carries a point of the face out of its plane, in
+        /// millimetres.
+        drift: f64,
+    },
+    /// A selected edge between two planar faces of a solid is slid into the body or along
+    /// one of its faces: the face it sweeps would lie in the body or on its face (the pin's
+    /// `EdgeSweptOntoBody`, not upstream).
+    OntoBody {
+        /// The edge.
+        edge: EdgeId,
+        /// The larger of the slide's components along the two faces' outward normals, in
+        /// millimetres.
+        outward: f64,
+    },
+    /// A selected vertex lies on the turn's axis: it sweeps no edge.
+    OnAxis {
+        /// The vertex.
+        vertex: VertexId,
+    },
+    /// A selected edge meets the turn's axis past its ends, or lies along it: it would turn
+    /// about a point inside it (the pin's `RotOnCurve`).
+    MeetsAxis {
+        /// The edge.
+        edge: EdgeId,
+    },
 }
 
 /// What this build does not sweep yet.
@@ -298,6 +347,28 @@ pub enum SweepSolidUnsupported {
         /// The edge.
         edge: EdgeId,
     },
+    /// [`sweep_selected`](crate::sweep_selected) under a screw or a composed motion: only a
+    /// slide and a turn sweep a selection.
+    SelectionMotion,
+    /// Under a turn, a selected planar face whose plane does not hold the axis: it sweeps
+    /// no revolve of its region, and no other route is built.
+    OffMeridian {
+        /// The face.
+        face: FaceId,
+    },
+    /// A selected edge under a turn other than a line or a circular arc in a plane through
+    /// the axis, or an arc whose circle turns to a spindle torus: its surface of revolution
+    /// is not built yet.
+    TurnedEdge {
+        /// The edge.
+        edge: EdgeId,
+    },
+    /// A selected edge slid other than as a line, or a circle along its axis: its ruled
+    /// face is not built in the body yet.
+    SlidEdge {
+        /// The edge.
+        edge: EdgeId,
+    },
 }
 
 /// Why no swept body was made.
@@ -361,6 +432,21 @@ impl SweepSolidError {
             Self::Refused(SweepSolidRefusal::Composed) => "sweep_solid_composed",
             Self::Refused(SweepSolidRefusal::NoPieces) => "sweep_solid_no_pieces",
             Self::Refused(SweepSolidRefusal::NotSolid { .. }) => "sweep_solid_not_solid",
+            Self::Refused(SweepSolidRefusal::NothingSelected) => "sweep_selected_nothing",
+            Self::Refused(SweepSolidRefusal::NotInBody { .. }) => "sweep_selected_not_in_body",
+            Self::Refused(SweepSolidRefusal::IntoBody { .. }) => "sweep_selected_into_body",
+            Self::Refused(SweepSolidRefusal::InItsPlane { .. }) => "sweep_selected_in_its_plane",
+            Self::Refused(SweepSolidRefusal::OntoBody { .. }) => "sweep_selected_onto_body",
+            Self::Refused(SweepSolidRefusal::OnAxis { .. }) => "sweep_selected_on_axis",
+            Self::Refused(SweepSolidRefusal::MeetsAxis { .. }) => "sweep_selected_meets_axis",
+            Self::Unsupported(SweepSolidUnsupported::SelectionMotion) => "sweep_selected_motion",
+            Self::Unsupported(SweepSolidUnsupported::OffMeridian { .. }) => {
+                "sweep_selected_off_meridian"
+            }
+            Self::Unsupported(SweepSolidUnsupported::TurnedEdge { .. }) => {
+                "sweep_selected_turned_edge"
+            }
+            Self::Unsupported(SweepSolidUnsupported::SlidEdge { .. }) => "sweep_selected_slid_edge",
             Self::Unsupported(SweepSolidUnsupported::Surface { .. }) => "sweep_solid_surface",
             Self::Unsupported(SweepSolidUnsupported::Quadrics { .. }) => "sweep_solid_quadrics",
             Self::Unsupported(SweepSolidUnsupported::Lean { .. }) => "sweep_solid_lean",
@@ -458,6 +544,48 @@ impl fmt::Display for SweepSolidError {
             Self::Unsupported(SweepSolidUnsupported::Edge { .. }) => write!(
                 f,
                 "sweep_solid: an edge of a planar face is neither a line nor a circle"
+            ),
+            Self::Refused(SweepSolidRefusal::NothingSelected) => {
+                write!(f, "sweep_selected: no face, edge or vertex is selected")
+            }
+            Self::Refused(SweepSolidRefusal::NotInBody { .. }) => {
+                write!(f, "sweep_selected: a selected entity is not in the body")
+            }
+            Self::Refused(SweepSolidRefusal::IntoBody { depth, .. }) => write!(
+                f,
+                "sweep_selected: a selected face is slid {depth} mm into its own body"
+            ),
+            Self::Refused(SweepSolidRefusal::InItsPlane { drift, .. }) => write!(
+                f,
+                "sweep_selected: a selected face moves at most {drift} mm out of its own plane and sweeps no volume"
+            ),
+            Self::Refused(SweepSolidRefusal::OntoBody { outward, .. }) => write!(
+                f,
+                "sweep_selected: a selected edge is slid into the body or along its face (outward {outward} mm)"
+            ),
+            Self::Refused(SweepSolidRefusal::OnAxis { .. }) => write!(
+                f,
+                "sweep_selected: a selected vertex is on the turn's axis and sweeps no edge"
+            ),
+            Self::Refused(SweepSolidRefusal::MeetsAxis { .. }) => write!(
+                f,
+                "sweep_selected: a selected edge meets the turn's axis past its ends"
+            ),
+            Self::Unsupported(SweepSolidUnsupported::SelectionMotion) => write!(
+                f,
+                "sweep_selected: only a slide or a turn sweeps a selection"
+            ),
+            Self::Unsupported(SweepSolidUnsupported::OffMeridian { .. }) => write!(
+                f,
+                "sweep_selected: a selected face is turned about an axis outside its plane, not swept yet"
+            ),
+            Self::Unsupported(SweepSolidUnsupported::TurnedEdge { .. }) => write!(
+                f,
+                "sweep_selected: a selected edge is turned off a plane through the axis, or to a spindle torus, not built yet"
+            ),
+            Self::Unsupported(SweepSolidUnsupported::SlidEdge { .. }) => write!(
+                f,
+                "sweep_selected: a selected edge is slid other than as a line or a circle along its axis, not built yet"
             ),
             Self::Unsupported(SweepSolidUnsupported::Pipe { .. }) => write!(
                 f,
@@ -745,7 +873,11 @@ pub(crate) fn moved(body: &Brep, a: &Affine, doc: Document) -> Result<Brep, Swee
 /// (turned to lean with `v`) to the height of `v` across it, then sheared so the extrusion
 /// runs along `v`. `None` when `v` crosses the face's plane by no more than the resolution:
 /// such a prism has no thickness to add.
-fn prism(face: Face<'_>, v: Vec3, cx: &mut Cx<'_>) -> Result<Option<Brep>, SweepSolidError> {
+pub(crate) fn prism(
+    face: Face<'_>,
+    v: Vec3,
+    cx: &mut Cx<'_>,
+) -> Result<Option<Brep>, SweepSolidError> {
     let doc = *cx.doc;
     let Surface::Plane(plane) = face.surface() else {
         return Err(SweepSolidError::Defect {
@@ -845,7 +977,7 @@ pub(crate) fn face_region(
     let outer = it.next().ok_or(SweepSolidError::Defect {
         why: "a planar face has no loop",
     })?;
-    Region::new(outer, it.collect(), res).map_err(|e| SweepSolidError::Make(e.into()))
+    Region::new_collapsing(outer, it.collect(), res).map_err(|e| SweepSolidError::Make(e.into()))
 }
 
 /// A quadric face's surface, as its centre (or apex, or a point of its axis) and shape.

@@ -1,0 +1,751 @@
+// Written for solidcorex. Apache-2.0.
+//! A NURBS face read as a round the pin's way (`blend/identify_fillet.rs`,
+//! `SmFace::IdentifyFillet`): the module docs' fourth route, [`Identified::Sampled`].
+//!
+//! For each parameter direction in turn as the rails' direction, the face's surface's two
+//! boundary iso curves across it are the presumed rails. They must be distinct (a face
+//! closed across its ribs is no round), and each must carry an outer-loop edge of the face
+//! that is manifold and proved tangent to the face across it, its midpoint within ten zones
+//! of the iso curve. The faces across those edges are the supports. The ribs (the iso curves
+//! of constant rail parameter at the domain's ends and at each interior knot) then classify
+//! the round: each a fillet cross section of one shape (a point, a line, an arc or a curve
+//! within the zone of one, or the G1, G2 or G3 end interpolant), of constant radius when all
+//! agree within a zone (the pin's constant chord, `rdDist`, and its solver type are read by
+//! no caller of the round and are not kept). A face whose rails are found but whose ribs are
+//! of no one shape is still a round, of no shape (the pin's "other"). A face that reads as a
+//! round both ways takes the direction of the smaller of two radii, else the one the surface
+//! is larger along.
+//!
+//! **Sampled.** Only the ribs at the knots are read, and each shape test reads its rib at
+//! samples (ten for an arc, ten for an interpolant's gap, as the pin's): between them the
+//! surface is not shown to be the round. [`Owed::FilletRibs`](scx_num::cert::Owed) names the
+//! proof owed.
+//!
+//! **Not the pin's.** The rails' tangency within the pin's 5 degrees proved
+//! ([`tangent`]), not sampled; rails taken manifold, as the pin's one caller
+//! (offset) asks; a line rib read by its control points ([`Curve::line_within`]) where the
+//! pin also asks constant speed; a point rib read by its control points; feet found by the
+//! certified curve search, not from a guess; the radii range of a variable round
+//! (`find_fillet_min_max_radii`, `calculate_fillet_radius`) not read: no pin caller asks for
+//! it.
+//!
+//! [`Identified::Sampled`]: super::Identified::Sampled
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use scx_brep::{Brep, EdgeId, EdgeShape, FaceId};
+use scx_curve::{Curve, CurveError};
+use scx_num::budget::{Budget, Stop};
+use scx_num::domain::ParamDomain;
+use scx_num::extent1d::Extent1d;
+use scx_num::extent2d::Extent2d;
+use scx_num::fmath;
+use scx_num::vector3d::{Point3, Vec3};
+use scx_nurbs::{Approach, KnotVector, NurbsCurve};
+use scx_nurbs_surface::{NurbsSurface, ParamAxis};
+use scx_surface::{Aim, seam_angle};
+use scx_surface::{Surface, SurfaceError};
+
+use crate::error::LocalError;
+use crate::replace::absent;
+
+/// The pin's `SM_EFF_ZERO` (`math.rs`).
+const EFF_ZERO: f64 = 1.0e-12;
+/// The pin's `SM_EFF_ZERO_SQRT` (`math.rs`).
+const EFF_ZERO_SQRT: f64 = 1.0e-6;
+/// The pin's reach of a rail edge: its midpoint within ten of its tolerances of the iso
+/// curve (`identify_fillet_u_or_v`, `ten_tol`).
+const RAIL_REACH: f64 = 10.0;
+/// The pin's angle tolerance, degrees, of the circle through a rib's end points and tangents
+/// (`test_for_fillet_cross_section`, `crv_angle_tol_deg`).
+const CIRCLE_ANGLE_DEG: f64 = 1.0;
+/// The pin's tangency of a rail edge, radians: `IdentifyFilletOptions::tangency_tol_deg`, 5
+/// degrees, as its offset asks.
+const RAIL_TANGENCY: f64 = 5.0 * core::f64::consts::PI / 180.0;
+/// The pin's sample counts: an arc's (`IsArc(10, ..)`) and an interpolant's gap
+/// (`CurveMaxDistanceBetween(.., 10, ..)`).
+const SAMPLES: usize = 10;
+
+/// A rib's shape as a fillet cross section (the pin's `rlFilletCrossSection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shape {
+    /// A rational arc (`0`).
+    Circular,
+    /// A polynomial curve within the zone of an arc (`1`).
+    NearCircular,
+    /// A line (`2`).
+    Linear,
+    /// The G1 (cubic), G2 (quintic) or G3 (degree 7) end interpolant (`3`, `4`, `5`), by its
+    /// degree.
+    Blend(u8),
+    /// A point (`10`).
+    Degenerate,
+}
+
+/// A rib read as a fillet cross section (`test_for_fillet_cross_section`).
+struct Section {
+    shape: Shape,
+    /// The arc's radius, or that of the circle through its ends and tangents; `0` without.
+    radius: f64,
+}
+
+/// A NURBS face read as a round.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct NurbsRound {
+    /// The rail edges on the low and the high boundary iso curve.
+    pub(super) rails: [Vec<EdgeId>; 2],
+    /// The ribs' one shape; none when they have none (the pin's "other", `6`).
+    pub(super) shape: Option<Shape>,
+    /// The constant radius, when every rib has it.
+    pub(super) radius: Option<f64>,
+}
+
+/// `f` (on `s`) read as a round (module docs), or `None`. `tangent` proves an edge tangent,
+/// charging the budget it is given.
+///
+/// # Errors
+///
+/// [`LocalError::Stopped`]; a defect where an iso curve or an interpolant cannot be built.
+pub(super) fn read(
+    body: &Brep,
+    f: FaceId,
+    s: &NurbsSurface<3>,
+    zone: f64,
+    tangent: &mut dyn FnMut(EdgeId, &mut Budget) -> Result<bool, LocalError>,
+    (budget, stop): (&mut Budget, &Stop),
+) -> Result<Option<NurbsRound>, LocalError> {
+    if !(s.knot_vector(ParamAxis::U).is_clamped() && s.knot_vector(ParamAxis::V).is_clamped()) {
+        // (the boundary iso curves of an unclamped net are not its rows)
+        return Ok(None);
+    }
+    let mut cx = Reading {
+        body,
+        f,
+        s,
+        zone,
+        tangent,
+        budget,
+        stop,
+    };
+    let u = cx.one_way(ParamAxis::U)?;
+    let v = cx.one_way(ParamAxis::V)?;
+    Ok(match (u, v) {
+        (None, None) => None,
+        (Some(u), None) => Some(u),
+        (None, Some(v)) => Some(v),
+        (Some(u), Some(v)) => {
+            // A round both ways: the ribs' direction has the smaller of two radii; else the
+            // rails run the way the surface is larger.
+            let along_u = if let (Some(a), Some(b)) = (u.radius, v.radius) {
+                a < b
+            } else {
+                let [su, sv] = cx.sizes()?;
+                su > sv
+            };
+            Some(if along_u { u } else { v })
+        }
+    })
+}
+
+struct Reading<'a, 'b> {
+    body: &'a Brep,
+    f: FaceId,
+    s: &'a NurbsSurface<3>,
+    zone: f64,
+    tangent: &'b mut dyn FnMut(EdgeId, &mut Budget) -> Result<bool, LocalError>,
+    budget: &'b mut Budget,
+    stop: &'b Stop,
+}
+
+/// The other parameter direction.
+const fn other(a: ParamAxis) -> ParamAxis {
+    match a {
+        ParamAxis::U => ParamAxis::V,
+        ParamAxis::V => ParamAxis::U,
+    }
+}
+
+const fn point(p: [f64; 3]) -> Point3 {
+    Point3::new(p[0], p[1], p[2])
+}
+
+const fn vec(p: [f64; 3]) -> Vec3 {
+    Vec3::new(p[0], p[1], p[2])
+}
+
+impl Reading<'_, '_> {
+    /// The iso curve where `axis` is `t`.
+    fn iso(&self, axis: ParamAxis, t: f64) -> Result<Arc<NurbsCurve<3>>, LocalError> {
+        Ok(Arc::new(self.s.iso(axis, t).map_err(SurfaceError::from)?))
+    }
+
+    /// The distance from `p` to its foot on `c`.
+    fn gap(&mut self, c: &Arc<NurbsCurve<3>>, p: Point3) -> Result<f64, LocalError> {
+        let c = Curve::Nurbs(Arc::clone(c));
+        Ok(c.invert_within(p, None, self.budget, self.stop)?
+            .foot()
+            .distance)
+    }
+
+    /// The face read with its rails along `rail` (`identify_fillet_u_or_v`).
+    fn one_way(&mut self, rail: ParamAxis) -> Result<Option<NurbsRound>, LocalError> {
+        let (lo, hi) = self.s.knot_vector(other(rail)).ends();
+        let rails = [self.iso(other(rail), lo)?, self.iso(other(rail), hi)?];
+        // The rails must be distinct: a round is not closed across its ribs.
+        let [low, high] = &rails;
+        let mid = point(
+            low.point(low.domain().mid(), Approach::Above)
+                .map_err(CurveError::from)?,
+        );
+        if self.gap(high, mid)? < self.zone {
+            return Ok(None);
+        }
+        let face = self
+            .body
+            .face(self.f)
+            .ok_or_else(|| absent(self.f.into()))?;
+        let Some(outer) = face.loops().next() else {
+            return Ok(None);
+        };
+        let mut found: [Vec<EdgeId>; 2] = [Vec::new(), Vec::new()];
+        let reach = RAIL_REACH * self.zone;
+        for u in outer.uses() {
+            let e = u.record().edge;
+            let edge = self.body.edge(e).ok_or_else(|| absent(e.into()))?;
+            let others = edge.fins().filter(|x| x.face != self.f).count();
+            if others != 1 || edge.fins().count() != 2 {
+                continue;
+            }
+            let EdgeShape::Curve { curve, interval } = edge.shape() else {
+                continue;
+            };
+            if !(self.tangent)(e, self.budget)? {
+                continue;
+            }
+            let mid = curve.point(interval.mid());
+            for (side, r) in found.iter_mut().zip(&rails) {
+                if self.gap(r, mid)? < reach {
+                    side.push(e);
+                }
+            }
+        }
+        if found.iter().any(Vec::is_empty) {
+            return Ok(None);
+        }
+        let (shape, radius) = match self.ribs(rail)? {
+            Some((shape, radius)) => (Some(shape), radius),
+            None => (None, None),
+        };
+        Ok(Some(NurbsRound {
+            rails: found,
+            shape,
+            radius,
+        }))
+    }
+
+    /// The ribs' one shape and their constant radius, or `None` when they are of no one
+    /// shape (`test_for_fillet_surface_u_or_v`).
+    fn ribs(&mut self, rail: ParamAxis) -> Result<Option<(Shape, Option<f64>)>, LocalError> {
+        let kv = self.s.knot_vector(rail);
+        let (lo, hi) = kv.ends();
+        let Some(first) = self.section(&self.iso(rail, lo)?)? else {
+            return Ok(None);
+        };
+        let Some(last) = self.section(&self.iso(rail, hi)?)? else {
+            return Ok(None);
+        };
+        if last.shape != first.shape {
+            return Ok(None);
+        }
+        let mut constant = first.radius != 0.0 && (first.radius - last.radius).abs() <= self.zone;
+        for t in interior(kv) {
+            let Some(rib) = self.section(&self.iso(rail, t)?)? else {
+                return Ok(None);
+            };
+            if rib.shape != first.shape {
+                return Ok(None);
+            }
+            if (first.radius - rib.radius).abs() > self.zone {
+                constant = false;
+            }
+        }
+        Ok(Some((first.shape, constant.then_some(first.radius))))
+    }
+
+    /// `c` read as a fillet cross section within the zone, or `None`
+    /// (`test_for_fillet_cross_section`).
+    fn section(&mut self, c: &Arc<NurbsCurve<3>>) -> Result<Option<Section>, LocalError> {
+        if degenerate(c) {
+            return Ok(Some(Section {
+                shape: Shape::Degenerate,
+                radius: 0.0,
+            }));
+        }
+        let domain = c.domain();
+        let tol = self.zone;
+        let a = c
+            .derivs::<4>(domain.min(), Approach::Above)
+            .map_err(CurveError::from)?;
+        let b = c
+            .derivs::<4>(domain.max(), Approach::Below)
+            .map_err(CurveError::from)?;
+        if Curve::Nurbs(Arc::clone(c))
+            .line_within(domain, tol)
+            .is_some()
+        {
+            return Ok(Some(Section {
+                shape: Shape::Linear,
+                radius: 0.0,
+            }));
+        }
+        if let Some(radius) = arc(c, tol) {
+            return Ok(Some(Section {
+                shape: if c.is_rational() {
+                    Shape::Circular
+                } else {
+                    Shape::NearCircular
+                },
+                radius,
+            }));
+        }
+        let ends = [point(a[0]), point(b[0])];
+        let radius = circle_through(ends, [vec(a[1]), vec(b[1])], CIRCLE_ANGLE_DEG).unwrap_or(0.0);
+        let mid = point(
+            c.point(domain.mid(), Approach::Above)
+                .map_err(CurveError::from)?,
+        );
+        for degree in [3_u8, 5, 7] {
+            let blend = hermite(&a, &b, degree)?;
+            let at = |t: f64| -> Result<Point3, LocalError> {
+                Ok(point(
+                    blend.point(t, Approach::Above).map_err(CurveError::from)?,
+                ))
+            };
+            if mid.distance(at(0.5)?) >= tol {
+                continue;
+            }
+            // The pin's gap: the interpolant at ten samples, each to its foot on the rib.
+            let mut far = 0.0_f64;
+            for i in 0..SAMPLES {
+                let q = at(fraction(i))?;
+                far = far.max(self.gap(c, q)?);
+            }
+            if far < tol {
+                return Ok(Some(Section {
+                    shape: Shape::Blend(degree),
+                    radius,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The surface's size along u and along v: the chord lengths through five points of its
+    /// middle iso curves (the pin's `approximate_size`).
+    fn sizes(&self) -> Result<[f64; 2], LocalError> {
+        let d = self.s.domain();
+        let along = |c: &NurbsCurve<3>| -> Result<f64, LocalError> {
+            let dom = c.domain();
+            let mut last: Option<Point3> = None;
+            let mut sum = 0.0;
+            for i in 0..5_u32 {
+                let t = dom.min() + dom.length() * f64::from(i) / 4.0;
+                let p = point(c.point(t, Approach::Above).map_err(CurveError::from)?);
+                sum += last.map_or(0.0, |q| q.distance(p));
+                last = Some(p);
+            }
+            Ok(sum)
+        };
+        let su = along(&*self.iso(ParamAxis::V, d.y_interval().mid())?)?;
+        let sv = along(&*self.iso(ParamAxis::U, d.x_interval().mid())?)?;
+        Ok([su, sv])
+    }
+}
+
+/// `i` of [`SAMPLES`] spread over `[0, 1]`, the last at `1` exactly.
+fn fraction(i: usize) -> f64 {
+    if i + 1 >= SAMPLES {
+        1.0
+    } else {
+        f64::from(u32::try_from(i).unwrap_or(0))
+            / f64::from(u32::try_from(SAMPLES - 1).unwrap_or(1))
+    }
+}
+
+/// The distinct interior knots of `kv`.
+fn interior(kv: &KnotVector) -> Vec<f64> {
+    let (lo, hi) = kv.ends();
+    let mut out: Vec<f64> = Vec::new();
+    for &k in kv.knots() {
+        if k > lo && k < hi && out.last() != Some(&k) {
+            out.push(k);
+        }
+    }
+    out
+}
+
+/// Whether `n` is one point: every control point within the pin's zero, scaled to the
+/// first's size, of the first (its convex hull is then that small).
+fn degenerate(n: &NurbsCurve<3>) -> bool {
+    let pts = n.points();
+    let Some(&first) = pts.first() else {
+        return true;
+    };
+    let p0 = point(first);
+    let scaled = EFF_ZERO * (1.0 + p0.x.abs().max(p0.y.abs()).max(p0.z.abs()));
+    pts.iter().all(|&p| point(p).distance(p0) <= scaled)
+}
+
+/// The radius of the circle `n` lies on within `tol`, by the pin's samples (`is_arc_base`):
+/// the circle through its points at 0, 0.45 and 0.9 of its domain, each of ten samples
+/// within `tol` of its radius and of its plane; the mean radius.
+fn arc(n: &NurbsCurve<3>, tol: f64) -> Option<f64> {
+    let dom = n.domain();
+    let at = |f: f64| {
+        n.point(dom.min() + dom.length() * f, Approach::Above)
+            .ok()
+            .map(point)
+    };
+    let (p1, p2, p3) = (at(0.0)?, at(0.45)?, at(0.9)?);
+    let (v1, v2) = (p2 - p1, p3 - p1);
+    let approx = p1.distance(p2) + p2.distance(p3);
+    let z = v1.cross(v2);
+    let zz = z.length_squared();
+    if v1.length_squared() < EFF_ZERO * EFF_ZERO || zz < EFF_ZERO * EFF_ZERO {
+        return None;
+    }
+    let centre =
+        p1 + (z.cross(v1) * v2.length_squared() + v2.cross(z) * v1.length_squared()) / (2.0 * zz);
+    let radius = centre.distance(p1);
+    if radius > approx / EFF_ZERO_SQRT {
+        return None;
+    }
+    let unit = z / zz.sqrt();
+    let mut sum = radius;
+    for i in 1..SAMPLES {
+        let p = at(fraction(i))?;
+        let r = p.distance(centre);
+        if (r - radius).abs() > tol || (p - centre).dot(unit).abs() > tol {
+            return None;
+        }
+        sum += r;
+    }
+    Some(sum / f64::from(u32::try_from(SAMPLES).unwrap_or(1)))
+}
+
+/// The radius of the circle through `p[0]` with tangent `t[0]` and through `p[1]`, when its
+/// radius at `p[1]` is square to `t[1]` within `angle_deg` (`circle_from_points_tangents`).
+fn circle_through(p: [Point3; 2], t: [Vec3; 2], angle_deg: f64) -> Option<f64> {
+    let norm = t[0].cross(t[1]);
+    if norm.length_squared() < EFF_ZERO * EFF_ZERO {
+        return None;
+    }
+    let mut line = norm.cross(t[0]);
+    if line.dot(p[1] - p[0]) < 0.0 {
+        line = -line;
+    }
+    let line = line / line.length();
+    let d = p[0] - p[1];
+    // `|p0 + s line - p1| = s`: `s^2 (line.line - 1) + 2 s d.line + d.d = 0`. With a unit
+    // `line` the square term is rounding, so the pin's quadratic solve keeps the linear root.
+    let (a, b, c) = (line.dot(line) - 1.0, 2.0 * d.dot(line), d.dot(d));
+    let s = if a.abs() < EFF_ZERO {
+        if b.abs() < EFF_ZERO {
+            return None;
+        }
+        -c / b
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 {
+            return None;
+        }
+        let q = disc.sqrt();
+        ((-b - q) / (2.0 * a)).min((-b + q) / (2.0 * a))
+    };
+    if s.abs() < EFF_ZERO {
+        return None;
+    }
+    let centre = p[0] + line * s;
+    let to = p[1] - centre;
+    let l = to.length() * t[1].length();
+    if l == 0.0 {
+        return None;
+    }
+    let angle = fmath::acos((to.dot(t[1]) / l).clamp(-1.0, 1.0)).to_degrees();
+    ((angle - 90.0).abs() <= angle_deg).then_some(s)
+}
+
+/// The end interpolant of `degree` (3, 5 or 7) on `[0, 1]` through the jets `a` and `b`
+/// (point and derivatives): the pin's `create_interpolating_curve` with two points,
+/// uniform, which is one Bezier piece.
+fn hermite(a: &[[f64; 3]; 4], b: &[[f64; 3]; 4], degree: u8) -> Result<NurbsCurve<3>, LocalError> {
+    let (p0, p1) = (vec(a[0]), vec(b[0]));
+    let (t0, t1) = (vec(a[1]), vec(b[1]));
+    let (s0, s1) = (vec(a[2]), vec(b[2]));
+    let (j0, j1) = (vec(a[3]), vec(b[3]));
+    let n = f64::from(degree);
+    let (n1, n2) = (n * (n - 1.0), n * (n - 1.0) * (n - 2.0));
+    let pts: Vec<Vec3> = match degree {
+        3 => vec![p0, p0 + t0 / n, p1 - t1 / n, p1],
+        5 => vec![
+            p0,
+            p0 + t0 / n,
+            p0 + t0 * (2.0 / n) + s0 / n1,
+            p1 - t1 * (2.0 / n) + s1 / n1,
+            p1 - t1 / n,
+            p1,
+        ],
+        _ => vec![
+            p0,
+            p0 + t0 / n,
+            p0 + t0 * (2.0 / n) + s0 / n1,
+            p0 + t0 * (3.0 / n) + s0 * (3.0 / n1) + j0 / n2,
+            p1 - t1 * (3.0 / n) + s1 * (3.0 / n1) - j1 / n2,
+            p1 - t1 * (2.0 / n) + s1 / n1,
+            p1 - t1 / n,
+            p1,
+        ],
+    };
+    let d = usize::from(degree);
+    let mut knots = vec![0.0; d + 1];
+    knots.extend(std::iter::repeat_n(1.0, d + 1));
+    let kv = KnotVector::new(d, knots).map_err(CurveError::from)?;
+    Ok(
+        NurbsCurve::new(kv, pts.iter().map(|p| [p.x, p.y, p.z]).collect(), None)
+            .map_err(CurveError::from)?,
+    )
+}
+
+/// Whether the faces across `e` are proved tangent along it within the pin's 5 degrees
+/// ([`RAIL_TANGENCY`]), by the certified largest angle of their normals
+/// (`scx_surface::seam_angle`) over their exact NURBS images. An analytic face's image is
+/// taken over its box; where the kind is closed (a turned face), the edge is read in two
+/// halves, each over an image a turn wide centred on the half, so no image's own seam lies
+/// on the piece it is read along. Not proved (undecided within the budget, or no bound to be
+/// had) is not tangent, as the pin skips an edge its test rejects.
+///
+/// # Errors
+///
+/// [`LocalError::Stopped`]; a defect for an edge or face the body does not have.
+pub(super) fn tangent(
+    body: &Brep,
+    e: EdgeId,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, LocalError> {
+    let edge = body.edge(e).ok_or_else(|| absent(e.into()))?;
+    let EdgeShape::Curve { curve, interval } = edge.shape() else {
+        return Ok(false);
+    };
+    let faces: Vec<FaceId> = edge.fins().map(|x| x.face).collect();
+    let [a, b] = faces[..] else {
+        return Ok(false);
+    };
+    let mut sides = Vec::with_capacity(2);
+    for f in [a, b] {
+        let face = body.face(f).ok_or_else(|| absent(f.into()))?;
+        let Some(over) = face.uv_box() else {
+            return Ok(false);
+        };
+        sides.push((face.surface(), one_turn(face.surface(), over)));
+    }
+    let closed = sides
+        .iter()
+        .any(|(s, _)| !matches!(s, Surface::Nurbs(_)) && periodic(s));
+    let pieces = if closed {
+        let mid = interval.mid();
+        vec![
+            Extent1d::new(interval.min(), mid),
+            Extent1d::new(mid, interval.max()),
+        ]
+    } else {
+        vec![Some(*interval)]
+    };
+    for piece in pieces {
+        let Some(piece) = piece else {
+            return Ok(false);
+        };
+        let at = curve.point(piece.mid());
+        let mut images = Vec::with_capacity(2);
+        for (s, over) in &sides {
+            let image = match s {
+                Surface::Nurbs(n) => (**n).clone(),
+                other => {
+                    let Some(window) = centred(other, *over, at, budget, stop)? else {
+                        return Ok(false);
+                    };
+                    other.to_nurbs(&window)?
+                }
+            };
+            images.push(image);
+        }
+        let [sa, sb] = &images[..] else {
+            return Ok(false);
+        };
+        match seam_angle(
+            curve,
+            &piece,
+            [sa, sb],
+            Aim::Against(RAIL_TANGENCY),
+            budget,
+            stop,
+        ) {
+            Ok(angle) if angle.exceeds(RAIL_TANGENCY) == Some(false) => {}
+            Err(_) if stop.check().is_err() => return Err(LocalError::Stopped),
+            Ok(_) | Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether either direction of `s` is closed.
+fn periodic(s: &Surface) -> bool {
+    let d = s.domain();
+    matches!(d.u, ParamDomain::Periodic { .. }) || matches!(d.v, ParamDomain::Periodic { .. })
+}
+
+/// `over` with each periodic direction of `s` put as the turn centred on the foot of `at`
+/// (the face's box is at most a turn there); `None` where the foot cannot be had.
+fn centred(
+    s: &Surface,
+    over: Extent2d,
+    at: Point3,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Extent2d>, LocalError> {
+    if !periodic(s) {
+        return Ok(Some(over));
+    }
+    let Ok(inv) = s.invert(at, None, None, budget, stop) else {
+        if stop.check().is_err() {
+            return Err(LocalError::Stopped);
+        }
+        return Ok(None);
+    };
+    let uv = inv.foot().at;
+    let d = s.domain();
+    let turn = |dom: &ParamDomain, e: Extent1d, c: f64| match *dom {
+        ParamDomain::Periodic { period, .. } => {
+            Extent1d::new(c - 0.5 * period, c + 0.5 * period).unwrap_or(e)
+        }
+        _ => e,
+    };
+    Ok(Some(Extent2d::from_intervals(
+        turn(&d.u, over.x_interval(), uv.x),
+        turn(&d.v, over.y_interval(), uv.y),
+    )))
+}
+
+/// `over` with each periodic direction held to one turn: a face's box passes a whole turn
+/// only by the rounding of its ends, which the kind's `to_nurbs` refuses.
+pub(crate) fn one_turn(s: &Surface, over: Extent2d) -> Extent2d {
+    let d = s.domain();
+    let held = |dom: &ParamDomain, e: Extent1d| match *dom {
+        ParamDomain::Periodic { period, .. } if e.length() > period => {
+            Extent1d::new(e.min(), e.min() + period).unwrap_or(e)
+        }
+        _ => e,
+    };
+    Extent2d::from_intervals(held(&d.u, over.x_interval()), held(&d.v, over.y_interval()))
+}
+
+/// The faces across `rails` from `f`.
+pub(super) fn supports(body: &Brep, f: FaceId, rails: &[Vec<EdgeId>; 2]) -> BTreeSet<FaceId> {
+    rails
+        .iter()
+        .flatten()
+        .filter_map(|&e| body.edge(e))
+        .flat_map(|e| e.fins().map(|x| x.face).collect::<Vec<_>>())
+        .filter(|&g| g != f)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    /// A quarter circle's end points and tangents are on one circle, of its radius.
+    #[test]
+    fn a_quarter_circle_s_ends_and_tangents_give_its_radius() {
+        let p = [Point3::new(2.0, 0.0, 0.0), Point3::new(0.0, 2.0, 0.0)];
+        let t = [Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.0, 0.0)];
+        let r = circle_through(p, t, CIRCLE_ANGLE_DEG).unwrap();
+        assert!((r - 2.0).abs() < 1e-12, "{r}");
+    }
+
+    /// Tangents whose far end is not square to the circle's radius give no circle.
+    #[test]
+    fn tangents_off_the_circle_give_none() {
+        let p = [Point3::new(2.0, 0.0, 0.0), Point3::new(0.0, 2.0, 0.0)];
+        let t = [Vec3::new(0.0, 1.0, 0.0), Vec3::new(-1.0, 0.3, 0.0)];
+        assert!(circle_through(p, t, CIRCLE_ANGLE_DEG).is_none());
+    }
+
+    /// Each interpolant holds the end jets it is built from.
+    #[test]
+    fn the_interpolants_hold_their_end_jets() {
+        let a = [
+            [0.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [0.5, -1.0, 0.0],
+            [0.1, 0.0, 0.3],
+        ];
+        let b = [
+            [3.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [-0.5, 0.0, 0.2],
+            [0.0, 0.4, 0.0],
+        ];
+        for (degree, order) in [(3_u8, 2), (5, 3), (7, 4)] {
+            let h = hermite(&a, &b, degree).unwrap();
+            let s = h.derivs::<4>(0.0, Approach::Above).unwrap();
+            let e = h.derivs::<4>(1.0, Approach::Below).unwrap();
+            for k in 0..order {
+                for i in 0..3 {
+                    assert!((s[k][i] - a[k][i]).abs() < 1e-12, "{degree} {k}");
+                    assert!((e[k][i] - b[k][i]).abs() < 1e-12, "{degree} {k}");
+                }
+            }
+        }
+    }
+
+    /// A rational quarter circle is an arc of its radius; a wavy cubic is not.
+    #[test]
+    fn a_rational_quarter_circle_is_an_arc() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let kv = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let q = NurbsCurve::new(
+            kv,
+            vec![[3.0, 0.0, 1.0], [3.0, 3.0, 1.0], [0.0, 3.0, 1.0]],
+            Some(vec![1.0, w, 1.0]),
+        )
+        .unwrap();
+        let r = arc(&q, 1e-9).unwrap();
+        assert!((r - 3.0).abs() < 1e-12, "{r}");
+        let kv = KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let c = NurbsCurve::new(
+            kv,
+            vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 2.0, 0.0],
+                [2.0, -2.0, 0.0],
+                [3.0, 0.0, 0.0],
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(arc(&c, 1e-6).is_none());
+    }
+
+    /// A point rib is degenerate; a short segment is not.
+    #[test]
+    fn a_point_rib_is_degenerate() {
+        let kv = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let p = NurbsCurve::new(kv.clone(), vec![[1.0, 2.0, 3.0]; 2], None).unwrap();
+        assert!(degenerate(&p));
+        let s = NurbsCurve::new(kv, vec![[1.0, 2.0, 3.0], [1.0, 2.0, 3.001]], None).unwrap();
+        assert!(!degenerate(&s));
+    }
+}

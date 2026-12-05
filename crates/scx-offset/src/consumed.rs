@@ -1,0 +1,346 @@
+// Written for solidcorex. Apache-2.0.
+//! Consumed protrusions (the pin's `offset_executive/consumed.rs` and `clip.rs`, research 88
+//! "offset port slice 12 as built"): an inward shell of a body with a protrusion thinner than
+//! twice the wall, standing beyond a planar shoulder, whose own faces the wall's offset turns
+//! inside out (a flange with a rounded end: the round's radius collapses).
+//!
+//! **The protrusion.** Two planes of the body, neither open, whose material sides face each
+//! other (outward normals opposite): the *seed* and the *persistent* wall, at most twice the
+//! wall apart. The protrusion is the faces reached from the seed across edges, never the
+//! persistent wall nor an open face, that lie in the slab between the two planes. It stands
+//! beyond a *shoulder*: a plane neighbour of the seed, not parallel to it, with every face of
+//! the protrusion on its outer side (the edge between seed and shoulder is then concave).
+//! It is one only when it borders the persistent wall, that wall has one loop, none of its
+//! planes is square to both seed and shoulder (a pillar, walled by its own sides, whose
+//! collapse is the walls meeting across it), and every face it borders is a plane, not open.
+//!
+//! **Certificate.** Every face outside the protrusion is a plane that is either square to the
+//! shoulder (a wall running out along its normal) or wholly on its inner side; every edge
+//! outside it is on the inner side, or a line along the shoulder's normal between two such
+//! walls ending on the protrusion (a seam running out with it). So beyond the shoulder the
+//! body is the protrusion and the walls running through it: the body without the protrusion
+//! is the body cut at the shoulder. The protrusion's faces lie in the slab: the planes',
+//! cylinders' and cones' by their edges, each arc over its own angles (a ruled face's extent
+//! along a direction is its boundary's), a sphere's by its ball, a NURBS face's by its control
+//! net over its uv box.
+//!
+//! **The shell.** The protrusion's faces are deleted ([`scx_local::delete_faces`]: the
+//! shoulder runs on to the persistent wall), as long as protrusions are found (each pass
+//! deletes faces, so at most the body's face count of passes); the source left is offset,
+//! and the shell is the whole body, the protrusion solid, less that offset: within the slab
+//! no point is further than the wall from the slab's faces, so no cavity is lost.
+//!
+//! Called where the offset of the whole body collapses or changes topology and the other
+//! routes declined; the shells that build keep their route. Not built: protrusions bordered
+//! by a curved face, or a shoulder whose far side has other geometry.
+
+use std::collections::BTreeSet;
+
+use scx_brep::op::{Cx, Done};
+use scx_brep::{Brep, EdgeShape, Face, FaceId};
+use scx_curve::Curve;
+use scx_local::LocalError;
+use scx_num::extent1d::Extent1d;
+use scx_num::math::EFF_ZERO_RAD;
+use scx_num::units::Length;
+use scx_num::vector3d::{Alignment, Point3, Vec3};
+use scx_surface::Surface;
+
+use crate::error::OffsetError;
+use crate::join::{Join, offset_faces_by};
+use crate::shell::{Shelled, by_boolean};
+use crate::thin::{net_hull, outward_plane};
+
+/// A face's plane: a point on it and its unit normal pointing away from the material.
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    o: Point3,
+    n: Vec3,
+}
+
+impl Side {
+    fn of(face: Face<'_>) -> Option<Self> {
+        outward_plane(face).map(|(o, n)| Self { o, n })
+    }
+
+    /// How far `q`'s extent `(lo, hi)` along `n` reaches beyond the plane.
+    fn beyond(self, (lo, hi): (f64, f64)) -> (f64, f64) {
+        let at = self.n.dot(self.o.to_vec());
+        (lo - at, hi - at)
+    }
+}
+
+/// The values `o + a cos t + b sin t` takes over the angles `interval` of a circle or ellipse
+/// arc (its points read along `u`), as `(value, slack)` pairs for [`extent`]: at both ends, and
+/// at the turning angles `atan2(b, a)` and that plus a half turn where they lie inside; the
+/// whole conic, `o` give or take `hypot(a, b)`, where the interval is a turn or more. A
+/// rounding of each value is the slack, so the bounds hold.
+fn conic_reach(o: f64, a: f64, b: f64, interval: Extent1d) -> Vec<(f64, f64)> {
+    use core::f64::consts::{PI, TAU};
+    use scx_num::fmath::{atan2, cos, hypot, sin};
+    let amp = hypot(a, b);
+    let slack = 8.0 * f64::EPSILON * (o.abs() + amp);
+    let (lo, hi) = (interval.min(), interval.max());
+    if !(hi - lo).is_finite() || hi - lo >= TAU {
+        return vec![(o, amp + slack)];
+    }
+    let at = |t: f64| o + a * cos(t) + b * sin(t);
+    let mut out = vec![(at(lo), slack), (at(hi), slack)];
+    let top = atan2(b, a);
+    for turn in [top, top + PI] {
+        // the angle's copy in [lo, lo + 2 pi)
+        let k = ((turn - lo) / TAU).floor();
+        let t = turn - k * TAU;
+        if t > lo && t < hi {
+            out.push((at(t), slack));
+        }
+    }
+    out
+}
+
+/// Bounds on `u · q` over every point `q` of `face` (module docs), or `None` where the face
+/// or one of its edges is of a kind not read.
+pub(crate) fn extent(face: Face<'_>, u: Vec3) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut take = |m: f64, r: f64| {
+        lo = lo.min(m - r);
+        hi = hi.max(m + r);
+    };
+    match face.surface() {
+        Surface::Plane(_) | Surface::Cylinder(_) | Surface::Cone(_) => {
+            for e in face.uses().map(scx_brep::Use::edge) {
+                match e.shape() {
+                    EdgeShape::Collapsed => take(u.dot(e.start().point().to_vec()), 0.0),
+                    EdgeShape::Curve { curve, interval } => match curve {
+                        Curve::Line(_) => {
+                            take(u.dot(e.start().point().to_vec()), 0.0);
+                            take(u.dot(e.end().point().to_vec()), 0.0);
+                        }
+                        Curve::Circle(c) => {
+                            let (fx, fy) = (c.frame().x().as_vec(), c.frame().y().as_vec());
+                            let (r, s) = (c.radius().mm(), c.sense().sign());
+                            let o = u.dot(c.frame().origin().to_vec());
+                            for (m, h) in
+                                conic_reach(o, r * fx.dot(u), r * s * fy.dot(u), *interval)
+                            {
+                                take(m, h);
+                            }
+                        }
+                        Curve::Ellipse(c) => {
+                            let (fx, fy) = (c.frame().x().as_vec(), c.frame().y().as_vec());
+                            let (a, b) = (c.semi_x().mm(), c.semi_y().mm() * c.sense().sign());
+                            let o = u.dot(c.frame().origin().to_vec());
+                            for (m, h) in conic_reach(o, a * fx.dot(u), b * fy.dot(u), *interval) {
+                                take(m, h);
+                            }
+                        }
+                        _ => return None,
+                    },
+                }
+            }
+        }
+        Surface::Sphere(s) => take(u.dot(s.frame().origin().to_vec()), s.radius().mm()),
+        Surface::Nurbs(s) => {
+            let positive = s
+                .weights()
+                .is_none_or(|w| w.points().iter().all(|&x| x > 0.0));
+            if !positive {
+                return None;
+            }
+            let uv = face.uv_box()?.intersect(s.domain())?;
+            for p in net_hull(s, uv, 1)? {
+                take(u.dot(p.to_vec()), 0.0);
+            }
+        }
+        _ => return None,
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// The faces of `body` across an edge from `f`, `f` itself left out.
+fn neighbours(body: &Brep, f: FaceId) -> BTreeSet<FaceId> {
+    body.face(f)
+        .into_iter()
+        .flat_map(|face| face.uses().flat_map(|u| u.edge().fins().map(|x| x.face)))
+        .filter(|&g| g != f)
+        .collect()
+}
+
+/// The faces of a protrusion of `body` the inward wall `wall > 0` consumes (module docs), the
+/// first found; `None` when there is none.
+fn protrusion(body: &Brep, opened: &BTreeSet<FaceId>, wall: f64) -> Option<Vec<FaceId>> {
+    let tol = body.resolution().xsect().mm();
+    let planes: Vec<(FaceId, Side)> = body
+        .faces()
+        .filter(|f| !opened.contains(&f.id()))
+        .filter_map(|f| Side::of(f).map(|s| (f.id(), s)))
+        .collect();
+    let plane = |f: FaceId| planes.iter().find(|&&(g, _)| g == f).map(|&(_, s)| s);
+    for &(seed, a) in &planes {
+        for &(persistent, p) in &planes {
+            if seed == persistent || a.n.alignment(p.n, EFF_ZERO_RAD) != Alignment::Opposite {
+                continue;
+            }
+            let gap = -p.n.dot(a.o - p.o);
+            if !(gap > tol && gap <= 2.0 * wall + tol) {
+                continue;
+            }
+            // Between the two planes: the height above the persistent wall, inward.
+            let in_slab = |f: FaceId| {
+                body.face(f)
+                    .and_then(|face| extent(face, -p.n))
+                    .is_some_and(|(lo, hi)| {
+                        let at = -p.n.dot(p.o.to_vec());
+                        lo - at >= -tol && hi - at <= gap + tol
+                    })
+            };
+            if !in_slab(seed) {
+                continue;
+            }
+            let mut group: Vec<FaceId> = vec![seed];
+            let mut at = 0;
+            while let Some(&f) = group.get(at) {
+                for g in neighbours(body, f) {
+                    if g != persistent && !opened.contains(&g) && !group.contains(&g) && in_slab(g)
+                    {
+                        group.push(g);
+                    }
+                }
+                at += 1;
+            }
+            let inside: BTreeSet<FaceId> = group.iter().copied().collect();
+            let border: BTreeSet<FaceId> = group
+                .iter()
+                .flat_map(|&f| neighbours(body, f))
+                .filter(|g| !inside.contains(g))
+                .collect();
+            let one_loop = body.face(persistent).is_some_and(|f| f.loops().len() == 1);
+            if !border.contains(&persistent)
+                || !one_loop
+                || border.iter().any(|&g| plane(g).is_none())
+            {
+                continue;
+            }
+            for s in neighbours(body, seed)
+                .into_iter()
+                .filter(|g| *g != persistent && !inside.contains(g))
+                .filter_map(plane)
+            {
+                if a.n.alignment(s.n, EFF_ZERO_RAD) != Alignment::Neither {
+                    continue;
+                }
+                let beyond = group.iter().all(|&f| {
+                    body.face(f)
+                        .and_then(|face| extent(face, s.n))
+                        .is_some_and(|x| s.beyond(x).0 >= -tol)
+                });
+                let pillar = group.iter().filter(|&&f| f != seed).any(|&f| {
+                    plane(f).is_some_and(|q| {
+                        q.n.is_perpendicular_to(a.n, EFF_ZERO_RAD)
+                            && q.n.is_perpendicular_to(s.n, EFF_ZERO_RAD)
+                    })
+                });
+                if beyond && !pillar && clear_beyond(body, &inside, s, tol) {
+                    return Some(group);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Whether everything of `body` outside the faces `inside` stays on the inner side of the
+/// shoulder `s`, but for walls square to it and their seams along its normal ending on
+/// `inside` (module docs).
+fn clear_beyond(body: &Brep, inside: &BTreeSet<FaceId>, s: Side, tol: f64) -> bool {
+    let along = |f: FaceId| {
+        body.face(f)
+            .and_then(Side::of)
+            .is_some_and(|q| q.n.is_perpendicular_to(s.n, EFF_ZERO_RAD))
+    };
+    let faces = body.faces().filter(|f| !inside.contains(&f.id())).all(|f| {
+        Side::of(f).is_some()
+            && (along(f.id()) || extent(f, s.n).is_some_and(|x| s.beyond(x).1 <= tol))
+    });
+    faces
+        && body
+            .edges()
+            .filter(|e| e.fins().all(|x| !inside.contains(&x.face)))
+            .all(|e| {
+                let (p, q) = (e.start().point(), e.end().point());
+                let (hp, hq) = (s.n.dot(p - s.o), s.n.dot(q - s.o));
+                let line = matches!(
+                    e.shape(),
+                    EdgeShape::Curve {
+                        curve: Curve::Line(_),
+                        ..
+                    }
+                );
+                if line && hp.max(hq) <= tol {
+                    return true;
+                }
+                let top = if hp >= hq { e.start() } else { e.end() };
+                line && e.fins().all(|x| along(x.face))
+                    && (q - p).alignment(s.n, EFF_ZERO_RAD) != Alignment::Neither
+                    && top
+                        .edges()
+                        .any(|g| g.fins().any(|x| inside.contains(&x.face)))
+            })
+}
+
+/// The inward shell of `body` by the wall `thickness` with `opened` open, its consumed
+/// protrusions left solid (module docs): the body less the offset of the body without them.
+/// `None` when there is none, or a step refuses (the caller's refusal stands); a stop or an
+/// exhausted budget is returned.
+///
+/// # Errors
+///
+/// [`OffsetError::Stopped`] and [`OffsetError::Exhausted`] from any step.
+pub(crate) fn shell_without_consumed(
+    body: &Brep,
+    opened: &BTreeSet<FaceId>,
+    thickness: Length,
+    cx: &mut Cx<'_>,
+) -> Result<Option<Done<Shelled>>, OffsetError> {
+    let wall = -thickness.mm();
+    if wall <= 0.0 {
+        return Ok(None);
+    }
+    let kept = |e: OffsetError| match e {
+        OffsetError::Stopped | OffsetError::Exhausted => Err(e),
+        _ => Ok(None),
+    };
+    let mut source: Option<Brep> = None;
+    let mut work = 0_u64;
+    for _ in 0..body.faces().len() {
+        let on = source.as_ref().unwrap_or(body);
+        let Some(faces) = protrusion(on, opened, wall) else {
+            break;
+        };
+        let cut = match scx_local::delete_faces(on, &faces, cx) {
+            Ok(d) => d,
+            Err(LocalError::Stopped) => return Err(OffsetError::Stopped),
+            Err(_) => return Ok(None),
+        };
+        work = work.saturating_add(cut.report.work);
+        source = Some(cut.body);
+    }
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let asks: Vec<(FaceId, Length)> = source
+        .faces()
+        .map(Face::id)
+        .filter(|f| !opened.contains(f))
+        .map(|f| (f, thickness))
+        .collect();
+    let other = match offset_faces_by(&source, &asks, Join::Extend, cx) {
+        Ok(o) => o,
+        Err(e) => return kept(e),
+    };
+    let work = work.saturating_add(other.report.work);
+    match by_boolean(body, &other, opened, thickness.mm(), work, cx) {
+        Ok(done) => Ok(Some(done)),
+        Err(e) => kept(e),
+    }
+}

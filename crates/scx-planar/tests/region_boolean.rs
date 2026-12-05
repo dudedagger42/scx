@@ -1105,3 +1105,80 @@ fn a_closed_loops_area_does_not_depend_on_where_it_lies() {
         );
     }
 }
+
+/// The pin's `a_strip_no_wider_than_the_tolerance_reads_back_whole` (SolidCraft #24489): a
+/// 10 x 1 block with a strip `w` wide standing on one end up to y = 30, united and intersected
+/// with itself from each of its starts. `Region::new` refuses a strip no wider than the
+/// resolution (its end is a segment no longer than it); the reader of a sheet,
+/// `Region::new_collapsing`, merges that end away, so a strip of every width reads back: whole
+/// at `10 + 29 w` where it is wider than the resolution and, where it is not, as the block alone:
+/// the strip, no wider than the resolution, is a sliver within the resolution of its own side
+/// that the reader drops (`without_short`), which moves the area by `29 w` at most and no
+/// boundary point by more than the resolution.
+#[test]
+fn a_strip_of_any_width_reads_back() {
+    let mut collapsed = 0;
+    for w in [0.0002, 0.0005, 0.001] {
+        for tol in [1e-4, 2.6e-4, 1e-3] {
+            let r = Resolution::new(Length::from_mm(tol)).unwrap();
+            let corners = [
+                p(0.0, 0.0),
+                p(10.0, 0.0),
+                p(10.0, 1.0),
+                p(w, 1.0),
+                p(w, 30.0),
+                p(0.0, 30.0),
+            ];
+            let narrow = Region::new(poly(&corners), vec![], r).is_err();
+            collapsed += usize::from(narrow);
+            let a = Region::new_collapsing(poly(&corners), vec![], r).unwrap();
+            for s in 0..corners.len() {
+                let mut turned = corners.to_vec();
+                turned.rotate_left(s);
+                let b = Region::new_collapsing(poly(&turned), vec![], r).unwrap();
+                for op in [RegionOp::Intersect, RegionOp::Union] {
+                    let out = boolean(&[&a], &[&b], op, r, &mut Budget::unlimited(), &Stop::new())
+                        .unwrap_or_else(|e| panic!("w {w} tol {tol} start {s} {op:?}: {e}"));
+                    assert_eq!(out.len(), 1, "w {w} tol {tol} {op:?}");
+                    let (got, want) = (out[0].region.area(), 10.0 + 29.0 * w);
+                    let allowed = if narrow { 29.0 * w * 1.0001 } else { 1e-9 };
+                    assert!(
+                        (got - want).abs() <= allowed,
+                        "w {w} tol {tol} start {s} {op:?}: {got} for {want}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        collapsed > 0,
+        "some strips are narrower than the resolution"
+    );
+}
+
+/// A chain of short segments goes whole, and a loop of none comes back as it was.
+#[test]
+fn short_segments_go_whole_and_others_stay() {
+    use scx_planar::{is_short, without_short};
+    let square = poly(&[p(0.0, 0.0), p(5.0, 0.0), p(5.0, 5.0), p(0.0, 5.0)]);
+    assert_eq!(without_short(square.clone(), 1e-3), square);
+    let nicked = poly(&[
+        p(0.0, 0.0),
+        p(5.0, 0.0),
+        p(5.0, 5.0),
+        p(0.0003, 5.0),
+        p(0.0002, 5.0),
+        p(0.0, 5.0),
+    ]);
+    let kept = without_short(nicked.clone(), 1.5e-4);
+    assert_eq!(kept.len(), 5, "only the 1e-4 step is short at 1.5e-4");
+    let kept = without_short(nicked, 4e-4);
+    assert_eq!(kept.len(), 4, "the chain of 1e-4 and 2e-4 steps goes whole");
+    // an arc turning less than half a turn is short by its end, a whole circle never
+    let tiny = Segment::arc(p(0.0, 0.0), p(1.0, 0.0), p(1.0, 1e-5), Sense::Forward);
+    assert!(is_short(&tiny, 2e-5) && !is_short(&tiny, 5e-6));
+    assert!(!is_short(
+        &Segment::circle(p(0.0, 0.0), 1e-9, Sense::Forward),
+        1.0
+    ));
+}

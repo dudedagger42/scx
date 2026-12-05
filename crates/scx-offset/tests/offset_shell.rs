@@ -1067,9 +1067,17 @@ fn a_round_ending_on_the_opening_drops_out_past_the_wall() {
             "{e:?}"
         );
     }
-    // A wall past the whole puck has no cavity: refused, not the body.
+    // A wall past the whole puck has no cavity: refused, not the body. Both rounds drop
+    // (the `drop` module), and the sharp puck's offset by 2.5 loses its side between the
+    // passing caps: the change of topology is the refusal.
     let e = with_cx(|cx| shell(&b, &[], mm(-2.5), Join::Extend, cx)).unwrap_err();
-    assert!(matches!(e, OffsetError::WallTooThin { .. }), "{e:?}");
+    assert!(
+        matches!(
+            e,
+            OffsetError::Unsupported(OffsetUnsupported::TopologyChanges { .. })
+        ),
+        "{e:?}"
+    );
 }
 
 // ---- the rounded wall (research 74 §95, CO17) ----

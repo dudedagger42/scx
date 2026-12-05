@@ -38,6 +38,21 @@
 //! | [`Corners::is_open`]        | `is_open` (its `INWARD` tolerance becomes the region's zone)    |
 //! | [`Corners::sharpest`]       | `sharpest_turn` (an angle, not a length-scaled cross product)   |
 //! | [`SectionBox`], [`SectionBox::passage`], [`Passage::exit`] | `exit_through_box`        |
+//! | [`SectionBox::reach`]       | `reach_through_box`, `slab_exits`, `nearest`                    |
+//! | [`RoundBar`], [`RoundBar::exit`] | `exit_through_round`                                       |
+//! | [`reach_through_rounds`]    | `reach_through_rounds`                                          |
+//!
+//! **The reach** of a member's end ([`SectionBox::reach`], [`reach_through_rounds`]): the
+//! farthest any point of its section runs on along the member before it leaves the box round
+//! another's section, or the round bar about another's line, the pin's #23490. A point's exit
+//! from a box is the nearer of its two slabs' far crossings, each affine in the point, so over
+//! a rectangle it is greatest at a corner or where an edge crosses the line on which the two
+//! are equal. A point's exit from a bar is the farther root of a quadratic, concave along an
+//! edge, so it is greatest at an end of the edge, where its derivative is zero, or where the
+//! line just touches the bar, each a root of a quadratic in the edge's parameter. As for the
+//! passage, a slab or a bar the line runs exactly along never stops it, where the pin took
+//! `1e-9` of the direction's square part as along: a line nearly along it has a far crossing,
+//! which is the geometry.
 //!
 //! Not ported: the winding sum (the region is already counter-clockwise), the record types.
 
@@ -46,7 +61,7 @@ use scx_num::fmath;
 use scx_num::frame::Sense;
 use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
-use scx_num::vector3d::{Point3, UnitVec3, Vec3};
+use scx_num::vector3d::{Point3, UnitVec3, Vec3, sqrt};
 use scx_planar::{Region, Segment};
 
 /// Why corners were not measured or a box not made: one typed cause.
@@ -74,6 +89,16 @@ pub enum CornersError {
         /// The deviation (mm).
         deviation: f64,
     },
+    /// A round bar the end lies in has a radius that is not finite and positive.
+    Radius {
+        /// The radius (mm).
+        radius: f64,
+    },
+    /// The farthest reach asked is negative.
+    Most {
+        /// The reach (mm).
+        most: f64,
+    },
 }
 
 impl CornersError {
@@ -95,6 +120,8 @@ impl CornersError {
             Self::ZeroDirection => "zero_direction",
             Self::DegenerateBox { .. } => "degenerate_box",
             Self::NotRectangle { .. } => "not_rectangle",
+            Self::Radius { .. } => "radius",
+            Self::Most { .. } => "most",
         }
     }
 }
@@ -116,6 +143,13 @@ impl core::fmt::Display for CornersError {
             Self::NotRectangle { deviation } => {
                 write!(f, "the corners are {deviation} from a rectangle")
             }
+            Self::Radius { radius } => {
+                write!(
+                    f,
+                    "a round bar's radius {radius} is not finite and positive"
+                )
+            }
+            Self::Most { most } => write!(f, "the farthest reach {most} is negative"),
         }
     }
 }
@@ -390,4 +424,239 @@ impl SectionBox {
         }
         Ok(Passage { enter, exit })
     }
+
+    /// The far crossing of each slab by the line through `p` along unit `t`, `None` for a slab
+    /// it runs exactly along: affine in `p` (the pin's `slab_exits`).
+    fn slab_exits(&self, p: Point3, t: UnitVec3) -> [Option<f64>; 2] {
+        let from = p - self.origin;
+        let mut out = [None; 2];
+        for ((o, n), len) in out.iter_mut().zip(&self.axes).zip(self.length) {
+            let rate = t.as_vec().dot(n.as_vec());
+            if rate != 0.0 {
+                let s = from.dot(n.as_vec());
+                *o = Some(((0.0 - s) / rate).max((len - s) / rate));
+            }
+        }
+        out
+    }
+
+    /// The farthest any point of a member's end leaves the box along `toward`: over `end` and
+    /// the rectangles `sections` (each one's corners in order, placed square to the line at
+    /// `end`), a point's exit the nearer of its two slab crossings ([`Passage::exit`] for a
+    /// point whose line meets the box). `None` where every point's line runs along both slabs
+    /// (the pin's `reach_through_box`, #23490).
+    ///
+    /// # Errors
+    ///
+    /// [`CornersError::NotFinite`] for a non-finite `end`, `toward` or corner,
+    /// [`CornersError::ZeroDirection`] for a `toward` with no length.
+    pub fn reach(
+        &self,
+        end: Point3,
+        toward: Vec3,
+        sections: &[[Point3; 4]],
+    ) -> Result<Option<f64>, CornersError> {
+        if !(end.is_finite()
+            && toward.is_finite()
+            && sections.iter().flatten().all(|p| p.is_finite()))
+        {
+            return Err(CornersError::NotFinite);
+        }
+        let t = toward.normalized().ok_or(CornersError::ZeroDirection)?;
+        let exit = |p: Point3| nearest(self.slab_exits(p, t));
+        let mut reach = exit(end);
+        let mut take = |s: Option<f64>| {
+            if let Some(s) = s.filter(|s| s.is_finite()) {
+                reach = Some(reach.map_or(s, |r: f64| r.max(s)));
+            }
+        };
+        for section in sections {
+            for (&p, &q) in section.iter().zip(section.iter().cycle().skip(1)) {
+                take(exit(p));
+                // Where the two slab crossings are equal along the edge `p + u (q - p)`.
+                if let ([Some(p1), Some(p2)], [Some(q1), Some(q2)]) =
+                    (self.slab_exits(p, t), self.slab_exits(q, t))
+                {
+                    let u = (p2 - p1) / ((q1 - p1) - (q2 - p2));
+                    if u > 0.0 && u < 1.0 {
+                        take(exit(p + (q - p) * u));
+                    }
+                }
+            }
+        }
+        Ok(reach)
+    }
+}
+
+/// The nearer of two slab crossings, `None` where the line runs along both.
+fn nearest([x, y]: [Option<f64>; 2]) -> Option<f64> {
+    match (x, y) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (one, None) | (None, one) => one,
+    }
+}
+
+/// A round bar: the cylinder of `radius` about the line through `a` and `b`, without end.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoundBar {
+    /// One end of the axis.
+    pub a: Point3,
+    /// The other end of the axis.
+    pub b: Point3,
+    /// The radius (mm).
+    pub radius: f64,
+}
+
+impl RoundBar {
+    /// How far along `toward` from `start` its line leaves the bar: the farther root `s` of
+    /// `|((start + s t) - a)⊥| = radius`, `t` the unit `toward` and `⊥` the part square to the
+    /// axis (the pin's `exit_through_round`). `None` where the line misses the bar, runs
+    /// exactly along it, or the axis's ends are one point.
+    ///
+    /// # Errors
+    ///
+    /// [`CornersError::NotFinite`] for a non-finite `start`, `toward` or axis end,
+    /// [`CornersError::ZeroDirection`] for a `toward` with no length, [`CornersError::Radius`]
+    /// for a radius not finite and positive.
+    pub fn exit(&self, start: Point3, toward: Vec3) -> Result<Option<f64>, CornersError> {
+        if !(self.radius.is_finite() && self.radius > 0.0) {
+            return Err(CornersError::Radius {
+                radius: self.radius,
+            });
+        }
+        if !(start.is_finite() && toward.is_finite() && self.a.is_finite() && self.b.is_finite()) {
+            return Err(CornersError::NotFinite);
+        }
+        let t = toward.normalized().ok_or(CornersError::ZeroDirection)?;
+        let Some(w) = (self.b - self.a).normalized() else {
+            return Ok(None);
+        };
+        let square = |v: Vec3| v - w.as_vec() * v.dot(w.as_vec());
+        let p = square(start - self.a);
+        let c = square(t.as_vec());
+        let aa = c.dot(c);
+        if aa == 0.0 {
+            return Ok(None);
+        }
+        let bb = 2.0 * p.dot(c);
+        let cc = p.dot(p) - self.radius * self.radius;
+        let disc = bb * bb - 4.0 * aa * cc;
+        if disc < 0.0 {
+            return Ok(None);
+        }
+        let s = (-bb + sqrt(disc)) / (2.0 * aa);
+        Ok(s.is_finite().then_some(s))
+    }
+}
+
+/// How far past `end` along `toward` a member's end is built to leave the round bars `rounds`
+/// that `end` lies in: the farthest any point of its section runs on before it leaves such a
+/// bar's far side, the section bounded by `sections` (each a rectangle's corners in order,
+/// placed square to the line at `end`), and `end` itself. Bars `end` lies outside of are not
+/// met. At least 0, at most `most` (the member's own length: a far side that far off is no
+/// joint its end makes). The pin's `reach_through_rounds` (#23490).
+///
+/// Along an edge `p(u) = P + u E` a point's exit is concave in `u`: greatest at an end, where
+/// its derivative is zero (`(m.k)^2 = beta^2 (|c|^2 r^2 - |m|^2)`), or where the line just
+/// touches the bar (`|m|^2 = |c|^2 r^2`), with `m = c x q(u)`, `k = c x E⊥`, `beta = c.E⊥`, `c`
+/// the direction's part square to the axis. Each is a root of a quadratic in `u`, taken with
+/// its vertex too: a double root rounds its discriminant below 0 as often as above, and the
+/// vertex is where it lies. Every candidate is a point of the edge, so an extra one never makes
+/// the reach too far.
+///
+/// # Errors
+///
+/// [`CornersError::NotFinite`] for a non-finite `end`, `toward`, `most` or corner,
+/// [`CornersError::Most`] for a negative `most`, [`CornersError::ZeroDirection`] for a
+/// `toward` with no length, [`CornersError::Radius`] for a bad radius of a bar `end` lies in.
+pub fn reach_through_rounds(
+    end: Point3,
+    toward: Vec3,
+    sections: &[[Point3; 4]],
+    rounds: &[RoundBar],
+    most: f64,
+) -> Result<f64, CornersError> {
+    if !(end.is_finite()
+        && toward.is_finite()
+        && most.is_finite()
+        && sections.iter().flatten().all(|p| p.is_finite()))
+    {
+        return Err(CornersError::NotFinite);
+    }
+    if most < 0.0 {
+        return Err(CornersError::Most { most });
+    }
+    let t = toward.normalized().ok_or(CornersError::ZeroDirection)?;
+    let mut reach = 0.0_f64;
+    for bar in rounds {
+        // The nearest point of the axis's segment to `end`: a bar the end isn't in is not met.
+        let axis = bar.b - bar.a;
+        let aa = axis.dot(axis);
+        let along = if aa > 0.0 {
+            ((end - bar.a).dot(axis) / aa).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let off = end - (bar.a + axis * along);
+        let gap = off.length();
+        if gap.is_nan() || gap > bar.radius {
+            continue;
+        }
+        if !(bar.radius.is_finite() && bar.radius > 0.0) {
+            return Err(CornersError::Radius { radius: bar.radius });
+        }
+        let Some(w) = axis.normalized() else { continue };
+        let square = |v: Vec3| v - w.as_vec() * v.dot(w.as_vec());
+        let c = square(t.as_vec());
+        let cc = c.dot(c);
+        if cc == 0.0 {
+            continue;
+        }
+        let rr = cc * bar.radius * bar.radius;
+        // The exit of a point whose part square to the axis, from the axis, is `q`.
+        let exit = |q: Vec3| {
+            let m = c.cross(q);
+            let d = rr - m.dot(m);
+            (d >= 0.0)
+                .then(|| (-c.dot(q) + sqrt(d)) / cc)
+                .filter(|s| s.is_finite())
+        };
+        if let Some(s) = exit(square(end - bar.a)) {
+            reach = reach.max(s);
+        }
+        for rect in sections {
+            for (&p, &next) in rect.iter().zip(rect.iter().cycle().skip(1)) {
+                let e = square(next - p);
+                let q0 = square(p - bar.a);
+                let (m0, k, beta) = (c.cross(q0), c.cross(e), c.dot(e));
+                let (kk, mk, m0m0) = (k.dot(k), m0.dot(k), m0.dot(m0));
+                let mut us = vec![0.0, 1.0];
+                let mut roots = |qa: f64, qb: f64, qc: f64| {
+                    // (the pin's guard against a vanishing leading coefficient)
+                    if qa.abs() > 1e-300 {
+                        us.push(-qb / (2.0 * qa));
+                        let disc = qb * qb - 4.0 * qa * qc;
+                        if disc >= 0.0 {
+                            let r = sqrt(disc);
+                            us.extend([(-qb - r) / (2.0 * qa), (-qb + r) / (2.0 * qa)]);
+                        }
+                    }
+                };
+                // Where the exit's derivative along the edge is zero.
+                roots(
+                    kk * (kk + beta * beta),
+                    2.0 * mk * (kk + beta * beta),
+                    mk * mk - beta * beta * (rr - m0m0),
+                );
+                // Where the line just touches the bar.
+                roots(kk, 2.0 * mk, m0m0 - rr);
+                for u in us.into_iter().filter(|u| (0.0..=1.0).contains(u)) {
+                    if let Some(s) = exit(q0 + e * u) {
+                        reach = reach.max(s);
+                    }
+                }
+            }
+        }
+    }
+    Ok(reach.max(0.0).min(most))
 }

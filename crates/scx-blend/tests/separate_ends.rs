@@ -31,6 +31,7 @@ use scx_curve::Line;
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::error::ErrorKind;
+use scx_num::fmath::{cos, sin};
 use scx_num::frame::Frame;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
@@ -199,7 +200,7 @@ fn assert_vol(b: &Brep, want: f64, what: &str) {
 fn too_large(e: &InsertError) -> (EdgeId, f64) {
     assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
     match e {
-        InsertError::TooLarge { edge, fits } => (*edge, *fits),
+        InsertError::TooLarge { edge, fits, .. } => (*edge, *fits),
         other => panic!("{other}"),
     }
 }
@@ -228,6 +229,79 @@ fn foot_blends_stop_at_a_through_cut_corner() {
             assert_ne!(
                 edge_through(&built, [10.0, 10.0, 2.0]),
                 edge_through(&built, [10.0, 10.0, 5.0 + s])
+            );
+        }
+    }
+}
+
+/// The z range of the vertices of the faces lying in the plane `axis = 10` (x for 0, y for
+/// 1) with x and y in [10, 15]: the opening's wall there, and a cap beside it.
+fn on_wall_plane(b: &Brep, axis: usize) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    for f in b.faces() {
+        let pts: Vec<Point3> = f
+            .uses()
+            .flat_map(|u| u.edge().ends())
+            .filter_map(|v| b.vertex(v).map(scx_brep::Vertex::point))
+            .collect();
+        let c = |p: &Point3| [p.x, p.y, p.z];
+        let flat = pts.iter().all(|p| (c(p)[axis] - 10.0).abs() < 1e-9);
+        let across = pts
+            .iter()
+            .all(|p| (10.0 - 1e-9..=15.0 + 1e-9).contains(&c(p)[1 - axis]));
+        if flat && across && !pts.is_empty() {
+            let lo = pts.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+            let hi = pts.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+            out.push([lo, hi]);
+        }
+    }
+    out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    out
+}
+
+/// The pin blends the two foot edges in two passes, the one earlier in the body's edge list
+/// first (`SeparateEndGroups::build`), and builds the second round's cap into the opening's
+/// wall flush with it, while at 5, where each floor spoke is the whole rim, the first cap
+/// stays a face of its own beside its wall (row `PF993`). scx builds the later round's (the
+/// larger edge id's) cap into its wall: the wall then runs from the plate's bottom up to the
+/// cap's top, the other cap stands on its wall, and the counts are the pin's, in both orders.
+/// (Short of the rim both caps go into their walls, row `PF1018`:
+/// [`caps_on_split_spokes_are_both_built_into_their_walls`].)
+#[test]
+fn the_later_rounds_cap_is_built_into_its_wall() {
+    for (kind, s, counts) in [
+        (Kind::Round, 5.0, [16, 39, 24]),
+        (Kind::Chamfer, 5.0, [16, 39, 24]),
+    ] {
+        for reverse in [false, true] {
+            let b = post_foot(true);
+            let mut es = foot_edges(&b);
+            // the round along x = 10 caps on y = 10, the one along y = 10 on x = 10
+            let later = usize::from(es[0] > es[1]);
+            if reverse {
+                es.reverse();
+            }
+            let built = run(&b, &[kind.ask(&es, s)]).unwrap();
+            let what = format!("{kind:?} {s} reverse {reverse}");
+            assert_vol(&built, BASE + 20.0 * kind.area(s), &what);
+            let got = [
+                built.faces().len(),
+                built.edges().len(),
+                built.vertices().count(),
+            ];
+            assert_eq!(got, counts, "{what}");
+            let top = 4.0 + s;
+            let near =
+                |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+            let grown = on_wall_plane(&built, later);
+            assert!(
+                grown.len() == 1 && near(grown[0], [0.0, top]),
+                "{what}: {grown:?}"
+            );
+            let apart = on_wall_plane(&built, 1 - later);
+            assert!(
+                apart.len() == 2 && near(apart[0], [0.0, 4.0]) && near(apart[1], [4.0, top]),
+                "{what}: {apart:?}"
             );
         }
     }
@@ -483,5 +557,142 @@ fn foot_blends_build_beside_a_curved_face_their_box_test_cannot_clear() {
             12_900.0 + extra + 20.0 * kind.area(2.0),
             &format!("{kind:?}"),
         );
+    }
+}
+
+/// The pin's `post_foot_blends_at_a_triangular_opening`: the opening a right triangle with
+/// its right angle at the post's corner, its legs along the opening's two walls there.
+fn post_foot_triangle() -> Brep {
+    use scx_num::vector2d::Point2;
+    use scx_testkit::bodies::made::{Region, Segment, Span};
+    let doc = Document::default();
+    let p = [
+        Point2::new(10.0, 10.0),
+        Point2::new(15.0, 10.0),
+        Point2::new(10.0, 15.0),
+    ];
+    let sides = (0..3)
+        .map(|i| Segment::line(p[i], p[(i + 1) % 3]))
+        .collect();
+    let region = Region::new(sides, vec![], doc.resolution()).unwrap();
+    let frame = Frame::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let span = Span::new(Length::from_mm(-1.0), Length::from_mm(5.0));
+    let cut = made::extrude(&region, &frame, span, &doc).unwrap().body;
+    combine(&post_foot(false), &cut, BooleanOp::Subtract)
+}
+
+/// Where each floor spoke splits the rim (any size short of 5), the pin builds both caps into
+/// their walls (row `PF1018`): the triangular opening, the pin's own test at 4.2, and the
+/// square one read from its record, at 2, 3, 4.2 and 4.99, all have both caps in their walls
+/// and no vertex where the post's foot met the opening, the walls meeting along one edge
+/// from the plate's bottom to the caps' tops. Counts measured with the pin's own build:
+/// 15/39/25 for the square, 14/36/23 for the triangle (one wall fewer). The volume is the
+/// plate and post less the opening with the section along both 10-long foot edges.
+#[test]
+fn caps_on_split_spokes_are_both_built_into_their_walls() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    for (triangle, kind, s, counts) in [
+        (false, Kind::Round, 2.0, [15, 39, 25]),
+        (false, Kind::Chamfer, 4.2, [15, 39, 25]),
+        (true, Kind::Chamfer, 4.2, [14, 36, 23]),
+        (true, Kind::Round, 4.2, [14, 36, 23]),
+        (true, Kind::Round, 2.0, [14, 36, 23]),
+    ] {
+        for reverse in [false, true] {
+            let b = if triangle {
+                post_foot_triangle()
+            } else {
+                post_foot(true)
+            };
+            let mut es = foot_edges(&b);
+            if reverse {
+                es.reverse();
+            }
+            let built = run(&b, &[kind.ask(&es, s)]).unwrap();
+            let what = format!("{kind:?} {s} triangle {triangle} reverse {reverse}");
+            // the triangle takes half the square's 5 x 5 x 4 from the plate
+            let base = if triangle { BASE + 50.0 } else { BASE };
+            assert_vol(&built, base + 20.0 * kind.area(s), &what);
+            let got = [
+                built.faces().len(),
+                built.edges().len(),
+                built.vertices().count(),
+            ];
+            assert_eq!(got, counts, "{what}");
+            for axis in [0, 1] {
+                let wall = on_wall_plane(&built, axis);
+                assert!(
+                    wall.len() == 1 && near(wall[0], [0.0, 4.0 + s]),
+                    "{what}: {wall:?}"
+                );
+            }
+            assert!(!has_vertex(&built, [10.0, 10.0, 4.0]), "{what}");
+        }
+    }
+}
+
+/// `p` turned by `t` radians about the z axis.
+fn turned(t: f64, p: [f64; 3]) -> [f64; 3] {
+    let (c, s) = (cos(t), sin(t));
+    [c * p[0] - s * p[1], s * p[0] + c * p[1], p[2]]
+}
+
+/// [`post_foot`] with the opening, turned by `t` radians about the z axis.
+fn turned_post_foot(t: f64) -> Brep {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let o = turned(t, lo);
+        let frame = Frame::new(
+            Point3::new(o[0], o[1], o[2]),
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(cos(t), sin(t), 0.0),
+        )
+        .unwrap();
+        made::block(&frame, size.map(Length::from_mm), &Document::default())
+            .unwrap()
+            .body
+    };
+    let plate = block([0.0; 3], [50.0, 50.0, 4.0]);
+    let post = block([0.0, 0.0, 4.0], [10.0, 10.0, 30.0]);
+    let joined = combine(&plate, &post, BooleanOp::Union);
+    combine(
+        &joined,
+        &block([10.0, 10.0, -1.0], [5.0, 5.0, 6.0]),
+        BooleanOp::Subtract,
+    )
+}
+
+/// The pin's separate ends read the corner's vertices exactly only where every face at
+/// them is a plane square to a world axis (its `resolved_vertex`, #21240: one coordinate
+/// from each of three cardinal planes); elsewhere it reads placed polygons in a turned
+/// frame, and there it fits the turned foot 6e-5 short of the rim (4.99994, and refuses the
+/// chamfer of 5; probed 12-05). scx reads every face in the sweep's own frame with the
+/// body's tolerances, so the post foot turned 30 degrees about z builds, refuses and fits as
+/// the square one does.
+#[test]
+fn a_turned_post_foot_blends_as_the_square_one() {
+    let t = 30.0_f64.to_radians();
+    let b = turned_post_foot(t);
+    let es = [
+        edge_at(&b, turned(t, [10.0, 5.0, 4.0])),
+        edge_at(&b, turned(t, [5.0, 10.0, 4.0])),
+    ];
+    for (kind, s) in [(Kind::Round, 2.0), (Kind::Chamfer, 5.0)] {
+        let built = run(&b, &[kind.ask(&es, s)]).unwrap();
+        assert_vol(&built, BASE + 20.0 * kind.area(s), &format!("{kind:?}"));
+        assert!(
+            has_vertex(&built, turned(t, [10.0, 10.0, 4.0 + s])),
+            "{kind:?}"
+        );
+    }
+    for kind in [Kind::Round, Kind::Chamfer] {
+        let err = run(&b, &[kind.ask(&es, 6.0)]).unwrap_err();
+        let (edge, fits) = too_large(&err);
+        assert!(es.contains(&edge), "{kind:?}: {edge:?}");
+        assert!((fits - 5.0).abs() <= 1e-9, "{kind:?}: {fits}");
     }
 }

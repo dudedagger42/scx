@@ -50,7 +50,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn the_direct_tree_is_the_pins_on_every_corpus_record() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../sc-wt/scx-pin/solidcore/crates/solidcore/tests/kernel_cases");
+        .join("../../../sc-wt/scx-pin-08ddd4cd09/solidcore/crates/solidcore/tests/kernel_cases");
     let mut files = Vec::new();
     walk(&dir, &mut files);
     assert!(!files.is_empty(), "no corpus at {}", dir.display());

@@ -29,7 +29,7 @@ use solidcore_record::brep::Brep as Record;
 
 fn corpus_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../sc-wt/scx-pin/solidcore/crates/solidcore/tests/kernel_cases")
+        .join("../../../sc-wt/scx-pin-08ddd4cd09/solidcore/crates/solidcore/tests/kernel_cases")
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {

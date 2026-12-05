@@ -6,13 +6,12 @@
 //! segments (a prism has `2 + n` faces, `3 n` edges and `2 n` vertices for each region of
 //! `n` segments in all its loops; a sheet `1`, `n` and `n`).
 //!
+//! `compound_planar_extrusion_normalizes_overlap_and_retains_islands` is ported whole (ops
+//! slice 12): a prism unites regions that meet in the plane first, as the pin does, and
+//! refuses pieces of the union that touch (`RegionsTouch`). A sheet still refuses regions
+//! that meet (`RegionsMeet`), tested below.
+//!
 //! Removed on purpose, from the pin's tests:
-//! - `compound_planar_extrusion_normalizes_overlap_and_retains_islands`'s overlap half (two
-//!   overlapping rectangles extrude to the union's volume 300) and its two overlapping
-//!   circles `is_err()`: the pin unites regions in the plane first; here no planar Boolean
-//!   exists yet, so overlapping regions are `Unsupported(RegionsMeet)`, tested below. The
-//!   island halves (a disc in a plate's material is refused to merge; a disc in an
-//!   annulus's hole is kept, two solids) and the touching-corner refusal are kept.
 //! - `sheets_combined_read_back_as_their_regions` (reading a sheet back as regions) is the
 //!   reader's (`scx-bodyq`, step 6), and the unions it combines are the planar Boolean's
 //!   (BO17); what is kept here is the sheet's construction and its areas.
@@ -361,20 +360,12 @@ fn one_region_is_the_extrusion_and_the_order_does_not_change_the_body_s_measure(
 }
 
 fn meets(a: &Shape, b: &Shape) -> Option<(usize, usize)> {
-    let r = prism(
-        &regions(&[a.clone(), b.clone()]),
-        &plain(),
-        Span::new(mm(0.0), mm(2.0)),
-        &mut PlainCx::new().cx(&doc()),
-    );
     let s = sheet(
         &regions(&[a.clone(), b.clone()]),
         &plain(),
         &mut PlainCx::new().cx(&doc()),
     );
-    // A prism and a sheet of the same regions agree.
-    assert_eq!(r.is_ok(), s.is_ok());
-    match r {
+    match s {
         Ok(_) => None,
         Err(MakeError::Unsupported(Unsupported::RegionsMeet { first, second })) => {
             Some((first, second))
@@ -384,9 +375,9 @@ fn meets(a: &Shape, b: &Shape) -> Option<(usize, usize)> {
 }
 
 #[test]
-fn regions_that_overlap_touch_or_cross_are_refused_by_index() {
+fn sheet_regions_that_overlap_touch_or_cross_are_refused_by_index() {
     let a = square([0.0, 0.0], [10.0, 10.0]);
-    // The pin's overlap case: they would merge to 300; here they are refused.
+    // The pin's overlap case: a prism unites them (below); a sheet refuses them.
     assert_eq!(meets(&a, &square([5.0, 0.0], [15.0, 10.0])), Some((0, 1)));
     // The pin's touching corner (refused there too), along an edge, and at a vertex on an edge.
     assert_eq!(meets(&a, &square([10.0, 10.0], [20.0, 20.0])), Some((0, 1)));
@@ -417,13 +408,7 @@ fn regions_that_overlap_touch_or_cross_are_refused_by_index() {
         square([5.0, 0.0], [6.0, 1.0]),
         square([5.5, 0.5], [7.0, 2.0]),
     ];
-    let e = prism(
-        &regions(&three),
-        &plain(),
-        Span::new(mm(0.0), mm(1.0)),
-        &mut PlainCx::new().cx(&doc()),
-    )
-    .unwrap_err();
+    let e = sheet(&regions(&three), &plain(), &mut PlainCx::new().cx(&doc())).unwrap_err();
     assert_eq!(
         e,
         MakeError::Unsupported(Unsupported::RegionsMeet {
@@ -576,7 +561,16 @@ fn prism_faces_record_is_by_region() {
         &mut PlainCx::new().cx(&doc()),
     )
     .unwrap();
-    let PrismFaces { solids } = &m.faces;
+    let PrismFaces {
+        solids,
+        regions: from,
+        basis,
+    } = &m.faces;
+    assert_eq!(basis, &None);
+    assert_eq!(
+        from,
+        &(0..shapes.len()).map(|i| vec![i]).collect::<Vec<_>>()
+    );
     for (s, f) in shapes.iter().zip(solids) {
         assert_eq!(f.walls.len(), s.loops.len());
         for (w, l) in f.walls.iter().zip(&s.loops) {
@@ -593,4 +587,171 @@ fn prism_faces_record_is_by_region() {
         .map(|f| m.body.face(f.start).unwrap().shell(FaceSide::Back).id())
         .collect();
     assert_eq!(shells.len(), shapes.len());
+}
+
+/// The closed polygon through `pts`.
+fn polygon(pts: &[[f64; 2]]) -> Vec<Seg> {
+    pts.iter()
+        .zip(pts.iter().cycle().skip(1))
+        .map(|(&s, &e)| Seg::Line { start: s, end: e })
+        .collect()
+}
+
+/// From the pin's `a_step_shorter_than_the_loop_tolerance_keeps_its_loop_whole` and
+/// `a_curve_is_a_short_segment_only_where_all_of_it_lies_near_its_start` (#24346): a step of
+/// 2e-4 in an edge, and a corner rounded by an arc of radius 2e-5, keep their loop whole, one
+/// solid whose volume and area are the closed form's. Here a loop is never split at a point it
+/// passes twice, so there is no short run to keep together; segments past the resolution are
+/// the region's own.
+#[test]
+fn a_short_step_or_a_tiny_round_keeps_its_loop_whole() {
+    let h = 2e-4;
+    let stepped = Shape {
+        loops: vec![polygon(&[
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, h],
+            [60.0, h],
+            [60.0, 20.0],
+            [0.0, 20.0],
+        ])],
+    };
+    let r = 2e-5;
+    let mut round = polygon(&[[r, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, r]]);
+    round.pop();
+    round.push(Seg::Arc {
+        centre: [r, r],
+        start: [0.0, r],
+        end: [r, 0.0],
+        ccw: true,
+    });
+    let rounded = Shape { loops: vec![round] };
+    for (shape, n) in [(stepped, 6), (rounded, 5)] {
+        let m = prism(
+            &regions(core::slice::from_ref(&shape)),
+            &plain(),
+            Span::new(mm(0.0), mm(2.0)),
+            &mut PlainCx::new().cx(&doc()),
+        )
+        .unwrap();
+        assert_solids(&m.body, 1);
+        assert_eq!(counts(&m.body), (2 + n, 3 * n, 2 * n));
+        let (v, a) = closed_form(core::slice::from_ref(&shape), 2.0);
+        let (gv, ga) = volume_area(&m.body, Point3::ORIGIN);
+        assert!(
+            rel(gv, v) < 1e-12 && rel(ga, a) < 1e-12,
+            "{gv} {v} {ga} {a}"
+        );
+    }
+}
+
+fn prism_of(shapes: &[Shape], h: f64) -> Result<scx_make::Made<PrismFaces>, MakeError> {
+    prism(
+        &regions(shapes),
+        &plain(),
+        Span::new(mm(0.0), mm(h)),
+        &mut PlainCx::new().cx(&doc()),
+    )
+}
+
+/// The pin's `compound_planar_extrusion_normalizes_overlap_and_retains_islands`, whole:
+/// regions that meet are united in the plane before they are extruded, islands in a hole
+/// are kept as solids of their own, and pieces that touch are refused. Judged by closed-form
+/// volumes and areas.
+#[test]
+fn a_prism_unites_regions_that_meet_and_keeps_islands() {
+    let a = square([0.0, 0.0], [10.0, 10.0]);
+    // Two overlapping rectangles: the union 15 x 10, height 2: 300; area 2 * 150 + 50 * 2.
+    let m = prism_of(&[a.clone(), square([5.0, 0.0], [15.0, 10.0])], 2.0).unwrap();
+    let (v, ar) = volume_area(&m.body, Point3::ORIGIN);
+    assert!(rel(v, 300.0) < 1e-12 && rel(ar, 400.0) < 1e-12, "{v} {ar}");
+    assert_eq!(m.faces.regions, vec![vec![0, 1]]);
+    assert_eq!(m.faces.solids.len(), 1);
+    assert_eq!(m.faces.basis, None);
+    // A disc in the plate's material is taken into it: 200.
+    let inner = circle_shape([5.0, 5.0], 2.0);
+    let m = prism_of(&[a.clone(), inner.clone()], 2.0).unwrap();
+    let (v, _) = volume_area(&m.body, Point3::ORIGIN);
+    assert!(rel(v, 200.0) < 1e-12, "{v}");
+    assert_eq!(m.faces.regions, vec![vec![0, 1]]);
+    // A disc in an annulus's hole is an island: two solids, (100 - 9 pi + 4 pi) * 2.
+    let ring = Shape {
+        loops: vec![rect([0.0, 0.0], [10.0, 10.0]), hole([5.0, 5.0], 3.0)],
+    };
+    let m = prism_of(&[ring.clone(), inner.clone()], 2.0).unwrap();
+    let (v, _) = volume_area(&m.body, Point3::ORIGIN);
+    assert!(rel(v, (100.0 - 5.0 * PI) * 2.0) < 1e-12, "{v}");
+    assert_eq!(m.faces.solids.len(), 2);
+    // ... and with a third region overlapping the ring, still two solids: the ring and the
+    // overlap united, the island alone.
+    let m = prism_of(&[ring, inner, square([8.0, 0.0], [12.0, 4.0])], 2.0).unwrap();
+    let (v, _) = volume_area(&m.body, Point3::ORIGIN);
+    assert!(rel(v, (100.0 - 5.0 * PI + 8.0) * 2.0) < 1e-12, "{v}");
+    let mut from = m.faces.regions.clone();
+    from.sort();
+    assert_eq!(from, vec![vec![0, 2], vec![1]]);
+    // Two squares sharing an edge unite to one: 20 x 10 ... here 2 x 1 at height 1.
+    let m = prism_of(
+        &[
+            square([0.0, 0.0], [1.0, 1.0]),
+            square([1.0, 0.0], [2.0, 1.0]),
+        ],
+        1.0,
+    )
+    .unwrap();
+    let (v, ar) = volume_area(&m.body, Point3::ORIGIN);
+    assert!(rel(v, 2.0) < 1e-12 && rel(ar, 10.0) < 1e-12, "{v} {ar}");
+    assert_eq!(m.faces.solids.len(), 1);
+}
+
+/// The pin's touching corner: the union keeps two pieces that touch, which one solid each
+/// would share at a vertex. Refused, naming the input regions; an overlapping third region
+/// changes nothing. The pin's two circles touching at a point are refused too.
+#[test]
+fn a_prism_refuses_pieces_that_touch_after_the_union() {
+    let touch = |shapes: &[Shape]| match prism_of(shapes, 2.0) {
+        Err(MakeError::Unsupported(Unsupported::RegionsTouch { first, second })) => {
+            Some((first.min(second), first.max(second)))
+        }
+        other => panic!("{:?}", other.map(|m| m.faces.regions)),
+    };
+    let a = square([0.0, 0.0], [10.0, 10.0]);
+    assert_eq!(
+        touch(&[a.clone(), square([10.0, 10.0], [20.0, 20.0])]),
+        Some((0, 1))
+    );
+    // Two circles tangent at a point: the planar union cannot certify a tangency of two
+    // circles (its `Undecided`), so this is refused by the union rather than as touching
+    // pieces. The pin refuses it too (`is_err`).
+    assert_eq!(
+        prism_of(
+            &[
+                circle_shape([0.0, 0.0], 5.0),
+                circle_shape([10.0, 0.0], 5.0)
+            ],
+            2.0
+        )
+        .map(|m| m.faces.regions),
+        Err(MakeError::Unsupported(Unsupported::RegionUnion(
+            scx_planar::RegionBooleanError::Undecided
+        )))
+    );
+    // An overlapping third region joins the first; the corner touch remains.
+    assert_eq!(
+        touch(&[
+            a,
+            square([10.0, 10.0], [20.0, 20.0]),
+            square([-5.0, 0.0], [5.0, 5.0]),
+        ]),
+        Some((0, 1))
+    );
+    let e = prism_of(
+        &[
+            square([0.0, 0.0], [1.0, 1.0]),
+            square([1.0, 1.0], [2.0, 2.0]),
+        ],
+        1.0,
+    )
+    .unwrap_err();
+    assert_eq!(e.name(), "regions_touch");
 }

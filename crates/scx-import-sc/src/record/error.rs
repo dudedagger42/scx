@@ -227,12 +227,6 @@ pub enum RecordCause {
         /// The newest version read.
         newest: u64,
     },
-    /// A variant the schema names that this reader does not build (a schema-5 offset
-    /// definition). [`ErrorKind::Unsupported`].
-    Unread {
-        /// The variant's name.
-        what: &'static str,
-    },
     /// The metadata or runtime disagrees with the body, or a number is outside the range its
     /// meaning gives it (a colour channel past 1, a negative size). [`ErrorKind::Refused`].
     Inconsistent {
@@ -252,7 +246,7 @@ impl RecordCause {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::TooDeep { .. } => ErrorKind::Exhausted,
-            Self::Version { .. } | Self::Unread { .. } => ErrorKind::Unsupported,
+            Self::Version { .. } => ErrorKind::Unsupported,
             Self::WrongType { .. }
             | Self::Missing { .. }
             | Self::Unknown { .. }
@@ -279,7 +273,6 @@ impl RecordCause {
             Self::NonFinite => "non_finite",
             Self::Inconsistent { .. } => "inconsistent",
             Self::Version { .. } => "version",
-            Self::Unread { .. } => "unread",
             Self::TooDeep { .. } => "too_deep",
         }
     }
@@ -319,9 +312,6 @@ impl fmt::Display for RecordCause {
                 f,
                 "{what} version {found}, this reader reads {oldest} to {newest}"
             ),
-            Self::Unread { what } => {
-                write!(f, "a {what} definition, which this reader does not build")
-            }
             Self::Inconsistent { what } => f.write_str(what),
             Self::TooDeep { limit } => write!(f, "geometry nests past {limit} levels"),
         }

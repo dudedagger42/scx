@@ -12,8 +12,8 @@
 //! `setback` (routed through the Setback, row `BL14d`), `unsupported` (with its row or
 //! name), `refused` (with its name), `failed` (a defect, the budget, or a panic), or `input`
 //! (the record does not open, or the call does not map). The truth is the case's hand-derived
-//! `expected.volume_mm3` within its `tolerance` (the rig's rule), judged on a case's one blend
-//! call when that call is its last step; a case whose expected outcome is a refusal takes a
+//! `expected.volume_mm3` within its `tolerance` (the rig's rule), judged on the case's last step
+//! where that is its one blend or makes its one result; a case whose expected outcome is a refusal takes a
 //! refusal as correct. [`TRUTHS`] has the volumes worked out here where a case names none.
 //!
 //! **The gate.** This is the progress count, not the step-9 gate: the test fails when a call
@@ -27,6 +27,12 @@
 //! when it meets its truth or, with none, the pin's volume, and fails the gate otherwise;
 //! it ranks below a certified build, so a certified call turning Sampled fails too. `SCX_BLESS_FILLETS=1` rewrites the file. The whole table, scx and pin side by side,
 //! goes to `fillets_outcomes.txt` in the test's temporary directory.
+//!
+//! **Differences from the pin** (row `PF924`). Where both sides build and their volumes differ
+//! by more than `1e-7` of the pin's and `1e-3` mm³, the line ends in `differs=<bucket>`,
+//! whatever the verdict: a truth's own tolerance may be far wider. It changes no rank. A call
+//! that differs where the count records no difference fails, and so does one, blessed or not,
+//! with no reason in [`DIFFERS`] or [`KNOWN`]. A recorded difference that goes away does not.
 //!
 //! **Meshes** ([`deviation`]): nine of the bodies it builds, each meshed within its chord.
 //!
@@ -47,7 +53,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::Value as Json;
 
 use super::pin_record::tree;
-use super::sampled;
+use super::t_booleans::{bucket, rel};
+use super::{boundaries, sampled};
 use scx_blend::{
     BlendAsk, BlendOptions, Chamfer, EdgeLaw, InsertError, SetBack, Size, SizeError, TurnChoice,
     edge_faces_along,
@@ -72,6 +79,9 @@ use crate::pin_cache::{self, Dec, Pins};
 
 mod deviation;
 mod forward;
+mod notch_seam;
+mod read_back;
+mod wing;
 
 const BLESS: &str = "SCX_BLESS_FILLETS";
 const COUNT: &str = include_str!("fillets_count.txt");
@@ -92,29 +102,138 @@ const HANGS: [(&str, &str); 0] = [];
 /// (research 80, BL18 as built, bugs 1 to 4). They are listed in the outcome table and
 /// do not fail the gate; a listed call that stops failing does, so the list stays current.
 ///
-/// `cov-fillet-g2-oblique-three-edge-corner#3` (row `BL7n-a`): a Sampled build with no
-/// truth, judged against a pin volume the case itself records as wrong. Its engine error
-/// says the pin gives every edge the first edge's equal-area weight, and its edges meet at
-/// 105 and 93.8 deg, while scx proves the weight per section. scx encloses 4725.954, the pin
-/// 4731.954. It stays here until the case has a truth or a ruling on the pin's volume.
-const KNOWN: [(&str, &str); 1] = [(
-    "cov-fillet-g2-oblique-three-edge-corner#3",
-    "pin volume off by its own record (first edge's weight for every edge); no truth yet",
-)];
+/// PF911 took `cov-fillet-g2-oblique-three-edge-corner#3` off this list and [`DIFFERS`]: its G2 corner is the pin's
+/// order-2 fill now, at the pin's volume, its runs' sections exact for their own angles
+/// (`oblique-g2-corner-weight` in docs/12; the corner patch's truth is PF1011).
+const KNOWN: [(&str, &str); 0] = [];
 
-/// Volumes worked out here for calls whose case names none, with their relative tolerance.
+/// Built calls whose volume is not the pin's today ([`differs`]), each with the row that
+/// will settle it or the slug of the pin's defect (`docs/12-solidcore-bugs.md`). Run the pin
+/// and judge its answer against the truth before adding one.
+const DIFFERS: [(&str, &str); 4] = [
+    ("1207-fillet-bar-top-edge-and-boss-arc-together#3", "PF1119"),
+    (
+        "every-pocket-floor-and-rim-edges-r2#3",
+        "bug:mitred-round-turn",
+    ),
+    ("every-pocket-rim-edges-r2#3", "bug:mitred-round-turn"),
+    (
+        "report-fillet-concave-arc-and-front-top-edge-together-r7-solver-residues#5",
+        "bug:closing-round-to-tolerance",
+    ),
+];
+
+/// Volumes worked out here, with their relative tolerance, for calls whose case names none
+/// or a wrong one: they come before the case's.
 ///
 /// `4143-fillet-notch-rim-on-bspline-ramp#3` (row `PF891`): the plate less its slot and notch,
 /// 27603.900382286 by quadrature, less what the ball leaves uncovered at the rim, 86.843367787:
 /// the column between the ramp and the ball's canal over each point of the canal, its centre on
 /// the two offsets (9 from the notch's axis, 4 under the ramp), cut at the wall. 12 by 16, 20
 /// by 30 and 30 by 50 Gauss points agree to 1e-9.
-const TRUTHS: [(&str, usize, f64, f64); 1] = [(
-    "4143-fillet-notch-rim-on-bspline-ramp",
-    3,
-    27517.057014499,
-    ACCURACY,
-)];
+///
+/// `22151-fillet-wing-cusps-tangent-chain-r2#5` (row `PF901`): the body with the convex rounds
+/// alone by its level slices' areas, 121943.728741256, and what the concave ball leaves of the
+/// groove it rolls in, 37.094246809, over its centre's path: on the circle over the top, then on
+/// the curve both 2 off the cone and 4 from the line's round's axis, the rays from the centre cut
+/// at the cone, the round and the top. The rule on one, two and four pieces agrees to 6e-6.
+///
+/// `report-fillet-concave-arc-and-front-top-edge-together-solver-residues#5` and its r 5 and r 7 (row
+/// `PF901`): the bar and the cylinder in closed form, less the front round's strip, plus the
+/// concave round along the back half of the arc and the ball's fill in front by its centre's
+/// path. Two splits of the rule agree to 1e-6.
+///
+/// `every-pocket-rim-edges-r2#3` and `every-pocket-floor-and-rim-edges-r2#3`
+/// (`bug:mitred-round-turn`): the cases mitre the two rim rounds at each corner of the pocket,
+/// which takes `r³ (5/3 - π/2)` there. The ball turning about the corner's edge takes the
+/// spandrel turned a quarter about it, `(π/2) r³ (5/6 - π/4)`. With the spandrel
+/// `A = (1 - π/4) r²` along 100 mm of edges, the rim alone leaves
+/// `21000 - 100 A - 4 (π/2) r³ (5/6 - π/4)`, and the floor's rounds, mitred at the sharp
+/// vertical corners, add `100 A - 4 r³ (5/3 - π/2)`.
+///
+/// `4365-fillet-top-outline-chain-ending-at-boss#3` (row `PF901` group 14): the plate and boss,
+/// `(2400 - (4 - π) 100) 10 + 1000 π`, less 140.676931234: the round's depth over its strip
+/// outside the boss's circle, integrated by Gauss and Legendre (10, 20 and 40 nodes agree to
+/// 1e-9). `scx-blend`'s `chain_end_at_boss.rs` says it in full.
+///
+/// `851-fillet-arc-top-edge-9-5#3` and `851-fillet-arc-top-edge-full-wall-height#3` (row
+/// `PF895`): the cases' own formula, the plate's `9591.394099417253` less
+/// `int_21^(21+s) ρ asin(21/ρ) (s - sqrt(s² - (ρ - 21 - s)²)) dρ` for the round of radius `s`
+/// over the R21 arc, down to the back plane the arc runs into. The cases give
+/// 9065.809611486 and 9011.120424705, which is 256 equal panels of 20 Gauss points in `ρ`: `asin`
+/// has a square root's end at `ρ = 21`, and that rule leaves `1.76e-5` and `1.96e-5` on the
+/// body. With `ρ = 21 + s (1 - cos t)` the integrand is smooth, and Simpson's rule at 2,000 and
+/// 20,000 steps agrees to `2e-11`, as slices in `z` by tanh-sinh do to `1e-9`.
+///
+/// `851-fillet-top-front-then-upright#3` and `851-fillet-arc-then-top-front#3` (row `PF896`):
+/// the plate with the corner's three edges rounded at `r = 2`, in closed form but for one
+/// smooth integral. In plan the rounds leave flat what is `r` inside the front and the wall,
+/// and at a distance `d` from that region they take `r - sqrt(r² - d²)` of the height. With the
+/// wall's axis at `X = 62 1/6` and the ball's centre at `x = X - sqrt(23² - r²)`,
+/// `a = asin(r/23)`, they take of the plate's `9591.394099417` (its 10 mm of height):
+/// the front's strip `x r² (1 - π/4) = 33.695740158`; the wall's,
+/// `int_21^23 (r - sqrt(r² - (23 - ρ)²)) ρ (asin(21/ρ) - a) dρ = 23.903652827`; the ball's
+/// sector, turned `π/2 - a`, `(π/2 - a) r³/6 = 1.978306459`; and the whole height over the
+/// `0.747259428 mm²` between that sector and the sharp corner, `7.472594283`.
+const TRUTHS: [(&str, usize, f64, f64); 12] = [
+    (
+        "4365-fillet-top-outline-chain-ending-at-boss",
+        3,
+        26142.508375946,
+        ACCURACY,
+    ),
+    ("851-fillet-arc-top-edge-9-5", 3, 9065.809593920, ACCURACY),
+    (
+        "851-fillet-arc-top-edge-full-wall-height",
+        3,
+        9011.120405090,
+        ACCURACY,
+    ),
+    (
+        "4143-fillet-notch-rim-on-bspline-ramp",
+        3,
+        27517.057014499,
+        ACCURACY,
+    ),
+    (
+        "22151-fillet-wing-cusps-tangent-chain-r2",
+        5,
+        121980.822988,
+        ACCURACY,
+    ),
+    ("every-pocket-rim-edges-r2", 3, 20911.749780915474, ACCURACY),
+    (
+        "every-pocket-floor-and-rim-edges-r2",
+        3,
+        20994.522664680597,
+        ACCURACY,
+    ),
+    (
+        "report-fillet-concave-arc-and-front-top-edge-together-solver-residues",
+        5,
+        9584.0539953,
+        ACCURACY,
+    ),
+    (
+        "report-fillet-concave-arc-and-front-top-edge-together-r5-solver-residues",
+        5,
+        9484.8707744,
+        ACCURACY,
+    ),
+    (
+        "report-fillet-concave-arc-and-front-top-edge-together-r7-solver-residues",
+        5,
+        9368.9535799,
+        ACCURACY,
+    ),
+    (
+        "851-fillet-top-front-then-upright",
+        3,
+        9524.343805690,
+        ACCURACY,
+    ),
+    ("851-fillet-arc-then-top-front", 3, 9524.343805690, ACCURACY),
+];
 const OPS: [&str; 5] = [
     "blend_dropping",
     "chamfer_sides",
@@ -136,8 +255,8 @@ struct Call {
     /// The record the call's body starts from.
     record: Json,
     trusted: bool,
-    /// The hand-derived volume and its tolerance, where the call is the case's one blend and
-    /// its last step.
+    /// The hand-derived volume and its tolerance, where the call is the case's last step and
+    /// its one blend or makes its one result.
     truth: Option<(f64, Json)>,
     /// The case expects a refusal.
     refusal_expected: bool,
@@ -260,6 +379,19 @@ fn judged(c: &Call, scx: &Land, pin: &Land) -> Verdict {
     }
 }
 
+/// The volumes of a call both sides build, scx's first, where they differ by more than
+/// `1e-7` of the pin's and `1e-3` mm³.
+fn differs(scx: &Land, pin: &Land) -> Option<[f64; 2]> {
+    match (scx, pin) {
+        (Land::Built { volume: Ok(s), .. }, Land::Built { volume: Ok(p), .. })
+            if (s - p).abs() > (1e-7 * p.abs()).max(1e-3) =>
+        {
+            Some([*s, *p])
+        }
+        _ => None,
+    }
+}
+
 /// The rank a landing holds in the count (higher is further on).
 fn rank(cat: &str, v: Verdict) -> u8 {
     match (cat, v) {
@@ -340,15 +472,20 @@ fn calls_of(want: impl Fn(&str) -> bool) -> Vec<Call> {
             let Some(rec) = source.get(&input) else {
                 continue;
             };
-            let truth = match (blends.as_slice(), e["volume_mm3"].as_f64()) {
-                ([only], Some(v)) if *only == i && i + 1 == steps.len() => {
+            let truth = TRUTHS
+                .iter()
+                .find(|(c, k, ..)| *c == name && *k == i)
+                .map(|&(.., v, rel)| (v, serde_json::json!({ "rel": rel })))
+                .or_else(|| {
+                    let result = || match (case["result"].as_array()?.as_slice(), &s["outputs"]) {
+                        ([r], Json::Array(o)) => Some(o.as_slice() == [r["made"].clone()]),
+                        _ => None,
+                    };
+                    let own = i + 1 == steps.len()
+                        && (blends.as_slice() == [i] || result().unwrap_or(false));
+                    let v = e["volume_mm3"].as_f64().filter(|_| own)?;
                     Some((v, e["tolerance"].clone()))
-                }
-                _ => TRUTHS
-                    .iter()
-                    .find(|(c, k, ..)| *c == name && *k == i)
-                    .map(|&(.., v, rel)| (v, serde_json::json!({ "rel": rel }))),
-            };
+                });
             out.push(Call {
                 case: name.clone(),
                 index: i,
@@ -662,6 +799,13 @@ fn landed(e: &InsertError) -> Land {
             format!(" {} ({cause})", cause.name())
         }
         InsertError::Plan(PlanError::IntoThePart { fits, .. }) => format!(" fits {fits:.7}"),
+        InsertError::Geom {
+            cause:
+                scx_blend::GeomError::PastSideEdge { fits, .. }
+                | scx_blend::GeomError::OverflowsSideEdge { fits, .. }
+                | scx_blend::GeomError::PassesOverEndFace { fits, .. },
+            ..
+        } => format!(" fits {fits:.7}"),
         InsertError::Corner { kind, .. } => format!(" {kind:?}"),
         InsertError::Unrolled { why, .. } => {
             format!(
@@ -691,6 +835,7 @@ fn landed(e: &InsertError) -> Land {
 
 fn scx_run(c: &Call) -> Land {
     let land = scx_built(c, |body, work, asks, cx| {
+        boundaries::look(&body);
         let contract = scx_check::contract(&body, cx, scx_check::Contacts::Refused)
             .map(|_| ())
             .map_err(|e| format!("{e:?}"))
@@ -1043,6 +1188,7 @@ fn run_all(cs: &[Call]) -> Vec<Row> {
                         let Some(c) = cs.get(i) else { break };
                         let key = format!("{}#{}", c.case, c.index);
                         live(&format!("start {key}"));
+                        boundaries::enter("fillets", &key);
                         let scx = match HANGS.iter().find(|(k, _)| *k == key) {
                             Some((_, why)) => Land::Failed((*why).to_owned()),
                             None => guarded(|| scx_run(c)),
@@ -1139,6 +1285,31 @@ fn scaled(c: &Call, s: f64) -> Call {
 /// Transformed variants that fail today, each with its cause and proposed row (research 74
 /// MR1).
 const VARIANTS_KNOWN: &[relations::Known] = &[
+    relations::Known {
+        case: "1080-fillet-sloped-basin-1-mm-rim-r4-2-edges#3 far",
+        cause: "the far copy is refused `NotPlanar` by the setback route at its turn, as main refused it in place; where the crease trim takes such a corner far out, the Boolean of a round's region does not certify its cylinder against a wall it is all but tangent to and answers its own error (88 PF837 and PF985 as built)",
+        row: "PF839",
+    },
+    relations::Known {
+        case: "1080-fillet-sloped-basin-1-mm-rim-r4-4-edges#3 far",
+        cause: "the far copy is refused `NotPlanar` by the setback route at its turn, as main refused it in place; where the crease trim takes such a corner far out, the Boolean of a round's region does not certify its cylinder against a wall it is all but tangent to and answers its own error (88 PF837 and PF985 as built)",
+        row: "PF839",
+    },
+    relations::Known {
+        case: "report-fillet-edge-tangent-at-one-end-into-cylinder#3 far",
+        cause: "the rib from the tangent end is not found on the far copy (`blend_rib`) where the result in place builds: a case first built by PF840, whose first round ends in a fitted arc",
+        row: "PF843",
+    },
+    relations::Known {
+        case: "report-peg-front-round-r1-5-then-concave-round-r3#3 far",
+        cause: "the rib from the tangent end is not found on the far copy (`blend_rib`) where the result in place builds: a case first built by PF840, whose first round ends in a fitted arc",
+        row: "PF843",
+    },
+    relations::Known {
+        case: "report-peg-front-round-then-concave-round-r2#3 far",
+        cause: "the rib from the tangent end is not found on the far copy (`blend_rib`) where the result in place builds: a case first built by PF840, whose first round ends in a fitted arc",
+        row: "PF843",
+    },
     relations::Known {
         case: "cov-fillet-exact-oblique-plane-cone-rim-r1-5#3 far",
         cause: "the far result's volume estimate gives up (`StepControl`) on a cone face trimmed by an `OnChart` pcurve: its 3-D curve is evaluated in the world, so the pcurve's derivative rounds at the distance, which the integrator's rounding model does not count (74 MR1t as built)",
@@ -1351,6 +1522,57 @@ fn wide_fillets_corpus_transformed() {
     assert!(sweep.clean(), "{report}");
 }
 
+/// The peg's front top edge and its concave arc rounded one after the other, either first,
+/// on the recorded bodies, whose first round ends in an arc fitted 2e-4 rad off at the joint
+/// (row PF840). The volumes are an independent quadrature's: the peg with its first round,
+/// and the second round's fill or cut integrated in columns, outside scx. Rounded concave
+/// arc first, the front's net is the pin's sampled fit next to its vanishing end.
+#[test]
+fn the_peg_s_rounds_in_turn_run_on_over_a_fitted_end_arc() {
+    let cs = calls();
+    for (case, truth) in [
+        (
+            "report-peg-front-round-then-concave-round-r2",
+            9_399.383_265_9,
+        ),
+        (
+            "report-fillet-edge-tangent-at-one-end-into-cylinder",
+            9_399.383_265_9,
+        ),
+        (
+            "report-peg-front-round-r1-5-then-concave-round-r3",
+            9_432.862_229_5,
+        ),
+        (
+            "report-peg-concave-round-then-front-round-r2",
+            9_404.789_811_5,
+        ),
+        (
+            "report-peg-concave-round-r3-then-front-round-r1-5",
+            9_440.033_708_5,
+        ),
+    ] {
+        let c = cs.iter().find(|c| c.case == case && c.index == 3).unwrap();
+        let o = open(&c.record).unwrap();
+        let (asks, opts) = asks(c, &o).map_err(|l| l.why()).unwrap();
+        let doc = Document::default();
+        let settings = Settings::new().with_budget(BUDGET);
+        let (mut scratch, stop) = (Scratch::new(), Stop::new());
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let b = scx_blend::blend_with(&o.body, &asks, &opts, &mut cx)
+            .unwrap()
+            .done
+            .body;
+        let v = scx_volume(&b).unwrap();
+        assert!((v - truth).abs() < 1.0e-5, "{case}: {v}");
+        assert_eq!(
+            (b.faces().len(), b.edges().len(), b.vertices().count()),
+            (11, 26, 16),
+            "{case}"
+        );
+    }
+}
+
 #[test]
 fn fillets_corpus_progress() {
     let cs = calls();
@@ -1362,15 +1584,29 @@ fn fillets_corpus_progress() {
     let mut fails = Vec::new();
     for r in &rows {
         let _ = writeln!(table, "{}", row_line(r));
+        let off = differs(&r.scx, &r.pin);
         let _ = writeln!(
             count,
-            "{} {} {} pin={} {}",
+            "{} {} {} pin={} {}{}",
             r.key,
             r.scx.category(),
             verdict_name(r.verdict),
             r.pin.category(),
-            cause(&r.scx)
+            cause(&r.scx),
+            off.map_or_else(String::new, |[s, p]| format!(
+                " differs={}",
+                bucket(rel(s, p))
+            ))
         );
+        if let Some([s, p]) = off
+            && !DIFFERS.iter().chain(&KNOWN).any(|(k, _)| *k == r.key)
+        {
+            fails.push(format!(
+                "{}: scx's volume {s:.9} is not the pin's {p:.9}, and DIFFERS has no reason: \
+                 judge both against the truth first",
+                r.key
+            ));
+        }
         *by.entry(format!("{} {}", r.scx.category(), verdict_name(r.verdict)))
             .or_default() += 1;
         *pin_by
@@ -1408,21 +1644,25 @@ fn fillets_corpus_progress() {
         .join("fillets_outcomes.txt");
     std::fs::write(&out, &table).unwrap();
     eprintln!("fillets: {} calls; scx {by:?}; pin {pin_by:?}", rows.len());
+    fails.extend(boundaries::settle("fillets"));
     if std::env::var_os(BLESS).is_some() {
         std::fs::write(COUNT_FILE, &count).unwrap();
         assert!(fails.is_empty(), "{}", fails.join("\n"));
         return;
     }
-    let blessed: BTreeMap<&str, (&str, &str)> = COUNT
+    let blessed: BTreeMap<&str, (&str, &str, bool)> = COUNT
         .lines()
         .filter_map(|l| {
             let mut w = l.split(' ');
-            Some((w.next()?, (w.next()?, w.next()?)))
+            let key = w.next()?;
+            let (cat, verdict) = (w.next()?, w.next()?);
+            let off = w.next_back().is_some_and(|w| w.starts_with("differs="));
+            Some((key, (cat, verdict, off)))
         })
         .collect();
     for r in &rows {
         let now = rank(r.scx.category(), r.verdict);
-        let was = blessed.get(r.key.as_str()).map(|(c, v)| {
+        let was = blessed.get(r.key.as_str()).map(|(c, v, _)| {
             let v = match *v {
                 "truth" => Verdict::Met,
                 "MISSED" => Verdict::Missed,
@@ -1441,6 +1681,77 @@ fn fillets_corpus_progress() {
                 r.scx.why()
             ));
         }
+        if let Some([s, p]) = differs(&r.scx, &r.pin)
+            && blessed.get(r.key.as_str()).is_some_and(|(.., off)| !off)
+        {
+            fails.push(format!(
+                "{}: scx's volume {s:.9} is not the pin's {p:.9}, and {COUNT_FILE:?} records no \
+                 difference: run the pin and judge it before blessing",
+                r.key
+            ));
+        }
     }
     assert!(fails.is_empty(), "{}", fails.join("\n"));
+}
+
+/// The pin's `issue_2953_drafted_peg` (#2953; #23441, row PF1014): the drafted peg's front top
+/// edge and concave arc rounded 2 together. The top's cone is in two faces, split along the
+/// generator through the cusp V; the Roll-over takes that split out (PF999), and the one-face
+/// cone's seam then runs on from the arc's other end V3 = (40, 8 + R0, 10), R0 = 8 - 10 tan 5
+/// degrees, where the second pass's round runs out over the cone. That end is the end face's
+/// cut with the seam in it (the pin's seam side, #2843): the cone's rail ends on the seam,
+/// which re-ends there.
+///
+/// The pin compares the volume removed with the same peg built with the top's cone in one
+/// face (its rig's `measured.volume_mm3`, 8291.612193903850 - 8277.104337962608), a pin
+/// figure, not an independent truth, so it is held to the corpus's bar against the pin
+/// ([`differs`]): the two pin builds agree to 1.53e-5. On the straight peg, where research 88
+/// "PF840 as built" has an independent quadrature, scx is on it and the pin 8.5e-5 low.
+#[test]
+fn the_drafted_peg_s_rounds_together_build_through_the_cusp() {
+    const ONE_FACE_REMOVES: f64 = 14.507_855_941_242;
+    let cs = calls();
+    let c = cs
+        .iter()
+        .find(|c| {
+            c.case == "report-drafted-peg-front-and-concave-rounds-together-r2" && c.index == 5
+        })
+        .unwrap();
+    let o = open(&c.record).unwrap();
+    let (asks, opts) = asks(c, &o).map_err(|l| l.why()).unwrap();
+    let doc = Document::default();
+    let settings = Settings::new().with_budget(BUDGET);
+    let (mut scratch, stop) = (Scratch::new(), Stop::new());
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let b = scx_blend::blend_with(&o.body, &asks, &opts, &mut cx)
+        .unwrap()
+        .done
+        .body;
+    scx_check::contract(&b, &mut cx, scx_check::Contacts::Refused).unwrap();
+    let before = scx_volume(&o.body).unwrap();
+    let after = scx_volume(&b).unwrap();
+    let want = before - ONE_FACE_REMOVES;
+    assert!(
+        (after - want).abs() <= (1e-7 * want).max(1e-3),
+        "removed {}, the one-face cone's {ONE_FACE_REMOVES}",
+        before - after
+    );
+    // the cone's seam ends on the second round's rail, over the top on the generator
+    // through V3: no vertex is left at V3 with the seam
+    let r0 = 8.0 - 10.0 * scx_num::fmath::tan(5.0_f64.to_radians());
+    let res = b.resolution().approx().mm();
+    let seam_ends: Vec<Point3> = b
+        .edges()
+        .filter(|e| {
+            let mut fins = e.fins();
+            matches!((fins.next(), fins.next()), (Some(p), Some(q)) if p.face == q.face)
+        })
+        .flat_map(|e| e.ends().map(|v| b.vertex(v).unwrap().point()))
+        .collect();
+    assert!(
+        seam_ends
+            .iter()
+            .any(|p| (p.x - 40.0).abs() <= res && p.y < 8.0 + r0 && p.z > 10.0 && p.z < 20.0),
+        "{seam_ends:?}"
+    );
 }

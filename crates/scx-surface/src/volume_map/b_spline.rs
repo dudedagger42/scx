@@ -10,7 +10,10 @@
 //! Unlike the closed-form [`VolumeMap`](super::VolumeMap)s it has no closed inverse and no
 //! enclosure in an interval ring, so it stands beside them rather than as a variant: its
 //! box is the hull of its control points (positive weights: the volume lies in their convex
-//! hull), and its inverse starts from [`BSplineVolume::guess`].
+//! hull), and its inverse starts from [`BSplineVolume::guess`]. The pin's pseudo box, on the
+//! lattice's own directions, is [`BSplineVolume::pseudo_bound`]. The pin's iso-parameter
+//! curve always refuses (its evaluator is off), so it has no counterpart; its knot fixup is
+//! [`KnotVector`]'s validation.
 //!
 //! The pin builds without its volume evaluator (`USE_VOLUMES` is off), so its volume refuses
 //! to evaluate, transform or compare; the evaluation here is the standard tensor-product
@@ -19,8 +22,9 @@
 
 use std::fmt;
 
+use scx_algo::pseudo_box::{BoxBasis, PseudoBox};
 use scx_num::extent3d::Extent3d;
-use scx_num::math::{Affine, EFF_ZERO};
+use scx_num::math::{Affine, EFF_ZERO, EFF_ZERO_SQ};
 use scx_num::vector3d::Point3;
 use scx_nurbs::{Approach, KnotVector, NurbsError};
 
@@ -436,6 +440,32 @@ impl BSplineVolume {
             return None;
         }
         Extent3d::hull(self.points.iter().copied())
+    }
+
+    /// A box on the lattice's own directions holding the volume's image of `within` (the
+    /// pseudo box of `EvaluateBoundingBoxSimple`): its first axis along the lattice's U
+    /// direction at `w = 0`, `(P_000 - P_m00) + (P_0n0 - P_mn0)`, its second toward the V
+    /// direction `(P_000 - P_0n0) + (P_m00 - P_mn0)`, and the hull of every control point on
+    /// them; on the coordinate axes where the U direction is within `EFF_ZERO` of nothing.
+    /// `None` as [`Self::bound`].
+    #[must_use]
+    pub fn pseudo_bound(&self, within: [(f64, f64); 3]) -> Option<PseudoBox> {
+        self.bound(within)?;
+        let [nu, nv, nw] = self.knots.each_ref().map(KnotVector::point_count);
+        let at = |i: usize, j: usize| self.points.get((i * nv + j) * nw).copied();
+        let (m, n) = (nu.checked_sub(1)?, nv.checked_sub(1)?);
+        let (p000, p100, p010, p110) = (at(0, 0)?, at(m, 0)?, at(0, n)?, at(m, n)?);
+        let v1 = (p000 - p100) + (p010 - p110);
+        let v2 = (p000 - p010) + (p100 - p110);
+        let basis = if v1.length_squared() > EFF_ZERO_SQ {
+            // v1 is not zero, so it has a direction and the frame is found (on a fallback
+            // axis where v2 is parallel to it)
+            let [b1, b2, b3] = v1.make_unit_ortho_vectors(Some(v2)).ok()?;
+            BoxBasis::new(b1.as_vec(), b2.as_vec(), b3.as_vec())?
+        } else {
+            BoxBasis::AXES
+        };
+        PseudoBox::bounding(basis, self.points.iter().copied())
     }
 
     /// A start for the inverse map near `q` (`InvEvaluateGuessPointSimple`): the Greville

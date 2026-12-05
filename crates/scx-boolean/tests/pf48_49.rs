@@ -219,6 +219,81 @@ fn a_box_filling_a_trough_that_touches_the_bottom_joins() {
     }
 }
 
+/// #24261 (#24090, PF71): the same cradle and box, cut and intersected, either way round. The
+/// cradle has two edges on the line x = 109, z = 0: the one between the trough's two faces and
+/// the one between the bottom's two faces, and the box's bottom lies on the cradle's. The pin
+/// related the box's split edge to the trough's edge rather than to the bottom faces' shared
+/// edge, left the bottom pair unmatched, and kept both bottoms (or two copies of one).
+/// With B = 178 x 50 x 25 and S as above: the box less the trough's part is B - 50 S; the
+/// cradle less the box leaves two pieces, y < 20 and y > 70; the box less the cradle is the
+/// trough's part, 50 S.
+#[test]
+fn a_box_filling_a_trough_that_touches_the_bottom_cuts_and_intersects_either_way() {
+    let trough = cylinder(
+        &frame([109.0, -1.0, 100.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+        mm(100.0),
+        mm(92.0),
+        &Document::default(),
+    )
+    .unwrap()
+    .body;
+    let cradle = go(
+        &blk([0.0; 3], [218.0, 90.0, 60.0]),
+        &trough,
+        BooleanOp::Subtract,
+        "cradle",
+    );
+    let fill = blk([20.0, 20.0, 0.0], [178.0, 50.0, 25.0]);
+    let segment =
+        100.0_f64.powi(2) * 0.75_f64.acos() - 75.0 * (100.0_f64.powi(2) - 75.0_f64.powi(2)).sqrt();
+    let boxed = 178.0 * 50.0 * 25.0;
+    let filled = boxed - 50.0 * segment;
+    let c = volume(&cradle);
+    for (what, a, b, op, want, pieces) in [
+        (
+            "cradle less box",
+            &cradle,
+            &fill,
+            BooleanOp::Subtract,
+            c - filled,
+            2,
+        ),
+        (
+            "box less cradle",
+            &fill,
+            &cradle,
+            BooleanOp::Subtract,
+            50.0 * segment,
+            1,
+        ),
+        (
+            "cradle and box",
+            &cradle,
+            &fill,
+            BooleanOp::Intersect,
+            filled,
+            2,
+        ),
+        (
+            "box and cradle",
+            &fill,
+            &cradle,
+            BooleanOp::Intersect,
+            filled,
+            2,
+        ),
+    ] {
+        let got = go(a, b, op, what);
+        proved(&got, what);
+        let v = volume(&got);
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "{what}: {v} against {want}"
+        );
+        assert_eq!(solids(&got), pieces, "{what}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // #22459
 

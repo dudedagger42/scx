@@ -9,6 +9,14 @@
 //! | `set_back_past` answers `None` for four causes | [`SetBackRefusal`] names each |
 //! | `CornerTailRefusal::CannotSetBack` | [`CornerTailRefusal::CannotSetBack`] carries the [`SetBackRefusal`] |
 //! | tolerances `1e-9`, `1e-12` written in place | [`TAIL_TOL`], [`TAIL_PARALLEL`] |
+//! | `*_with_history` beside each edit, a `trace` flag choosing whether parents are kept | [`set_back_past_with_history`] and [`retarget_corner_tail_with_history`] are the one implementation; the plain edits keep their outline |
+//! | `CornerTailParent { segment, whole: bool }` in three `Option` slots | [`CornerTailParent`] with a [`ParentPart`], a set of at most [`MAX_PARENTS`]; `None` is unknown |
+//!
+//! The parents (#23414) say which of the input's outer segments each segment of the edit came
+//! from: construction indices, not matches. A segment kept whole has itself; one the edit cut
+//! short, or a step the edit put in its place, has the side it came from as a [`ParentPart::Part`];
+//! a bridge the edit made has none (`None`), and so has a set past [`MAX_PARENTS`]. Taking back a
+//! previous step merges the three segments it consumes into the restored side.
 //!
 //! Only straight sides are edited: a curved side or a curved edge beyond the trim is refused by
 //! name. No recursion.
@@ -69,6 +77,90 @@ pub enum CornerTailRefusal {
     Outline(OutlineError),
 }
 
+/// How many input segments one segment of an edit may come from: taking back a step consumes
+/// three (the pin's slots). A set that would need more is unknown.
+pub const MAX_PARENTS: usize = 3;
+
+/// How much of an input segment a segment of an edit keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParentPart {
+    /// All of it, certified.
+    Whole,
+    /// Some of it, or not certified whole.
+    Part,
+}
+
+impl ParentPart {
+    /// Whole only when both are.
+    const fn and(self, o: Self) -> Self {
+        match (self, o) {
+            (Self::Whole, Self::Whole) => Self::Whole,
+            _ => Self::Part,
+        }
+    }
+}
+
+/// One input outer segment a segment of an edit came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CornerTailParent {
+    /// Its place in the input outline's outer loop.
+    pub segment: usize,
+    /// How much of it the edit keeps.
+    pub part: ParentPart,
+}
+
+/// The input segments one segment of an edit came from, at most [`MAX_PARENTS`]; `None` where
+/// they are not known (a bridge the edit made, or a set too large).
+pub type Parents = Option<Vec<CornerTailParent>>;
+
+/// A contour edit with where each segment of its outer loop came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CornerTailEdit {
+    /// The edited outline: the plain edit's.
+    pub outline: Outline,
+    /// One entry per segment of its outer loop, in order.
+    pub parents: Vec<Parents>,
+}
+
+/// The segment `segment`, kept whole.
+fn identity(segment: usize) -> Vec<CornerTailParent> {
+    vec![CornerTailParent {
+        segment,
+        part: ParentPart::Whole,
+    }]
+}
+
+/// Part of the segment `segment`.
+fn part_of(segment: usize) -> Vec<CornerTailParent> {
+    vec![CornerTailParent {
+        segment,
+        part: ParentPart::Part,
+    }]
+}
+
+/// `parents`, given against an intermediate loop whose own parents are `input`, read back to
+/// the input: each one's sources, its part and theirs joined, a source met twice once. Unknown
+/// where any is, or where more than [`MAX_PARENTS`] would be needed.
+fn compose(input: &[Parents], parents: &Parents) -> Parents {
+    let mut out: Vec<CornerTailParent> = Vec::new();
+    for parent in parents.as_ref()? {
+        for source in input.get(parent.segment)?.as_ref()? {
+            let part = source.part.and(parent.part);
+            if let Some(seen) = out.iter_mut().find(|p| p.segment == source.segment) {
+                seen.part = seen.part.and(part);
+            } else if out.len() < MAX_PARENTS {
+                out.push(CornerTailParent {
+                    segment: source.segment,
+                    part,
+                });
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
 fn line(a: Point2, b: Point2) -> Seg {
     Seg::Line { start: a, end: b }
 }
@@ -91,19 +183,46 @@ pub fn set_back_past(
     into: Vec2,
     by: f64,
 ) -> Result<Outline, SetBackRefusal> {
-    let outer = set_back_loop(outline.outer(), from, m, rise, h, into, by)?;
-    Outline::new(outer, outline.holes().to_vec()).map_err(SetBackRefusal::Outline)
+    set_back_past_with_history(outline, from, m, rise, h, into, by).map(|e| e.outline)
 }
 
-fn set_back_loop(
-    segs: &[Seg],
+/// [`set_back_past`] with where each segment of the edit came from ([`CornerTailEdit`]).
+///
+/// # Errors
+/// As [`set_back_past`].
+pub fn set_back_past_with_history(
+    outline: &Outline,
     from: Point2,
     m: Vec2,
     rise: f64,
     h: f64,
     into: Vec2,
     by: f64,
-) -> Result<Vec<Seg>, SetBackRefusal> {
+) -> Result<CornerTailEdit, SetBackRefusal> {
+    let input: Vec<Parents> = (0..outline.outer().len())
+        .map(|k| Some(identity(k)))
+        .collect();
+    let (outer, parents) = set_back_loop(outline.outer(), &input, from, m, rise, h, into, by)?;
+    let outline = Outline::new(outer, outline.holes().to_vec()).map_err(SetBackRefusal::Outline)?;
+    Ok(CornerTailEdit { outline, parents })
+}
+
+/// A loop with its segments' parents.
+type Traced = (Vec<Seg>, Vec<Parents>);
+
+/// The set-back of `segs`, whose segments came from `origins`: each new segment's parents
+/// read back through them.
+#[allow(clippy::too_many_arguments)]
+fn set_back_loop(
+    segs: &[Seg],
+    origins: &[Parents],
+    from: Point2,
+    m: Vec2,
+    rise: f64,
+    h: f64,
+    into: Vec2,
+    by: f64,
+) -> Result<Traced, SetBackRefusal> {
     let n = segs.len();
     let top = from + m * rise;
     let tol = rise.max(1.0) * TAIL_TOL;
@@ -158,12 +277,32 @@ fn set_back_loop(
             _ => None,
         })
         .collect();
+    // The side's remains (at `from`, and a step's last run) are part of it; the bridge between
+    // is new. The line past it is cut short.
+    let mut step_parents: Vec<Parents> = vec![None; step.len()];
+    if let Some(first) = step_parents.first_mut() {
+        *first = Some(part_of(k));
+    }
+    if pts.len() == 4
+        && let Some(last) = step_parents.last_mut()
+    {
+        *last = Some(part_of(k));
+    }
+    if !up {
+        step_parents.reverse();
+    }
+    let mut parents: Vec<Parents> = (0..n).map(|k| Some(identity(k))).collect();
+    if let Some(slot) = parents.get_mut(past_at) {
+        *slot = Some(part_of(past_at));
+    }
     let mut out = segs.to_vec();
     if let Some(slot) = out.get_mut(past_at) {
         *slot = if up { line(end, pb) } else { line(pa, end) };
     }
     out.splice(k..=k, step);
-    Ok(out)
+    parents.splice(k..=k, step_parents);
+    let parents = parents.iter().map(|p| compose(origins, p)).collect();
+    Ok((out, parents))
 }
 
 fn previous(index: usize, count: usize) -> Option<usize> {
@@ -188,6 +327,32 @@ pub fn retarget_corner_tail(
     old_cut: f64,
     new_cut: f64,
 ) -> Result<Outline, CornerTailRefusal> {
+    retarget_corner_tail_with_history(
+        outline,
+        edge,
+        anchor_origin,
+        anchor_direction,
+        bend_length,
+        old_cut,
+        new_cut,
+    )
+    .map(|e| e.outline)
+}
+
+/// [`retarget_corner_tail`] with where each segment of the edit came from
+/// ([`CornerTailEdit`]).
+///
+/// # Errors
+/// As [`retarget_corner_tail`].
+pub fn retarget_corner_tail_with_history(
+    outline: &Outline,
+    edge: [Point2; 2],
+    anchor_origin: Point2,
+    anchor_direction: Vec2,
+    bend_length: f64,
+    old_cut: f64,
+    new_cut: f64,
+) -> Result<CornerTailEdit, CornerTailRefusal> {
     let [start, end] = edge;
     let distance = |point: Point2| cross(anchor_direction, point - anchor_origin).abs();
     let (from, end) = if distance(start) <= distance(end) {
@@ -209,7 +374,7 @@ pub fn retarget_corner_tail(
     } else {
         -perp
     };
-    let outer = replace_setback(
+    let (outer, parents) = replace_setback(
         outline.outer(),
         from,
         end,
@@ -218,7 +383,9 @@ pub fn retarget_corner_tail(
         old_cut,
         new_cut,
     )?;
-    Outline::new(outer, outline.holes().to_vec()).map_err(CornerTailRefusal::Outline)
+    let outline =
+        Outline::new(outer, outline.holes().to_vec()).map_err(CornerTailRefusal::Outline)?;
+    Ok(CornerTailEdit { outline, parents })
 }
 
 fn unit(v: Vec2) -> Option<Vec2> {
@@ -233,13 +400,14 @@ fn replace_setback(
     rise_axis: Vec2,
     old_cut: f64,
     new_cut: f64,
-) -> Result<Vec<Seg>, CornerTailRefusal> {
+) -> Result<Traced, CornerTailRefusal> {
     let height = from.distance(end);
     let direction = unit(end - from).ok_or(CornerTailRefusal::NoLength)?;
     let tolerance = height.max(1.0) * TAIL_TOL;
     let same = |first: Point2, second: Point2| first.distance(second) <= tolerance;
     let old_end = end + into * old_cut;
     let mut restored = segs.to_vec();
+    let mut origins: Vec<Parents> = (0..segs.len()).map(|k| Some(identity(k))).collect();
     if old_cut.abs() > TAIL_PARALLEL {
         let mut steps = segs
             .iter()
@@ -328,6 +496,36 @@ fn replace_setback(
             };
             segments.splice(0..3, [side]);
             restored = segments;
+            // Turned with the loop; the line past the step is cut back to the restored side.
+            origins.rotate_left(first_index);
+            if let Some(Some(ps)) = origins.get_mut(past) {
+                for p in ps.iter_mut() {
+                    p.part = ParentPart::Part;
+                }
+            }
+            // The step and its bridge are taken out and the side put back: only the run of the
+            // side already on its line survives whole.
+            let (before, after) = if forward {
+                (ParentPart::Whole, ParentPart::Part)
+            } else {
+                (ParentPart::Part, ParentPart::Whole)
+            };
+            let consumed = Some(vec![
+                CornerTailParent {
+                    segment: 0,
+                    part: before,
+                },
+                CornerTailParent {
+                    segment: 1,
+                    part: ParentPart::Part,
+                },
+                CornerTailParent {
+                    segment: 2,
+                    part: after,
+                },
+            ]);
+            let merged = compose(&origins, &consumed);
+            origins.splice(0..3, [merged]);
         }
     }
     let mut sides = restored.iter().filter_map(|segment| {
@@ -355,16 +553,18 @@ fn replace_setback(
         }) {
             return Err(CornerTailRefusal::ModifiedSide);
         }
-        return Ok(restored);
+        return Ok((restored, origins));
     };
     if sides.next().is_some() {
         return Err(CornerTailRefusal::AmbiguousSide);
     }
     if new_cut.abs() <= TAIL_PARALLEL {
-        return Ok(restored);
+        return Ok((restored, origins));
     }
-    set_back_loop(&restored, from, direction, rise, height, into, new_cut)
-        .map_err(CornerTailRefusal::CannotSetBack)
+    set_back_loop(
+        &restored, &origins, from, direction, rise, height, into, new_cut,
+    )
+    .map_err(CornerTailRefusal::CannotSetBack)
 }
 
 #[cfg(test)]

@@ -844,3 +844,82 @@ fn whole_circle_edges_run_one_turn() {
     }
     assert_eq!(turns, 2);
 }
+
+/// A profile's name, its loops, its faces, edges and vertices once extruded, and its area.
+type ZoneCase = (&'static str, Vec<Vec<Seg>>, (usize, usize, usize), f64);
+
+/// After the pin's `linear_sweep_preserves_edges_and_gaps_between_one_and_two_zone_tolerances`
+/// (#22457): edges and gaps `d` wide, `d` between one and two of the zone, are neither squeezed
+/// out nor welded across. A step out of the side, a notch stopping `d` short of the far side, a
+/// sliver `d` wide, and a sliver hole `d` wide in a plate, each extruded 10: one closed solid of
+/// the profile's counts, its volume the profile's area times 10.
+#[test]
+fn an_extrusion_keeps_edges_and_gaps_between_one_and_two_zones_wide() {
+    let zone = doc().resolution().zone().mm();
+    for d in [1.1 * zone, 1.316_976_8 * zone, 1.9 * zone] {
+        let cases: [ZoneCase; 4] = [
+            (
+                "step",
+                vec![polygon(&[
+                    [0.0, 0.0],
+                    [30.0, 0.0],
+                    [30.0, 30.0],
+                    [0.0, 30.0],
+                    [0.0, 16.0],
+                    [-d, 16.0],
+                    [-d, 14.0],
+                    [0.0, 14.0],
+                ])],
+                (10, 24, 16),
+                9000.0 + 20.0 * d,
+            ),
+            (
+                "gap",
+                vec![polygon(&[
+                    [0.0, 0.0],
+                    [30.0, 0.0],
+                    [30.0, 30.0],
+                    [0.0, 30.0],
+                    [0.0, 16.0],
+                    [30.0 - d, 16.0],
+                    [30.0 - d, 14.0],
+                    [0.0, 14.0],
+                ])],
+                (10, 24, 16),
+                8400.0 + 20.0 * d,
+            ),
+            (
+                "sliver",
+                vec![polygon(&[
+                    [-14.625 - d, -1.0],
+                    [-14.625, -1.0],
+                    [-14.625, 1.0],
+                    [-14.625 - d, 1.0],
+                ])],
+                (6, 12, 8),
+                20.0 * d,
+            ),
+            (
+                "sliver hole",
+                vec![
+                    polygon(&[[-16.5, -47.5], [16.5, -47.5], [16.5, 47.5], [-16.5, 47.5]]),
+                    polygon(&[
+                        [-14.625 - d, -1.0],
+                        [-14.625 - d, 1.0],
+                        [-14.625, 1.0],
+                        [-14.625, -1.0],
+                    ]),
+                ],
+                (10, 24, 16),
+                31350.0 - 20.0 * d,
+            ),
+        ];
+        for (label, loops, want, vol) in cases {
+            let m = make(&loops, &plain(), [0.0, 10.0]);
+            assert_closed_solid(&m.body);
+            assert_eq!(counts(&m.body), want, "{label} d {d:e}");
+            let (v, _, _, _) = volume_and_area(&m.body, Point3::ORIGIN, 1e-12);
+            assert!((v - vol).abs() < 1e-6, "{label} d {d:e}: {v} vs {vol}");
+        }
+    }
+}

@@ -67,7 +67,8 @@ pub enum Limit {
         drop: Ivl,
     },
     /// The order could be neither proved nor refuted: at `at` the bracket straddles its
-    /// tolerance.
+    /// tolerance. Past G2 across a face read through its use (a NURBS face, a blend), the
+    /// order is not read: `at` the edge's start and `drop` whole.
     Undecided {
         /// The order left open.
         order: Order,
@@ -109,6 +110,12 @@ const STATIONS: usize = 9;
 /// equation at its foot. A seam (one analytic surface on both sides, oriented alike) is G4
 /// with zero drops.
 ///
+/// A face with no closed-form field (a NURBS face, a blend on its placed net) is read
+/// through the edge's use on it: its point and normal along the
+/// pcurve, and its normal section's curvature across from the net's second partials (the
+/// pin's `g2_within`). G0 to G2 are proved as for the others; the rates (G3, G4) are not
+/// read on a net: the limit is then G3 undecided and their drops are whole.
+///
 /// # Errors
 ///
 /// As [`tangent_all_along`](crate::tangent_all_along), with any tolerance not finite or
@@ -144,7 +151,7 @@ pub(crate) fn along(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Continuity, BodyqError> {
-    let Faces::Two(f) = &e.faces else {
+    if let Faces::Same = e.faces {
         let none = Measured {
             at: e.lo,
             bracket: Ivl::from(0.0),
@@ -154,11 +161,32 @@ pub(crate) fn along(
             limit: None,
             measured: [none; 5],
         });
+    }
+    // a claim the faces cannot be judged on is not read: its proof undecided at the edge's
+    // start, its drops whole
+    let unread = Measured {
+        at: e.lo,
+        bracket: Ivl::whole(),
     };
     let mut proved = None;
     let mut limit = None;
     for (order, claim) in Order::ALL.into_iter().zip(claims.iter().copied()) {
-        match claim.along(e, f, budget, stop)? {
+        let proof = match &e.faces {
+            Faces::Same => break,
+            Faces::Two(f) => claim.along(e, f, budget, stop)?,
+            Faces::Uses { sides, net } => {
+                if !claim.reads_uses() {
+                    limit = Some(Limit::Undecided {
+                        order,
+                        at: unread.at,
+                        drop: unread.bracket,
+                    });
+                    break;
+                }
+                claim.along_uses(e, sides, *net, budget, stop)?
+            }
+        };
+        match proof {
             Proof::Holds(_) => proved = Some(order),
             Proof::Fails(at, drop) => {
                 limit = Some(Limit::Refuted { order, at, drop });
@@ -170,11 +198,13 @@ pub(crate) fn along(
             }
         }
     }
-    let mut measured = [Measured {
-        at: e.lo,
-        bracket: Ivl::from(0.0),
-    }; 5];
+    let mut measured = [unread; 5];
     for (slot, claim) in measured.iter_mut().zip(claims.iter().copied()) {
+        if let Faces::Uses { .. } = e.faces
+            && !claim.reads_uses()
+        {
+            continue;
+        }
         let mut worst: Option<Measured> = None;
         for i in 0..STATIONS {
             stop.check()?;
@@ -186,7 +216,11 @@ pub(crate) fn along(
             } else {
                 e.lo + (e.hi - e.lo) * w
             };
-            let bracket = claim.drop_at(e, f, at);
+            let bracket = match &e.faces {
+                Faces::Two(f) => claim.drop_at(e, f, at),
+                Faces::Uses { sides, .. } => claim.drop_at_uses(e, sides, at),
+                Faces::Same => Ivl::from(0.0),
+            };
             if worst.is_none_or(|d| bracket.hi > d.bracket.hi) {
                 worst = Some(Measured { at, bracket });
             }

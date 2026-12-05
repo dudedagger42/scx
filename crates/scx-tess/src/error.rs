@@ -90,11 +90,71 @@ pub enum TessRefusal {
         /// The points it would need.
         needed: f64,
     },
+    /// More isoparm lines in one direction of a face than [`crate::MAX_ISOPARMS`].
+    Isoparms {
+        /// The lines asked in `u`.
+        u: usize,
+        /// The lines asked in `v`.
+        v: usize,
+    },
     /// A face id that is not a live face of the body.
     NoFace {
         /// The id.
         face: FaceId,
     },
+    /// Display guides a guided mesh ([`crate::mesh_with_guides`]) cannot take as asked.
+    Guide {
+        /// The guide's place in the list given, none for the request as a whole.
+        guide: Option<usize>,
+        /// What is wrong with it.
+        fault: GuideFault,
+    },
+}
+
+/// What is wrong with display guides given to [`crate::mesh_with_guides`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GuideFault {
+    /// More faces, guides, stations or mesh points than a guided mesh takes (the pin's
+    /// `MAX_FACES`, `MAX_STATIONS`, `MAX_PLAN_NODES`), or a body with no face.
+    TooMany {
+        /// How many were asked or made.
+        count: usize,
+    },
+    /// A path of fewer than two stations.
+    Short,
+    /// A face id that is not a live face of the body.
+    NoFace,
+    /// An edge station on an edge its face does not use, or at a parameter that is not
+    /// finite or not in the edge's interval.
+    Edge,
+    /// An edge station on an edge its face uses twice: which side it is on is not given.
+    Ambiguous,
+    /// A surface station not strictly inside its face's chart: one on the boundary is
+    /// given by its edge and parameter, so the faces either side share it.
+    Boundary,
+    /// A spec that shapes the triangles to a smallest angle: shaping cuts the sides that
+    /// hold the guides.
+    Shaped,
+}
+
+/// Why a face is not a chart a guided mesh takes: the pin's full nonperiodic spline
+/// rectangle, bounded by four straight pcurves corner to corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChartFault {
+    /// The surface is not a NURBS surface.
+    NotSpline,
+    /// The surface's domain is not finite and wide.
+    Interval,
+    /// Not one loop of four uses.
+    Loop,
+    /// A use whose pcurve is not a straight segment.
+    NotStraight,
+    /// A pcurve that does not start or end at a corner of the domain.
+    NotCorner,
+    /// The pcurves do not run once round the domain's sides.
+    NotClosed,
 }
 
 /// What this mesher does not bound yet.
@@ -123,6 +183,20 @@ pub enum TessUnsupported {
     NoBound {
         /// The edge.
         edge: EdgeId,
+    },
+    /// A face that is not a chart a guided mesh takes.
+    GuidedChart {
+        /// The face.
+        face: FaceId,
+        /// Why.
+        fault: ChartFault,
+    },
+    /// Display guides on a face that cross where their crossing is not placed exactly: two
+    /// pieces too near parallel, a piece of no length, a crossing rounded onto another
+    /// point, or more crossings than the pin's bound.
+    GuideArrangement {
+        /// The face.
+        face: FaceId,
     },
 }
 
@@ -184,6 +258,12 @@ pub enum TessDefect {
         /// The face.
         face: FaceId,
     },
+    /// A display guide's station or piece is not a node or a run of triangle sides of its
+    /// face's mesh.
+    GuideLost {
+        /// The face.
+        face: FaceId,
+    },
 }
 
 impl TessError {
@@ -217,14 +297,18 @@ impl TessError {
             Self::Refused(TessRefusal::MinAngle { .. }) => "min_angle",
             Self::Refused(TessRefusal::Motion) => "motion",
             Self::Refused(TessRefusal::Preview { .. }) => "preview",
+            Self::Refused(TessRefusal::Isoparms { .. }) => "isoparms",
             Self::Refused(TessRefusal::NotFinite) => "not_finite",
             Self::Refused(TessRefusal::Resolution { .. }) => "resolution",
             Self::Refused(TessRefusal::TooFine { .. }) => "too_fine",
             Self::Refused(TessRefusal::FaceTooFine { .. }) => "face_too_fine",
             Self::Refused(TessRefusal::NoFace { .. }) => "no_face",
+            Self::Refused(TessRefusal::Guide { .. }) => "guide",
             Self::Unsupported(TessUnsupported::EdgeKind { .. }) => "edge_kind",
             Self::Unsupported(TessUnsupported::FaceKind { .. }) => "face_kind",
             Self::Unsupported(TessUnsupported::NoBound { .. }) => "no_bound",
+            Self::Unsupported(TessUnsupported::GuidedChart { .. }) => "guided_chart",
+            Self::Unsupported(TessUnsupported::GuideArrangement { .. }) => "guide_arrangement",
             Self::Exhausted { .. } => "exhausted",
             Self::Cancelled => "cancelled",
             Self::Defect(TessDefect::Sagitta { .. }) => "sagitta",
@@ -236,6 +320,7 @@ impl TessError {
             Self::Defect(TessDefect::Crack { .. }) => "crack",
             Self::Defect(TessDefect::Doubled { .. }) => "doubled",
             Self::Defect(TessDefect::Folded { .. }) => "folded",
+            Self::Defect(TessDefect::GuideLost { .. }) => "guide_lost",
         }
     }
 }
@@ -269,6 +354,13 @@ impl fmt::Display for TessError {
                 f.write_str("the motion is not a rotation and a translation")
             }
             Self::Refused(TessRefusal::NotFinite) => f.write_str("a point is not finite"),
+            Self::Refused(TessRefusal::Isoparms { u, v }) => {
+                write!(
+                    f,
+                    "{u} by {v} isoparm lines, at most {} a direction",
+                    crate::MAX_ISOPARMS
+                )
+            }
             Self::Refused(TessRefusal::Preview { needed, remaining }) => {
                 write!(
                     f,
@@ -288,6 +380,12 @@ impl fmt::Display for TessError {
                 write!(f, "{face}: {needed} points are more than a mesh indexes")
             }
             Self::Refused(TessRefusal::NoFace { face }) => write!(f, "{face} is not a live face"),
+            Self::Refused(TessRefusal::Guide { guide, fault }) => {
+                if let Some(g) = guide {
+                    write!(f, "display guide {g}: ")?;
+                }
+                fault.fmt(f)
+            }
             Self::Unsupported(TessUnsupported::EdgeKind { edge, kind }) => {
                 write!(f, "{edge}: no sampling rule for a {kind} edge")
             }
@@ -296,6 +394,15 @@ impl fmt::Display for TessError {
             }
             Self::Unsupported(TessUnsupported::NoBound { edge }) => {
                 write!(f, "{edge}: the derivative enclosures bound no count")
+            }
+            Self::Unsupported(TessUnsupported::GuidedChart { face, fault }) => {
+                write!(f, "{face}: not a guided chart: {fault}")
+            }
+            Self::Unsupported(TessUnsupported::GuideArrangement { face }) => {
+                write!(
+                    f,
+                    "{face}: its display guides' crossings are not placed exactly"
+                )
             }
             Self::Exhausted { limit } => write!(f, "the budget of {limit} ran out"),
             Self::Cancelled => f.write_str("stopped"),
@@ -329,7 +436,39 @@ impl fmt::Display for TessError {
             Self::Defect(TessDefect::Folded { face }) => {
                 write!(f, "{face}: its triangles fold back on each other")
             }
+            Self::Defect(TessDefect::GuideLost { face }) => {
+                write!(f, "{face}: a display guide is not held by its triangles")
+            }
         }
+    }
+}
+
+impl fmt::Display for GuideFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::TooMany { count } => write!(f, "{count} are more than a guided mesh takes"),
+            Self::Short => f.write_str("a path of fewer than two stations"),
+            Self::NoFace => f.write_str("its face is not a live face"),
+            Self::Edge => f.write_str("an edge station off its face's edges or interval"),
+            Self::Ambiguous => f.write_str("an edge station on an edge its face uses twice"),
+            Self::Boundary => {
+                f.write_str("a surface station on the chart's boundary needs its edge")
+            }
+            Self::Shaped => f.write_str("a shaped spec cuts the guides' sides"),
+        }
+    }
+}
+
+impl fmt::Display for ChartFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotSpline => "the surface is not a spline",
+            Self::Interval => "the domain is not finite and wide",
+            Self::Loop => "not one loop of four uses",
+            Self::NotStraight => "a pcurve is not straight",
+            Self::NotCorner => "a pcurve does not end at a corner",
+            Self::NotClosed => "the pcurves do not close round the domain once",
+        })
     }
 }
 

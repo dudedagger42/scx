@@ -21,7 +21,6 @@ use scx_brep::op::Cx;
 use scx_num::vector3d::{Point3, Vec3};
 
 use super::build::{LoftCertificate, LoftEnd, LoftFaces, Plan};
-use super::section::{Piece, Placed};
 use crate::error::MakeError;
 use crate::{Made, polyhedron};
 
@@ -35,13 +34,13 @@ use crate::{Made, polyhedron};
 pub(super) fn flat(plan: &Plan, cx: &mut Cx<'_>) -> Result<Option<Made<LoftFaces>>, MakeError> {
     let doc = *cx.doc;
     let zone = doc.resolution().zone().mm();
-    let [first, last] = plan.placed.as_slice() else {
-        return Ok(None);
-    };
-    if !plan.ends.iter().all(|e| matches!(e, LoftEnd::Free)) {
+    if plan.placed.len() != 2 {
         return Ok(None);
     }
-    let (Some(bottom), Some(top)) = (corners(first), corners(last)) else {
+    if !plan.ends.iter().all(LoftEnd::is_free) {
+        return Ok(None);
+    }
+    let (Some(bottom), Some(top)) = (corners(plan, 0), corners(plan, 1)) else {
         return Ok(None);
     };
     let n = bottom.len();
@@ -116,15 +115,15 @@ pub(super) fn flat(plan: &Plan, cx: &mut Cx<'_>) -> Result<Option<Made<LoftFaces
     }))
 }
 
-/// The section's corners in space, the start of each piece; `None` when a piece is an arc.
-fn corners(p: &Placed) -> Option<Vec<Point3>> {
-    p.pieces
-        .iter()
-        .map(|q| match *q {
-            Piece::Line { a, .. } => Some(p.world(a)),
-            Piece::Arc { .. } | Piece::Free { .. } => None,
-        })
-        .collect()
+/// Where each wall starts on section `k`; `None` when a wall's part of it is not one line.
+fn corners(plan: &Plan, k: usize) -> Option<Vec<Point3>> {
+    let c = plan.curves.curve(k)?;
+    let (points, walls) = (c.points(), plan.walls());
+    let lines = c.degree() == 1 && !c.is_rational() && points.len() == walls + 1;
+    lines.then(|| {
+        let starts = points.iter().take(walls);
+        starts.map(|&p| Point3::from_array(p)).collect()
+    })
 }
 
 fn centroid(corners: &[Point3], ring: &[usize]) -> Point3 {

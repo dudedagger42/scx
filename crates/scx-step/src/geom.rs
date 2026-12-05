@@ -27,11 +27,12 @@ use scx_num::frame::{Frame, Sense};
 use scx_num::units::Accuracy;
 use scx_num::units::Length;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs::{KnotVector, NurbsCurve};
-use scx_nurbs_surface::{Net, NurbsSurface, NurbsSurfaceError, ParamAxis};
+use scx_nurbs::{KnotVector, NurbsCurve, NurbsError};
+use scx_nurbs_surface::{Boundary, Net, NurbsSurface, NurbsSurfaceError, ParamAxis};
 use scx_p21::part42::geom::{self, Placement};
 use scx_surface::{
-    Cylinder, Plane, Sphere, Surface, SurfaceError, Torus, Written, recognize, recognize_written,
+    Cylinder, Definition, Plane, Sphere, SpindlePart, Surface, SurfaceError, Torus, TorusPart,
+    Written, recognize, recognize_written,
 };
 
 use crate::import::{GeomCause, Waits};
@@ -39,6 +40,7 @@ use crate::import::{GeomCause, Waits};
 mod swept;
 #[cfg(test)]
 mod swept_truth;
+pub(crate) mod unfold;
 
 /// Why a curve or surface entity is not built: a kind a later task reads, or one whose
 /// numbers do not make the kind.
@@ -174,6 +176,15 @@ pub(crate) fn curve(c: &geom::Curve) -> Result<Curve, NotMade> {
 /// `B_SPLINE_CURVE_WITH_KNOTS` is the curve over `[U[p], U[m-p]]` of its full knot vector,
 /// which is [`NurbsCurve`]'s own domain. The form, closure, self-intersection and knot-type
 /// flags are the writer's notes and change nothing: the points and knots are the curve.
+///
+/// Unclamped knots (a periodic curve written with uniform knots, its first points repeated at
+/// its end) are clamped on the same domain, as the pin reads them (`assembly::spline_curve`),
+/// so the curve starts and ends at its end control points and its polygon's ends are its own
+/// ([`unfold`] keeps them still). [`NurbsCurve::clamped`] continues an unclamped end
+/// piece one span past the domain and cuts it there: the same curve on the domain, up to the
+/// rounding of its new points. Where a rational end piece's weight is not positive one span
+/// past the domain (the continuation cannot be cut back), the curve keeps its written knots:
+/// the same curve, only not clamped at that end.
 fn nurbs_curve(b: &geom::BSplineCurve) -> Result<NurbsCurve<3>, NotMade> {
     let all = b
         .knots
@@ -183,7 +194,15 @@ fn nurbs_curve(b: &geom::BSplineCurve) -> Result<NurbsCurve<3>, NotMade> {
         .collect();
     let bad = |e| curve_err(CurveError::Nurbs(e));
     let kv = KnotVector::new(b.degree, all).map_err(bad)?;
-    NurbsCurve::new(kv, b.points.clone(), b.weights.clone()).map_err(bad)
+    let written = NurbsCurve::new(kv, b.points.clone(), b.weights.clone()).map_err(bad)?;
+    if written.knot_vector().is_clamped() {
+        return Ok(written);
+    }
+    match written.clamped() {
+        Ok(clamped) => Ok(clamped),
+        Err(NurbsError::Weight { .. }) => Ok(written),
+        Err(e) => Err(bad(e)),
+    }
 }
 
 /// A `POLYLINE` as the degree-1 spline through its points, segment `i` over `[i, i + 1]`
@@ -219,7 +238,10 @@ fn knots(
     })
 }
 
-/// The B-spline surface a file writes, as a kernel NURBS surface.
+/// The B-spline surface a file writes, as a kernel NURBS surface: unclamped knots (a periodic
+/// surface written with uniform knots, its first lines repeated at its end) clamped on the same
+/// domain, as the pin reads them (`assembly::spline_surface`), so its boundary is its end lines
+/// and a closed one's are one.
 fn nurbs(b: &geom::BSplineSurface) -> Result<NurbsSurface<3>, NotMade> {
     let bad = |e| surface_err(SurfaceError::Nurbs(e));
     let (rows, cols) = (b.points.len(), b.points.first().map_or(0, Vec::len));
@@ -234,7 +256,223 @@ fn nurbs(b: &geom::BSplineSurface) -> Result<NurbsSurface<3>, NotMade> {
         net,
         weights,
     )
+    .map_err(bad)?
+    .clamped()
     .map_err(bad)
+}
+
+/// A clamped spline surface whose first and last control lines along one parameter are the
+/// same to within `accuracy` but not exactly (a file closing a surface on itself to its own
+/// uncertainty, not to the last digit), with those two lines made one, their mean in
+/// homogeneous form: the surface moves by at most half the gap, plus half a weight difference
+/// over the least weight across the net's size, and closes on itself, so a face on it reads as
+/// on any closed surface. Returned with that bound where it is within `accuracy` and the
+/// surface is wider than ten times it across that parameter (the pin's
+/// `topology::closed_within`); a surface meeting itself both ways, one already closed, or one
+/// that does not meet is returned as it was, with its periods, and no bound.
+fn closed_within(
+    n: NurbsSurface<3>,
+    accuracy: Accuracy,
+) -> Result<(NurbsSurface<3>, Option<Length>), NotMade> {
+    let bad = |e| surface_err(SurfaceError::Nurbs(e));
+    let tol = accuracy.length().mm();
+    let (points, given_weights) = (n.points().clone(), n.weights().cloned());
+    let (rows, cols) = (points.nrows(), points.ncols());
+    let weight = |i: usize, j: usize| {
+        given_weights
+            .as_ref()
+            .and_then(|w| w.get(i, j))
+            .copied()
+            .unwrap_or(1.0)
+    };
+    // The control net's size: no point of the surface lies farther than it from a control point.
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for p in points.points() {
+        for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(p) {
+            (*l, *h) = (l.min(*x), h.max(*x));
+        }
+    }
+    let size = Point3::from(hi).distance(Point3::from(lo));
+    let least_weight = given_weights.as_ref().map_or(1.0, |w| {
+        w.points().iter().copied().fold(f64::INFINITY, f64::min)
+    });
+    // The point and weight `k` along line `i` across `axis`.
+    let at = |axis: ParamAxis, i: usize, k: usize| {
+        let (r, c) = match axis {
+            ParamAxis::U => (i, k),
+            ParamAxis::V => (k, i),
+        };
+        points.get(r, c).map(|p| (Point3::from(*p), weight(r, c)))
+    };
+    // How far apart the two end lines across `axis` lie, and the bound on the surface's move
+    // were they made their mean, where they meet within the accuracy.
+    let meets = |axis: ParamAxis| -> Option<(f64, f64)> {
+        let (lines, along) = match axis {
+            ParamAxis::U => (rows, cols),
+            ParamAxis::V => (cols, rows),
+        };
+        let last = lines.checked_sub(1)?;
+        let (mut gap, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for k in 0..along {
+            let ((p, wp), (q, wq), (m, _)) =
+                (at(axis, 0, k)?, at(axis, last, k)?, at(axis, lines / 2, k)?);
+            gap = gap.max(p.distance(q));
+            width = width.max(p.distance(m));
+            weights = weights.max((wp - wq).abs());
+        }
+        // The mean moves each control point by half the gap, so the surface by no more (its
+        // points are convex combinations of them); halving a weight difference moves it by at
+        // most half of it times the net's size over its least weight.
+        let moved = 0.5 * gap + 0.5 * weights * size / least_weight;
+        (gap > 0.0 && gap <= tol && width > 10.0 * tol && moved <= tol).then_some((gap, moved))
+    };
+    let (axis, moved) = match (meets(ParamAxis::U), meets(ParamAxis::V)) {
+        (Some((_, m)), None) => (ParamAxis::U, m),
+        (None, Some((_, m))) => (ParamAxis::V, m),
+        _ => return Ok((n.with_periods(), None)),
+    };
+    let n = n.with_periods();
+    if n.period(axis).is_some() {
+        return Ok((n, None));
+    }
+    // The homogeneous net, its two end lines across `axis` set to their mean.
+    let mut weighted: Vec<[f64; 3]> = Vec::with_capacity(rows * cols);
+    let mut weights: Vec<f64> = Vec::with_capacity(rows * cols);
+    for i in 0..rows {
+        for j in 0..cols {
+            let (end, other) = match axis {
+                ParamAxis::U if i == 0 || i + 1 == rows => (true, (rows - 1 - i, j)),
+                ParamAxis::V if j == 0 || j + 1 == cols => (true, (i, cols - 1 - j)),
+                _ => (false, (i, j)),
+            };
+            let h = |(r, c): (usize, usize)| {
+                let w = weight(r, c);
+                points
+                    .get(r, c)
+                    .map(|p| ([p[0] * w, p[1] * w, p[2] * w], w))
+            };
+            let Some((p, w)) = h((i, j)) else {
+                return Ok((n, None));
+            };
+            let (p, w) = match (end, h(other)) {
+                (true, Some((q, v))) => (
+                    [
+                        0.5 * (p[0] + q[0]),
+                        0.5 * (p[1] + q[1]),
+                        0.5 * (p[2] + q[2]),
+                    ],
+                    0.5 * (w + v),
+                ),
+                _ => (p, w),
+            };
+            weighted.push(p);
+            weights.push(w);
+        }
+    }
+    let (u, v) = (
+        n.knot_vector(ParamAxis::U).clone(),
+        n.knot_vector(ParamAxis::V).clone(),
+    );
+    let weighted = Net::new(rows, cols, weighted).map_err(bad)?;
+    let closed = if n.is_rational() {
+        NurbsSurface::from_homogeneous(u, v, weighted, Net::new(rows, cols, weights).map_err(bad)?)
+    } else {
+        NurbsSurface::new(u, v, weighted, None)
+    }
+    .map_err(bad)?;
+    Ok((closed.with_periods(), Some(Length::from_mm(moved))))
+}
+
+/// A clamped spline surface with each side whose control points lie within `accuracy` of
+/// one point, but are not one, made that point: the face's vertex the side's points are all
+/// within `accuracy` of, so its loop reaches the pole at its vertex exactly, else their
+/// centroid. Each point keeps its weight, so (the surface's points being convex combinations
+/// of its control points) the surface moves by at most the farthest any moved, the bound
+/// returned. A side is made a pole only where the surface narrows to it: some control line
+/// parallel to it spreads more than ten times `accuracy` from its centroid; a sliver no wider
+/// stays as it is, as does a side already a pole to rounding
+/// ([`NurbsSurface::boundary_collapsed`] at reach 0). The pin's `topology::poles_within`.
+fn poles_within(
+    n: NurbsSurface<3>,
+    accuracy: Accuracy,
+    corners: &[Point3],
+) -> Result<(NurbsSurface<3>, Option<Length>), NotMade> {
+    let bad = |e| surface_err(SurfaceError::Nurbs(e));
+    let tol = accuracy.length().mm();
+    let (rows, cols) = (n.points().nrows(), n.points().ncols());
+    if rows < 2 || cols < 2 {
+        return Ok((n, None));
+    }
+    let mut points = n.points().clone();
+    // The points of the line `i` across `axis` (a row at u index `i` for U, a column for V).
+    let line = |p: &Net<[f64; 3]>, axis: ParamAxis, i: usize| -> Vec<Point3> {
+        let along = if axis == ParamAxis::U { cols } else { rows };
+        (0..along)
+            .filter_map(|k| {
+                let (r, c) = if axis == ParamAxis::U { (i, k) } else { (k, i) };
+                p.get(r, c).map(|q| Point3::from(*q))
+            })
+            .collect()
+    };
+    // The farthest of `l`'s points from `c`.
+    let farthest = |l: &[Point3], c: Point3| l.iter().map(|q| q.distance(c)).fold(0.0, f64::max);
+    let centroid = |l: &[Point3]| {
+        let n = l.len().max(1) as f64;
+        let s = l
+            .iter()
+            .fold([0.0; 3], |a, q| [a[0] + q.x, a[1] + q.y, a[2] + q.z]);
+        Point3::new(s[0] / n, s[1] / n, s[2] / n)
+    };
+    let mut moved = 0.0_f64;
+    let mut made = false;
+    for (axis, lines) in [(ParamAxis::U, rows), (ParamAxis::V, cols)] {
+        let width = (0..lines)
+            .map(|i| {
+                let l = line(&points, axis, i);
+                farthest(&l, centroid(&l))
+            })
+            .fold(0.0, f64::max);
+        if width <= 10.0 * tol {
+            continue;
+        }
+        let sides = match axis {
+            ParamAxis::U => [(Boundary::UMin, 0), (Boundary::UMax, lines - 1)],
+            ParamAxis::V => [(Boundary::VMin, 0), (Boundary::VMax, lines - 1)],
+        };
+        for (side, i) in sides {
+            if n.boundary_collapsed(side, 0.0).unwrap_or(false) {
+                continue;
+            }
+            let l = line(&points, axis, i);
+            let at_corner = corners
+                .iter()
+                .map(|&v| (v, farthest(&l, v)))
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let (c, far) = match at_corner {
+                Some((v, far)) if far <= tol => (v, far),
+                _ => {
+                    let c = centroid(&l);
+                    (c, farthest(&l, c))
+                }
+            };
+            if far > tol {
+                continue;
+            }
+            for k in 0..l.len() {
+                let (r, col) = if axis == ParamAxis::U { (i, k) } else { (k, i) };
+                if let Some(q) = points.row_mut(r).and_then(|row| row.get_mut(col)) {
+                    *q = [c.x, c.y, c.z];
+                }
+            }
+            moved = moved.max(far);
+            made = true;
+        }
+    }
+    if !made {
+        return Ok((n, None));
+    }
+    let poled = n.with_points(points).map_err(bad)?.with_periods();
+    Ok((poled, Some(Length::from_mm(moved))))
 }
 
 /// What recognition needs: the accuracy a surface may be stated within (the body's allowance),
@@ -253,6 +491,16 @@ pub struct Recognize<'a> {
 pub(crate) fn surface(
     s: &geom::Surface,
     rec: &mut Recognize<'_>,
+) -> Result<(Surface, Option<Length>), NotMade> {
+    cornered(s, rec, &[])
+}
+
+/// [`surface`] for a face whose vertices are `corners`: a spline side within the accuracy of
+/// one of them is made a pole there ([`poles_within`]).
+pub(crate) fn cornered(
+    s: &geom::Surface,
+    rec: &mut Recognize<'_>,
+    corners: &[Point3],
 ) -> Result<(Surface, Option<Length>), NotMade> {
     let mm = Length::from_mm;
     let exact = |s| Ok((s, None));
@@ -289,6 +537,17 @@ pub(crate) fn surface(
         geom::Surface::Sphere { position, radius } => exact(Surface::Sphere(
             Sphere::new(placed(position)?, mm(*radius), Sense::Forward).map_err(surface_err)?,
         )),
+        // A torus of equal radii is the horn torus, its tube touching its axis at the centre
+        // (the pin's `conic_side_arc`): the touch is the radii being equal, never worked out
+        // from the circle's centre, which off the origin misses by a unit in the last place.
+        geom::Surface::Torus {
+            position,
+            major_radius,
+            minor_radius,
+        } if major_radius == minor_radius => exact(Surface::Torus(
+            Torus::horn(placed(position)?, mm(*minor_radius), Sense::Forward)
+                .map_err(surface_err)?,
+        )),
         geom::Surface::Torus {
             position,
             major_radius,
@@ -306,17 +565,33 @@ pub(crate) fn surface(
         }
         geom::Surface::BSpline(b) => {
             // Periodic in each direction its ends are proved one curve in, so a seam or
-            // rim that runs across the cut fits there (PR #19561).
-            let n = nurbs(b)?.with_periods();
+            // rim that runs across the cut fits there (PR #19561); closed where its ends meet
+            // within the allowance, moved by the bound `closed` gives.
+            let (n, closed) = closed_within(nurbs(b)?, rec.accuracy)?;
+            // A side only close to a point is an exact pole before anything is measured on it.
+            let (n, poled) = poles_within(n, rec.accuracy, corners)?;
+            // A net that turns back on itself within the allowance is unfolded (the pin's
+            // `unfolded_surface`), so the check reads no fold the file's wiggle made.
+            let (n, unfolded) = match unfold::surface(&n, rec.accuracy.length())? {
+                Some((u, by)) => (u, Some(by)),
+                None => (n, None),
+            };
+            let closed = [closed, poled, unfolded]
+                .into_iter()
+                .flatten()
+                .reduce(|a, b| a + b);
             let over = n.domain();
             let given = Surface::Nurbs(std::sync::Arc::new(n));
             // A quadric where one is proved within the allowance (SP2b); otherwise the
-            // surface the file writes, exactly (SP5).
+            // surface the file writes, exactly (SP5), or closed within the allowance.
             match recognize(&given, &over, rec.accuracy, rec.budget, rec.stop)
                 .map_err(surface_err)?
             {
-                Some(r) => Ok((r.surface, Some(r.deviation))),
-                None => Ok((given, None)),
+                Some(r) => Ok((
+                    r.surface,
+                    Some(closed.map_or(r.deviation, |c| c + r.deviation)),
+                )),
+                None => Ok((given, closed)),
             }
         }
         geom::Surface::Revolution { profile, axis } => swept::revolution(profile, axis, rec, None),
@@ -327,8 +602,7 @@ pub(crate) fn surface(
             basis, distance, ..
         } => offset(basis, *distance, rec),
         // The horn torus: the outer part of a degenerate torus whose radii are equal, the
-        // surface the writer gives a horn torus. A spindle torus (`major < minor`) and the
-        // inner part (`select_outer` false) still wait.
+        // surface the writer gives a horn torus.
         geom::Surface::DegenerateTorus {
             position,
             major_radius,
@@ -338,32 +612,128 @@ pub(crate) fn surface(
             Torus::horn(placed(position)?, mm(*minor_radius), Sense::Forward)
                 .map_err(surface_err)?,
         )),
-        geom::Surface::DegenerateTorus { .. } => Err(NotMade::Waits(Waits::DegenerateTorus)),
+        // A tube that does not reach its axis is the ring torus whichever part is selected.
+        geom::Surface::DegenerateTorus {
+            position,
+            major_radius,
+            minor_radius,
+            ..
+        } if *minor_radius < major_radius.abs() => surface(
+            &geom::Surface::Torus {
+                position: *position,
+                major_radius: *major_radius,
+                minor_radius: *minor_radius,
+            },
+            rec,
+        ),
+        // A spindle torus's apple (`select_outer`) or lemon, exactly: the revolution of its
+        // tube's arc on that side of the axis (PF1067). The lemon of a horn torus is a point,
+        // refused.
+        geom::Surface::DegenerateTorus {
+            position,
+            major_radius,
+            minor_radius,
+            select_outer,
+        } => {
+            let part = if *select_outer {
+                TorusPart::Apple
+            } else {
+                TorusPart::Lemon
+            };
+            let made = SpindlePart::new(
+                &placed(position)?,
+                mm(*major_radius),
+                mm(*minor_radius),
+                part,
+            )
+            .map_err(surface_err)?;
+            exact(spindle(&made)?)
+        }
         geom::Surface::RectangularTrimmed { .. } => Err(NotMade::Waits(Waits::TrimmedSurface)),
         _ => Err(NotMade::Waits(Waits::OtherSurface)),
     }
+}
+
+/// The surface of a spindle torus's part: its revolution's exact NURBS form over the part
+/// (the form the gaps and the pole seams read; a procedural surface waits at the gaps),
+/// periodic round the axis.
+fn spindle(part: &SpindlePart) -> Result<Surface, NotMade> {
+    let n = part.to_nurbs().map_err(surface_err)?.with_periods();
+    Ok(Surface::Nurbs(std::sync::Arc::new(n)))
+}
+
+/// Whether `s` is a `TOROIDAL_SURFACE` whose tube reaches its axis (`minor >= |major|`): a
+/// spindle torus, which is the apple or the lemon by the side of its axis a face on it is on
+/// ([`spindle_at`]). A near-sphere and the horn torus are made from the surface alone first.
+pub(crate) fn sided(s: &geom::Surface) -> bool {
+    matches!(s, geom::Surface::Torus { major_radius, minor_radius, .. }
+        if *minor_radius >= major_radius.abs())
+}
+
+/// The part of the spindle torus `s` ([`sided`]) that `side`, a point of a face on it, lies
+/// on (the pin's `torus_revolved`: the face's boundary says which part it is on, PF1067);
+/// `None` for another surface.
+///
+/// # Errors
+///
+/// The part's refusal: a ring torus, a side point at an apex or as near one part as the
+/// other.
+pub(crate) fn spindle_at(s: &geom::Surface, side: Point3) -> Option<Result<Surface, NotMade>> {
+    let geom::Surface::Torus {
+        position,
+        major_radius,
+        minor_radius,
+    } = s
+    else {
+        return None;
+    };
+    Some(placed(position).and_then(|frame| {
+        SpindlePart::at(
+            &frame,
+            Length::from_mm(*major_radius),
+            Length::from_mm(*minor_radius),
+            side,
+        )
+        .map_err(surface_err)
+        .and_then(|p| spindle(&p))
+    }))
 }
 
 /// An `OFFSET_SURFACE` whose basis is made exactly as an analytic kind (directly, or as an
 /// exact offset of one): the closed-form offset ([`Surface::offset`], O(1)), the distance along
 /// the basis's normal as ISO 10303-42 states it. `self_intersect` is the writer's note and is
 /// not read: a collapse is refused by the offset itself. A basis made only within a deviation
-/// (a recognition) has a normal the deviation does not bound, and a NURBS or procedural basis
-/// would be the procedural offset, whose faces the importer cannot use until their edges'
-/// pcurves are fitted (`Waits::PcurveFit`), so both still wait, before any fit is paid for.
+/// (a recognition) has a normal the deviation does not bound, so it waits, before any fit is
+/// paid for.
+///
+/// A `B_SPLINE_SURFACE` basis (the pin's `spline_offset`, #25462, its issue #15527: a lofted
+/// sheet thickened by its writer, whose offset faces were left out) is the spline the file
+/// writes, never a recognition of it, so the file's pcurves stay on its `(u, v)`; its offset is
+/// the procedural offset ([`scx_surface::Offset`]) over the spline's whole domain, its net
+/// fitted within the file's accuracy, the pin's `tol`. Where both that bound and the absence
+/// of folds are certified ([`scx_surface::OffsetProof::is_certified`]) the face is built on
+/// the fitted bicubic net, in the spline's `(u, v)`, as a recognition within its certified
+/// bound, as the pin builds its certified bicubic offset only within `tol`; otherwise it
+/// waits. A sweep basis still waits: its domain has no end where the face's extent would
+/// bound the fit.
 fn offset(
     basis: &geom::Surface,
     distance: f64,
     rec: &mut Recognize<'_>,
 ) -> Result<(Surface, Option<Length>), NotMade> {
-    if matches!(basis, geom::Surface::BSpline(_)) {
-        return Err(NotMade::Waits(Waits::OffsetSurface));
-    }
-    let (base, dev) = surface(basis, rec)?;
-    let exact = dev.is_none_or(|d| d.mm() == 0.0);
-    if !exact || matches!(base, Surface::Nurbs(_) | Surface::Procedural(_)) {
-        return Err(NotMade::Waits(Waits::OffsetSurface));
-    }
+    let (base, dev) = if let geom::Surface::BSpline(b) = basis {
+        (
+            Surface::Nurbs(std::sync::Arc::new(nurbs(b)?.with_periods())),
+            None,
+        )
+    } else {
+        let (base, dev) = surface(basis, rec)?;
+        let exact = dev.is_none_or(|d| d.mm() == 0.0);
+        if !exact || matches!(base, Surface::Nurbs(_) | Surface::Procedural(_)) {
+            return Err(NotMade::Waits(Waits::OffsetSurface));
+        }
+        (base, dev)
+    };
     let over = base.domain().working(Clamp::Sample, Clamp::Sample);
     let (moved, _) = base
         .offset(
@@ -374,7 +744,19 @@ fn offset(
             rec.stop,
         )
         .map_err(|e| NotMade::Bad(GeomCause::Offset(e)))?;
-    Ok((moved, dev))
+    let Surface::Procedural(p) = &moved else {
+        return Ok((moved, dev));
+    };
+    match p.definition() {
+        Definition::Offset(o) if o.proof().is_certified() => {
+            let net = o.net().clone().with_periods();
+            Ok((
+                Surface::Nurbs(std::sync::Arc::new(net)),
+                Some(Length::from_mm(o.bound())),
+            ))
+        }
+        _ => Err(NotMade::Waits(Waits::OffsetSurface)),
+    }
 }
 
 #[cfg(test)]
@@ -420,10 +802,176 @@ mod tests {
         }
     }
 
+    /// A square tube of side 10 and height 5, degree 1 round it (u) and along it (v), its
+    /// last control row `gap` along x from its first, the last row's weights `last_weight`.
+    fn square_tube(gap: f64, last_weight: f64) -> NurbsSurface<3> {
+        let u = KnotVector::new(1, vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0]).unwrap();
+        let v = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let sq = [
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [0.0, 10.0],
+            [gap, 0.0],
+        ];
+        let points = sq
+            .iter()
+            .flat_map(|&[x, y]| [[x, y, 0.0], [x, y, 5.0]])
+            .collect();
+        let weights = (last_weight != 1.0).then(|| {
+            Net::new(
+                5,
+                2,
+                (0..10)
+                    .map(|k| if k >= 8 { last_weight } else { 1.0 })
+                    .collect(),
+            )
+            .unwrap()
+        });
+        NurbsSurface::new(u, v, Net::new(5, 2, points).unwrap(), weights).unwrap()
+    }
+
+    /// The pin's `a_spline_surface_whose_ends_meet_within_the_tolerance_is_closed`: end rows
+    /// within the accuracy become their mean, the surface periodic and moved by half the gap;
+    /// one closed exactly, one whose ends are farther apart, or one whose weights differ at
+    /// its ends by more than the accuracy allows is left as it is.
+    #[test]
+    fn a_spline_surface_whose_ends_meet_within_the_accuracy_is_closed() {
+        let tol = accuracy(1e-3);
+        let (closed, moved) = closed_within(square_tube(1e-5, 1.0), tol).unwrap();
+        assert_eq!(closed.period(ParamAxis::U), Some(4.0));
+        assert_eq!(closed.period(ParamAxis::V), None);
+        assert_eq!(moved, Some(Length::from_mm(5e-6)));
+        let p = closed.points();
+        assert_eq!(p.row(0), p.row(4));
+        assert!(
+            (p.get(0, 0).unwrap()[0] - 5e-6).abs() < 1e-15,
+            "the mean of the two rows"
+        );
+        let (exact, moved) = closed_within(square_tube(0.0, 1.0), tol).unwrap();
+        assert_eq!((exact.period(ParamAxis::U), moved), (Some(4.0), None));
+        let (far, moved) = closed_within(square_tube(1e-2, 1.0), tol).unwrap();
+        assert_eq!((far.period(ParamAxis::U), moved), (None, None));
+        let (weighed, moved) = closed_within(square_tube(1e-5, 2.0), tol).unwrap();
+        assert_eq!((weighed.period(ParamAxis::U), moved), (None, None));
+    }
+
+    /// A fan narrowing to a point at v = 1, degree 2 along u and 1 along v, whose last
+    /// control column is the apex `(0, 0, 10)` with the k-th of its three points moved by
+    /// `off[k]` along x, with `weights` on its rows where given.
+    fn fan(off: [f64; 3], weights: Option<[f64; 3]>) -> NurbsSurface<3> {
+        let base = [[-5.0, 0.0, 0.0], [0.0, -5.0, 0.0], [5.0, 0.0, 0.0]];
+        let u = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+        let v = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let points = base
+            .iter()
+            .zip(off)
+            .flat_map(|(&p, o)| [p, [o, 0.0, 10.0]])
+            .collect();
+        let weights =
+            weights.map(|w| Net::new(3, 2, w.iter().flat_map(|&x| [x, x]).collect()).unwrap());
+        NurbsSurface::new(u, v, Net::new(3, 2, points).unwrap(), weights).unwrap()
+    }
+
+    /// The pin's `a_spline_side_that_closes_to_a_point_within_the_tolerance_is_made_an_exact_pole`:
+    /// a side whose control points all lie within the accuracy of their centroid, not one
+    /// point, becomes that point, the surface moving by at most the farthest any moved; with
+    /// a face vertex within the accuracy of all of them, the vertex. A side already one point
+    /// (or one to rounding), one spread wider than the accuracy, and a sliver no wider than
+    /// ten accuracies anywhere are left as they are; a rational side keeps its weights.
+    #[test]
+    fn a_spline_side_that_closes_to_a_point_within_the_accuracy_is_made_an_exact_pole() {
+        let tol = accuracy(1e-3);
+        let off: [f64; 3] = [2e-4, -1e-4, 5e-5];
+        let apex = [(off[0] + off[1] + off[2]) / 3.0, 0.0, 10.0];
+        let far = off.iter().map(|o| (o - apex[0]).abs()).fold(0.0, f64::max);
+        let (pole, moved) = poles_within(fan(off, None), tol, &[]).unwrap();
+        assert_eq!(moved, Some(Length::from_mm(far)));
+        let (p, was) = (pole.points(), fan(off, None));
+        for i in 0..3 {
+            assert_eq!(p.get(i, 1), Some(&apex));
+            assert_eq!(p.get(i, 0), was.points().get(i, 0), "the other side stays");
+        }
+        assert!(pole.boundary_collapsed(Boundary::VMax, 0.0).unwrap());
+        let mut most = 0.0_f64;
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let uv = [f64::from(i) / 20.0, f64::from(j) / 20.0];
+                let at =
+                    |s: &NurbsSurface<3>| Point3::from(s.point(uv, [Approach::Below; 2]).unwrap());
+                most = most.max(at(&was).distance(at(&pole)));
+            }
+        }
+        assert!(
+            most <= far * (1.0 + 1e-12),
+            "moved {most}, farthest control point {far}"
+        );
+        // A vertex at the apex is the pole; one farther than the accuracy is not.
+        let vertex = Point3::new(0.0, 0.0, 10.0);
+        let (at_vertex, _) =
+            poles_within(fan(off, None), tol, &[Point3::new(5.0, 0.0, 0.0), vertex]).unwrap();
+        assert!((0..3).all(|i| at_vertex.points().get(i, 1) == Some(&[0.0, 0.0, 10.0])));
+        let (off_vertex, _) =
+            poles_within(fan(off, None), tol, &[Point3::new(0.0, 0.0, 10.01)]).unwrap();
+        assert!((0..3).all(|i| off_vertex.points().get(i, 1) == Some(&apex)));
+        assert_eq!(
+            poles_within(fan([0.0; 3], None), tol, &[]).unwrap().1,
+            None,
+            "already a pole"
+        );
+        let ulp = f64::from_bits(10.0_f64.to_bits() + 1);
+        let mut rounding = fan([0.0; 3], None).points().clone();
+        rounding.row_mut(1).unwrap()[1][2] = ulp;
+        let rounding = fan([0.0; 3], None).with_points(rounding).unwrap();
+        assert_eq!(
+            poles_within(rounding, tol, &[]).unwrap().1,
+            None,
+            "one to rounding"
+        );
+        let spread = poles_within(fan([2e-3, 0.0, 0.0], None), tol, &[])
+            .unwrap()
+            .1;
+        assert_eq!(spread, None, "farther from a point than the accuracy");
+        let u = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let sliver = NurbsSurface::new(
+            u.clone(),
+            u,
+            Net::new(
+                2,
+                2,
+                vec![
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 10.0],
+                    [5e-3, 0.0, 0.0],
+                    [5e-4, 0.0, 10.0],
+                ],
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            poles_within(sliver, tol, &[]).unwrap().1,
+            None,
+            "a sliver is thin, not collapsed"
+        );
+        let weights = [1.0, 0.5, 2.0];
+        let (rational, _) = poles_within(fan(off, Some(weights)), tol, &[]).unwrap();
+        for (i, w) in weights.iter().enumerate() {
+            assert_eq!(
+                rational.weights().unwrap().get(i, 1),
+                Some(w),
+                "the weight stays"
+            );
+            assert_eq!(rational.points().get(i, 1), Some(&apex));
+        }
+    }
+
     // ---- SP2b: quadrics written as other kinds (74 §38)
 
     use scx_num::extent2d::Extent2d;
     use scx_num::fmath::hypot;
+    use scx_num::vector2d::Point2;
     use scx_nurbs::Approach;
     use scx_p21::part42::geom::{KnotSpec, Logical, SurfaceForm};
 
@@ -699,8 +1247,9 @@ mod tests {
                 SurfaceError::SelfIntersecting { .. }
             )))
         ));
-        // SP9: a degenerate torus of equal radii, outer part, is the horn torus, exactly;
-        // a spindle (major < minor) or the inner part still waits.
+        // SP9: a degenerate torus of equal radii, outer part, is the horn torus, exactly; a
+        // spindle (major < minor) is its part's revolution, exactly (PF1067); the inner part
+        // of a horn is a point, refused; a ring is the ring torus whichever part.
         let degenerate = |major, select_outer| geom::Surface::DegenerateTorus {
             position,
             major_radius: major,
@@ -711,12 +1260,23 @@ mod tests {
         assert!(matches!(&s, Surface::Torus(t) if t.pole().is_some()
             && t.major().mm() == 2.0 && t.minor().mm() == 2.0));
         assert_eq!(dev, None);
-        for bad in [degenerate(1.5, true), degenerate(2.0, false)] {
-            assert!(matches!(
-                surface(&bad, &mut rec),
-                Err(NotMade::Waits(Waits::DegenerateTorus))
-            ));
+        for select_outer in [true, false] {
+            let (s, dev) = surface(&degenerate(1.5, select_outer), &mut rec).unwrap();
+            assert!(matches!(&s, Surface::Nurbs(_)), "{s:?}");
+            assert_eq!(dev, None);
+            let (s, dev) = surface(&degenerate(3.0, select_outer), &mut rec).unwrap();
+            assert!(
+                matches!(&s, Surface::Torus(t) if t.pole().is_none()),
+                "{s:?}"
+            );
+            assert_eq!(dev, None);
         }
+        assert!(matches!(
+            surface(&degenerate(2.0, false), &mut rec),
+            Err(NotMade::Bad(GeomCause::Surface(
+                SurfaceError::Degenerate { .. }
+            )))
+        ));
         // An ordinary cone and torus are not recognitions.
         let cone = geom::Surface::Cone {
             position,
@@ -883,5 +1443,191 @@ mod tests {
             Err(NotMade::Waits(Waits::OffsetSurface))
         );
         assert_eq!(rec.budget.used(), 0);
+    }
+
+    /// The pin's `assembly::spline_curve`: a full circle written unclamped, as some writers
+    /// give a closed rational circle (the pin's `a_circle_written_with_unclamped_knots_is_a_circle`,
+    /// solidcore#3401): nine points on the square's corners and edge middles, knots -0.25, 0
+    /// (twice) ... 1 (twice), 1.25. Read, it is clamped on the same domain `[0, 1]`, starts and
+    /// ends at its end points, and is the same curve there: on its circle at every sample.
+    #[test]
+    fn a_rational_circle_written_unclamped_is_read_clamped_on_its_domain() {
+        use scx_p21::part42::geom::CurveForm;
+        let (r, o) = (2.0, [-3.0, -132.0, 152.7]);
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let corners = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let b = geom::BSplineCurve {
+            degree: 2,
+            points: corners
+                .iter()
+                .map(|(x, z)| [o[0] + r * x, o[1], o[2] + r * z])
+                .collect(),
+            weights: Some((0..9).map(|i| if i % 2 == 1 { w } else { 1.0 }).collect()),
+            knots: vec![-0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.25],
+            multiplicities: vec![1, 2, 2, 2, 2, 2, 1],
+            form: CurveForm::Unspecified,
+            closed: Logical::True,
+            self_intersect: Logical::False,
+            knot_spec: KnotSpec::Unspecified,
+        };
+        let Curve::Nurbs(n) = curve(&geom::Curve::BSpline(Box::new(b))).unwrap() else {
+            panic!()
+        };
+        assert!(n.knot_vector().is_clamped());
+        assert_eq!(n.knot_vector().ends(), (0.0, 1.0));
+        let start = [o[0] + r, o[1], o[2]];
+        for end in [n.points().first(), n.points().last()] {
+            let p = end.unwrap();
+            assert!(
+                p.iter().zip(start).all(|(a, b)| (a - b).abs() <= 1e-12),
+                "{p:?}"
+            );
+        }
+        for i in 0..=64 {
+            let p = n.point(f64::from(i) / 64.0, Approach::Above).unwrap();
+            let off = hypot(p[0] - o[0], p[2] - o[2]) - r;
+            assert!(
+                off.abs() <= 1e-12 && (p[1] - o[1]).abs() <= 1e-12,
+                "{i}: {p:?}"
+            );
+        }
+    }
+
+    /// The pin's `assembly::spline_surface`: a closed tube written periodically, its cubic ring
+    /// on uniform knots from -3 with its first three rows again at its end, is read clamped on
+    /// the same domain `[0, 8]`, the same surface there; its end rows then meet, so it has its
+    /// period. Written as it is, unclamped, it has none.
+    #[test]
+    fn a_periodic_bspline_surface_is_read_clamped_and_closed() {
+        let n = 8;
+        let ring = |k: usize| {
+            let a = core::f64::consts::TAU * (k % n) as f64 / n as f64;
+            let r = if k.is_multiple_of(2) { 5.0 } else { 6.0 };
+            [r * scx_num::fmath::cos(a), r * scx_num::fmath::sin(a)]
+        };
+        let file = geom::BSplineSurface {
+            u_degree: 3,
+            v_degree: 1,
+            points: (0..n + 3)
+                .map(|i| {
+                    let [x, y] = ring(i);
+                    vec![[x, y, 0.0], [x, y, 10.0]]
+                })
+                .collect(),
+            weights: None,
+            u_knots: (0..n + 7).map(|i| i as f64 - 3.0).collect(),
+            u_multiplicities: vec![1; n + 7],
+            v_knots: vec![0.0, 1.0],
+            v_multiplicities: vec![2, 2],
+            form: SurfaceForm::Unspecified,
+            u_closed: Logical::True,
+            v_closed: Logical::False,
+            self_intersect: Logical::False,
+            knot_spec: KnotSpec::Unspecified,
+        };
+        let got = nurbs(&file).unwrap();
+        let written = NurbsSurface::new(
+            knots(ParamAxis::U, 3, &file.u_knots, &file.u_multiplicities).unwrap(),
+            knots(ParamAxis::V, 1, &file.v_knots, &file.v_multiplicities).unwrap(),
+            Net::new(n + 3, 2, file.points.iter().flatten().copied().collect()).unwrap(),
+            None,
+        )
+        .unwrap();
+        for axis in [ParamAxis::U, ParamAxis::V] {
+            assert!(got.knot_vector(axis).is_clamped());
+            assert_eq!(
+                got.knot_vector(axis).ends(),
+                written.knot_vector(axis).ends()
+            );
+        }
+        let side = [Approach::Above, Approach::Above];
+        for i in 0..=16 {
+            for v in [0.0, 0.4, 1.0] {
+                let uv = [f64::from(i) * 0.5, v];
+                let (a, b) = (
+                    got.point(uv, side).unwrap(),
+                    written.point(uv, side).unwrap(),
+                );
+                let d = hypot(hypot(a[0] - b[0], a[1] - b[1]), a[2] - b[2]);
+                assert!(d < 1e-12, "{uv:?}: {a:?} against {b:?}");
+            }
+        }
+        assert_eq!(got.with_periods().period(ParamAxis::U), Some(8.0));
+        assert_eq!(written.with_periods().period(ParamAxis::U), None);
+    }
+
+    /// An `OFFSET_SURFACE` of a B-spline (the pin's `offset_of_a_spline_is_its_certified_offset`,
+    /// #25462: a lofted sheet thickened by its writer, #15527) is the certified net of its
+    /// procedural offset over the spline's own `(u, v)`: at each of the file's parameters within the accuracy of the
+    /// spline's point moved the distance along its normal `S_u x S_v`, either way along it,
+    /// with that normal. The sheet is the pin's bicubic over `[0, 30]^2` with a bump in the
+    /// middle, sampled inside its parameters as the pin's test does.
+    #[test]
+    fn an_offset_of_a_spline_is_its_certified_offset() {
+        const TOL: f64 = 1e-6;
+        let bump = |i: usize, j: usize| [0.0, 4.0, 3.0, 1.0][i] + [0.0, 2.0, 2.5, 0.5][j];
+        let sheet = geom::BSplineSurface {
+            u_degree: 3,
+            v_degree: 3,
+            points: (0..4)
+                .map(|i| {
+                    (0..4)
+                        .map(|j| [10.0 * i as f64, 10.0 * j as f64, bump(i, j)])
+                        .collect()
+                })
+                .collect(),
+            weights: None,
+            u_knots: vec![0.0, 1.0],
+            u_multiplicities: vec![4, 4],
+            v_knots: vec![0.0, 1.0],
+            v_multiplicities: vec![4, 4],
+            form: SurfaceForm::Unspecified,
+            u_closed: Logical::False,
+            v_closed: Logical::False,
+            self_intersect: Logical::False,
+            knot_spec: KnotSpec::Unspecified,
+        };
+        let base = Surface::Nurbs(std::sync::Arc::new(nurbs(&sheet).unwrap()));
+        let side = [Approach::Above, Approach::Above];
+        for d in [2.5, -2.5] {
+            let mut budget = Budget::unlimited();
+            let mut rec = Recognize {
+                accuracy: accuracy(TOL),
+                budget: &mut budget,
+                stop: &Stop::new(),
+            };
+            let file = geom::Surface::Offset {
+                basis: std::sync::Arc::new(geom::Surface::BSpline(Box::new(sheet.clone()))),
+                distance: d,
+                self_intersect: Logical::False,
+            };
+            let (s, dev) = surface(&file, &mut rec).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+            assert!(dev.is_some_and(|b| b.mm() <= TOL), "{d}: {dev:?}");
+            assert!(matches!(s, Surface::Nurbs(_)), "{d}: {s:?}");
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let uv = Point2::new(
+                        0.01 + 0.98 * f64::from(i) / 8.0,
+                        0.01 + 0.98 * f64::from(j) / 8.0,
+                    );
+                    let n = base.normal(uv, side).unwrap().as_vec();
+                    let want = base.point(uv) + n * d;
+                    let off = (s.point(uv) - want).length();
+                    assert!(off <= TOL, "{d}: {uv:?} is {off:e} off");
+                    let theirs = s.normal(uv, side).unwrap().as_vec();
+                    assert!(theirs.dot(n) > 0.999, "{d}: {uv:?} normal {theirs:?}");
+                }
+            }
+        }
     }
 }

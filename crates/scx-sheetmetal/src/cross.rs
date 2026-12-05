@@ -15,6 +15,7 @@ use core::f64::consts::TAU;
 
 use scx_algo::box_tree::BoxTree;
 use scx_num::budget::Budget;
+use scx_num::certified::gamma;
 use scx_num::extent2d::Extent2d;
 use scx_num::fmath;
 use scx_num::vector2d::{Point2, Vec2};
@@ -110,6 +111,138 @@ fn spans(s: &Seg) -> Vec<Vec<H>> {
         Seg::Cubic { points } => vec![points.iter().map(|p| h(*p, 1.0)).collect()],
         Seg::Bezier { points } => vec![points.iter().map(|p| h(*p, 1.0)).collect()],
     }
+}
+
+/// Halvings of one span before [`loop_holds`] leaves its point undecided (the pin's).
+const HOLD_HALVINGS: u32 = 48;
+
+/// Whether the closed loop `segs` holds `p` by the even-odd rule, decided exactly (the pin's
+/// `Loop2::holds` and `spans_hold`): the ray from `p` along `+x` crosses the loop's spans, and the
+/// straight joins between spans that do not meet, an odd number of times. `None` when a span
+/// cannot be decided: `p` on the loop or within rounding of it.
+pub(crate) fn loop_holds(segs: &[Seg], p: Point2) -> Option<bool> {
+    let all: Vec<Vec<H>> = segs.iter().flat_map(spans).collect();
+    let mut odd = false;
+    for (here, next) in all.iter().zip(all.iter().cycle().skip(1)) {
+        odd ^= crossings_odd(here.clone(), p)?;
+        let end = point_of(*here.last()?)?;
+        let start = point_of(*next.first()?)?;
+        if end != start {
+            odd ^= crossings_odd(vec![[end.x, end.y, 1.0], [start.x, start.y, 1.0]], p)?;
+        }
+    }
+    Some(odd)
+}
+
+/// Whether the ray from `p` along `+x` crosses `span` an odd number of times, by the half-open
+/// rule (a point is above the ray when its `y > p.y`): the span halved until each piece is proved
+/// off the ray's line, wholly left of `p`, or wholly right of it, where it crosses an odd number
+/// of times exactly when its ends lie on opposite sides. The ends are the points the neighbouring
+/// spans share, so a level end is classified once and the count telescopes round the loop.
+fn crossings_odd(span: Vec<H>, p: Point2) -> Option<bool> {
+    let mut odd = false;
+    let mut todo = vec![(span, 0_u32)];
+    while let Some((c, depth)) = todo.pop() {
+        if c.iter()
+            .any(|q| !(q[2] > 0.0 && q.iter().all(|x| x.is_finite())))
+        {
+            return None;
+        }
+        let pts: Vec<Point2> = c.iter().map(|&q| point_of(q)).collect::<Option<_>>()?;
+        let (first, last) = (*pts.first()?, *pts.last()?);
+        let scale = pts.iter().fold(p.x.abs().max(p.y.abs()), |m, q| {
+            m.max(q.x.abs()).max(q.y.abs())
+        });
+        // The rounding of the control points and of the hull they bound the span by.
+        let margin = gamma(32) * scale;
+        if pts.iter().all(|q| q.y > p.y + margin)
+            || pts.iter().all(|q| q.y < p.y - margin)
+            || pts.iter().all(|q| q.x < p.x - margin)
+        {
+            continue;
+        }
+        if pts.iter().all(|q| q.x > p.x + margin) {
+            odd ^= (first.y > p.y) != (last.y > p.y);
+            continue;
+        }
+        if depth >= HOLD_HALVINGS {
+            return None;
+        }
+        let (l, r) = split(&c, |a, b| toward(a, b, 0.5));
+        todo.push((l, depth + 1));
+        todo.push((r, depth + 1));
+    }
+    Some(odd)
+}
+
+/// Pieces one span of a curve may be halved into before [`extent_along`] gives up on its reach
+/// (the pin's `MAX_EXTENT_PIECES`).
+const EXTENT_PIECES: usize = 4096;
+
+/// How far the closed loop `segs` reaches along the unit `d` and against it: the least and the
+/// greatest `d · p` over its points (the pin's `Region2::extent_along`). Lines and arcs exactly;
+/// any other curve to within `eps`, by halving its spans until their control points' projections
+/// bound the extreme that tightly. `None` for an `eps` that is not finite and above 0, an empty
+/// loop, or a span that will not tighten within [`EXTENT_PIECES`].
+pub(crate) fn extent_along(segs: &[Seg], d: Vec2, eps: f64) -> Option<(f64, f64)> {
+    if !(eps.is_finite() && eps > 0.0) || segs.is_empty() {
+        return None;
+    }
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for s in segs {
+        hi = hi.max(seg_max_along(s, d, eps)?);
+        lo = lo.min(-seg_max_along(s, -d, eps)?);
+    }
+    (lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+/// The greatest `d · p` over the points of `s`: a line's ends; an arc's ends, or its circle's
+/// point along `d` where the arc passes it; any other curve's spans by [`span_max_along`].
+fn seg_max_along(s: &Seg, d: Vec2, eps: f64) -> Option<f64> {
+    let along = |p: Point2| d.x * p.x + d.y * p.y;
+    match *s {
+        Seg::Line { start, end } => Some(along(start).max(along(end))),
+        Seg::Arc { centre, .. } => Some(if arc_miss(s, d) == 0.0 {
+            along(centre) + arc_radius(s)[0]
+        } else {
+            along(s.start()).max(along(s.end()))
+        }),
+        _ => spans(s).into_iter().try_fold(f64::NEG_INFINITY, |best, c| {
+            Some(best.max(span_max_along(c, d, eps)?))
+        }),
+    }
+}
+
+/// The greatest `d · p` over a rational span, within `eps`: the span lies in its control points'
+/// hull, so their greatest projection bounds it above and its ends' bound it below; halved until
+/// the two meet.
+fn span_max_along(span: Vec<H>, d: Vec2, eps: f64) -> Option<f64> {
+    let along = |q: &H| point_of(*q).map(|p| d.x * p.x + d.y * p.y);
+    let ends = |c: &[H]| Some(along(c.first()?)?.max(along(c.last()?)?));
+    if span.len() < 2 || !span.iter().all(|q| q.iter().all(|x| x.is_finite())) {
+        return None;
+    }
+    let mut best = ends(&span)?;
+    let mut todo = vec![span];
+    let mut pieces = 0_usize;
+    while let Some(c) = todo.pop() {
+        pieces += 1;
+        if pieces > EXTENT_PIECES {
+            return None;
+        }
+        best = best.max(ends(&c)?);
+        let hull = c
+            .iter()
+            .map(along)
+            .try_fold(f64::NEG_INFINITY, |m, a| Some(m.max(a?)))?;
+        if hull <= best + eps {
+            continue;
+        }
+        let (l, r) = split(&c, |a, b| toward(a, b, 0.5));
+        todo.push(l);
+        todo.push(r);
+    }
+    best.is_finite().then_some(best)
 }
 
 /// The parameter of the arc `s` at its point `at`: from the angle of `at` round its centre. A

@@ -16,15 +16,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use scx_brep::{
     Document, Draft, EdgeGeom, EdgeId, EdgeShape, EdgeUse, FaceRecord, LoopRecord, Refusal,
     RegionId, ShellId, ShellRecord, UseGeom, VertexId, VertexRecord, Why,
 };
 use scx_curve::{Circle, Curve, Line};
+use scx_num::cert::{Basis, Recorded};
 use scx_num::extent1d::Extent1d;
 use scx_num::frame::{Frame, Sense};
-use scx_num::units::{Length, Resolution};
+use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Plane, Surface, pcurve_of};
 use scx_testkit::bodies::check::{Tolerance, violations};
@@ -358,6 +360,80 @@ fn a_cylinder_cut_into_lunes_merges_its_wall() {
             report.left
         );
         assert!(d.edges().count() <= 5 && d.vertices().count() <= 4, "n {n}");
+        checked(&d);
+    }
+}
+
+#[test]
+fn the_asked_edge_goes_and_the_far_twin_stays_as_the_seam() {
+    // The generated cylinder's wall in two lunes: they share two lines, one in step in the
+    // wall's uv and one a whole turn apart. Whichever of the two is asked goes, and the other
+    // stays as the merged wall's seam, as the pin takes one edge out and keeps the other edge
+    // between the two faces as the seam.
+    let shared = |d: &Draft| -> Vec<EdgeId> {
+        d.edges()
+            .filter(|e| {
+                let faces: BTreeSet<_> = e.fins().map(|f| f.face).collect();
+                faces.len() == 2
+                    && faces
+                        .iter()
+                        .all(|&f| !matches!(d.face(f).unwrap().surface(), Surface::Plane(_)))
+            })
+            .map(scx_brep::Edge::id)
+            .collect()
+    };
+    let lines = shared(&generate(Kind::Cylinder, 3, 2).unwrap().draft);
+    assert_eq!(lines.len(), 2);
+    for (asked, far) in [(lines[0], lines[1]), (lines[1], lines[0])] {
+        let mut d = generate(Kind::Cylinder, 3, 2).unwrap().draft;
+        let m = d.merge_faces_across(asked, &none(), &doc()).unwrap();
+        assert_eq!(m.removed, vec![asked]);
+        assert!(d.edge(asked).is_none() && d.edge(far).is_some());
+        assert_eq!(d.edge(far).unwrap().fins().len(), 2);
+        assert!(d.edge(far).unwrap().fins().all(|f| f.face == m.survivor));
+        checked(&d);
+    }
+}
+
+/// Gives all the faces at a pole one collapsed edge, as a face split at its pole has: each
+/// generated lune has its own.
+fn share_poles(d: &mut Draft) {
+    let poles: Vec<(EdgeId, VertexId)> = d
+        .edges()
+        .filter(|e| e.shape() == Some(&EdgeShape::Collapsed))
+        .map(|e| (e.id(), e.start().unwrap().id()))
+        .collect();
+    let mut first: BTreeMap<VertexId, EdgeId> = BTreeMap::new();
+    for (e, v) in poles {
+        let keep = *first.entry(v).or_insert(e);
+        if keep == e {
+            continue;
+        }
+        let (_, adj) = d.remove_edge(e).unwrap();
+        for fin in adj.fins {
+            d.edit_face(fin.face, |r| {
+                for u in r.loops.iter_mut().flat_map(|l| &mut l.uses) {
+                    if u.edge == e {
+                        u.edge = keep;
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn lunes_that_share_their_poles_merge_to_one_face() {
+    // Merged, the face passes each pole once, with one use of the pole's edge over the whole
+    // turn, and keeps one meridian as its seam.
+    for n in [2, 3, 5, 12] {
+        let mut d = generate(Kind::Sphere, 3, n).unwrap().draft;
+        share_poles(&mut d);
+        checked(&d);
+        let report = d.heal(&none(), &doc()).unwrap();
+        let counts = (d.faces().count(), d.edges().count(), d.vertices().count());
+        assert_eq!(counts, (1, 3, 2), "n {n}: {report:?}");
+        assert_eq!(d.faces().next().unwrap().uses().count(), 4, "n {n}");
         checked(&d);
     }
 }
@@ -774,4 +850,308 @@ fn joining_a_chain_at_once_equals_the_single_joins() {
         }
         assert_eq!(dump(&a), dump(&b), "cylinder {k}");
     }
+}
+
+#[test]
+fn a_split_edge_on_another_line_record_joins_back_as_a_line() {
+    // `Draft::join_curves_at` on two lines (row PF1025, the pin's `DeleteTopologicalVertex`
+    // for curves that are not the same value): a cube edge cut at a quarter, its second
+    // piece put on another record of the same line (another origin and speed), which
+    // `join_edges_at` leaves. The two join back into one edge whose curve is a line again
+    // (the pin's `create_analytic_curve` after its B-spline join), running through the
+    // edge's ends, with the cube's counts and `check` clean.
+    let l = lattice([1.0; 3], [1, 1, 1]);
+    let mut d = l.draft;
+    let a = l.edges[&(0, [0, 0, 0])];
+    let before = counts(&d);
+    let EdgeShape::Curve { curve, interval } = d.edge(a).unwrap().shape().unwrap().clone() else {
+        panic!("a curve");
+    };
+    let Curve::Line(line) = curve else {
+        panic!("a line")
+    };
+    let [start, end] = d.edge(a).unwrap().ends();
+    let t = interval.min() + 0.25 * interval.length();
+    let (v, b) = d.split_edge(a, t).unwrap();
+    let g = d.edge_mut(b).unwrap();
+    let EdgeShape::Curve { interval: iv, .. } = g.shape.clone() else {
+        panic!("a curve")
+    };
+    // the same points: t' = (t - 0.1) / 2 on the new record is t on the old one
+    let other = Line::new(line.point(0.1), line.direction() * 2.0).unwrap();
+    let iv2 = Extent1d::new((iv.min() - 0.1) / 2.0, (iv.max() - 0.1) / 2.0).unwrap();
+    g.shape = EdgeShape::Curve {
+        curve: Curve::Line(other),
+        interval: iv2,
+    };
+    for u in [iv2.min(), iv2.max()] {
+        assert!((other.point(u) - line.point(2.0 * u + 0.1)).length() <= 1e-15);
+    }
+    assert!(d.join_edges_at(v, &none()).is_err());
+    let j = d.join_curves_at(v, &doc()).unwrap();
+    assert_eq!((j.survivor, j.absorbed, j.vertex), (a, b, v));
+    assert_eq!(counts(&d), before);
+    let EdgeShape::Curve {
+        curve: joined,
+        interval: over,
+    } = d.edge(a).unwrap().shape().unwrap().clone()
+    else {
+        panic!("a curve");
+    };
+    assert!(matches!(joined, Curve::Line(_)), "{joined:?}");
+    assert_eq!(d.edge(a).unwrap().ends(), [start, end]);
+    assert!((joined.point(over.min()) - point(&d, start)).length() <= 1e-15);
+    assert!((joined.point(over.max()) - point(&d, end)).length() <= 1e-15);
+    checked(&d);
+}
+
+/// A plate bounded by a line from (0, 0) to (1, 0), a quarter arc of the unit circle about
+/// (1, 1) it runs on into, as `arc` (a circle, or its NURBS form), and two more lines; its
+/// vertex ids in loop order and its edge ids.
+fn line_and_arc_plate(as_nurbs: bool) -> (Draft, Vec<VertexId>, Vec<EdgeId>) {
+    let mut d = Draft::new();
+    let outer = d.add_shell(ShellRecord::new(RegionId::OUTSIDE)).unwrap();
+    let plate = Surface::Plane(Plane::new(Frame::WORLD));
+    let pts = [(0.0, 0.0), (1.0, 0.0), (2.0, 1.0), (0.0, 1.0)];
+    let vs: Vec<VertexId> = pts
+        .iter()
+        .map(|&(x, y)| {
+            d.add_vertex(VertexRecord::new(Point3::new(x, y, 0.0)))
+                .unwrap()
+        })
+        .collect();
+    let line = |p: (f64, f64), q: (f64, f64)| {
+        Curve::Line(
+            Line::new(
+                Point3::new(p.0, p.1, 0.0),
+                Vec3::new(q.0 - p.0, q.1 - p.1, 0.0),
+            )
+            .unwrap(),
+        )
+    };
+    let unit = Extent1d::new(0.0, 1.0).unwrap();
+    let frame = Frame::new(
+        Point3::new(1.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+    )
+    .unwrap();
+    let circle = Curve::Circle(Circle::new(frame, Length::from_mm(1.0), Sense::Forward).unwrap());
+    let quarter = Extent1d::new(-0.5 * std::f64::consts::PI, 0.0).unwrap();
+    let arc = if as_nurbs {
+        Curve::Nurbs(Arc::new(circle.nurbs_over(quarter).unwrap()))
+    } else {
+        circle
+    };
+    let curves = [
+        (line(pts[0], pts[1]), unit),
+        (arc, quarter),
+        (line(pts[2], pts[3]), unit),
+        (line(pts[3], pts[0]), unit),
+    ];
+    let mut uses = Vec::new();
+    let mut ids = Vec::new();
+    for (i, (c, iv)) in curves.iter().enumerate() {
+        let e = d
+            .add_edge(EdgeGeom::new(
+                EdgeShape::Curve {
+                    curve: c.clone(),
+                    interval: *iv,
+                },
+                [vs[i], vs[(i + 1) % 4]],
+            ))
+            .unwrap();
+        ids.push(e);
+        uses.push(EdgeUse::new(e, Sense::Forward, pcurve(c, *iv, &plate)));
+    }
+    d.add_face(FaceRecord::new(
+        plate,
+        [outer, outer],
+        vec![LoopRecord::new(uses)],
+    ))
+    .unwrap();
+    checked(&d);
+    (d, vs, ids)
+}
+
+#[test]
+fn a_line_running_on_into_a_longer_spline_joins_into_one_edge() {
+    // The vertex between a line and the longer NURBS arc it runs on into joins them (row
+    // PF1025; the pin keeps the longer edge and, for a B-spline, joins the B-spline forms
+    // of both): one NURBS edge from (0, 0) to (2, 1). Every point of it lies on the line
+    // `y = 0` for `x <= 1` or on the unit circle about (1, 1) beyond, and the plate passes
+    // the check.
+    let (mut d, vs, ids) = line_and_arc_plate(true);
+    // the pair are on different curves: `join_edges_at` leaves them
+    assert!(d.join_edges_at(vs[1], &none()).is_err());
+    let j = d.join_curves_at(vs[1], &doc()).unwrap();
+    assert_eq!((j.survivor, j.absorbed, j.vertex), (ids[0], ids[1], vs[1]));
+    assert_eq!(counts(&d), (1, 3, 3));
+    let EdgeShape::Curve { curve, interval } = d.edge(ids[0]).unwrap().shape().unwrap().clone()
+    else {
+        panic!("a curve");
+    };
+    assert!(matches!(curve, Curve::Nurbs(_)), "{curve:?}");
+    assert_eq!(d.edge(ids[0]).unwrap().ends(), [vs[0], vs[2]]);
+    for i in 0..=64 {
+        let t = interval.min() + interval.length() * f64::from(i) / 64.0;
+        let p = curve.point(t);
+        let off = if p.x <= 1.0 {
+            p.y.abs()
+        } else {
+            Vec3::new(p.x - 1.0, p.y - 1.0, 0.0).length() - 1.0
+        };
+        assert!(off.abs() <= 1e-14 && p.z.abs() <= 1e-15, "{t}: {p:?}");
+    }
+    checked(&d);
+}
+
+#[test]
+fn a_split_spline_arc_joins_back_as_a_circle() {
+    // The plate's NURBS quarter arc split in two, its second piece on its own record, and
+    // joined back (row PF1025): both pieces are B-splines, so the pin joins their B-spline
+    // forms and reads the joined curve back as the circle it is (`create_analytic_curve`,
+    // row PT902): with recorded edges, one circle edge on the unit circle about (1, 1), a
+    // quarter turn, through the arc's ends.
+    let (mut d, _, ids) = line_and_arc_plate(true);
+    let ends = d.edge(ids[1]).unwrap().ends();
+    let EdgeShape::Curve { interval, .. } = d.edge(ids[1]).unwrap().shape().unwrap().clone() else {
+        panic!("a curve");
+    };
+    let (v, b) = d.split_edge(ids[1], interval.mid()).unwrap();
+    // the second piece on its own record, so that `join_edges_at`'s run-on does not apply
+    let g = d.edge_mut(b).unwrap();
+    let EdgeShape::Curve {
+        curve,
+        interval: iv,
+    } = g.shape.clone()
+    else {
+        panic!("a curve")
+    };
+    let own = curve.nurbs_over(iv).unwrap();
+    g.shape = EdgeShape::Curve {
+        interval: own.domain(),
+        curve: Curve::Nurbs(Arc::new(own)),
+    };
+    assert!(d.join_edges_at(v, &none()).is_err());
+    // an exact pair keeps the joined B-spline: the arc is within a scaled zero of it, and an
+    // exact edge has no accuracy to grow
+    let mut exact = d.clone();
+    let kept = exact.join_curves_at(v, &doc()).unwrap().survivor;
+    let EdgeShape::Curve { curve, .. } = exact.edge(kept).unwrap().shape().unwrap().clone() else {
+        panic!("a curve");
+    };
+    assert!(matches!(curve, Curve::Nurbs(_)), "{curve:?}");
+    for e in [ids[1], b] {
+        d.edge_mut(e).unwrap().accuracy = Some(Arc::new(Recorded {
+            acc: Accuracy::new(Length::from_mm(1e-9)).unwrap(),
+            basis: Basis::Measured,
+        }));
+    }
+    let survivor = d.join_curves_at(v, &doc()).unwrap().survivor;
+    assert_eq!(d.edge(survivor).unwrap().ends(), ends);
+    let EdgeShape::Curve { curve, interval } = d.edge(survivor).unwrap().shape().unwrap().clone()
+    else {
+        panic!("a curve");
+    };
+    let Curve::Circle(c) = &curve else {
+        panic!("{curve:?}")
+    };
+    assert!((c.radius().mm() - 1.0).abs() <= 1e-12);
+    assert!(c.frame().origin().distance(Point3::new(1.0, 1.0, 0.0)) <= 1e-12);
+    assert!((interval.length() - 0.5 * std::f64::consts::PI).abs() <= 1e-12);
+    checked(&d);
+}
+
+#[test]
+fn a_longer_circle_does_not_take_a_line() {
+    // The same plate with the arc a circle: the pin keeps the longer edge, the arc, and an
+    // ellipse joins only an arc of itself (`Ellipse::join_with`), so the pair is left, the
+    // draft unchanged.
+    let (mut d, vs, _) = line_and_arc_plate(false);
+    let before = dump(&d);
+    assert_eq!(
+        d.join_curves_at(vs[1], &doc()),
+        Err(Refusal::Left(Why::Curves))
+    );
+    assert_eq!(dump(&d), before);
+}
+
+#[test]
+fn an_arc_split_onto_another_circle_record_joins_back_as_the_circle() {
+    // A disc's rim cut in two arcs, the second on another record of the same circle (its
+    // frame turned a quarter about the axis, the parameters moved to match): the longer
+    // arc's circle is kept and run on over the other (`Ellipse::join_with`), one circle
+    // edge again.
+    let mut d = Draft::new();
+    let outer = d.add_shell(ShellRecord::new(RegionId::OUTSIDE)).unwrap();
+    let plate = Surface::Plane(Plane::new(Frame::WORLD));
+    let circle =
+        Curve::Circle(Circle::new(Frame::WORLD, Length::from_mm(1.0), Sense::Forward).unwrap());
+    let turned = Frame::new(
+        Point3::new(0.0, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    )
+    .unwrap();
+    let other = Curve::Circle(Circle::new(turned, Length::from_mm(1.0), Sense::Forward).unwrap());
+    let half = std::f64::consts::FRAC_PI_2;
+    let (a, b) = (0.0, 2.0);
+    let p = |t: f64| circle.point(t);
+    let va = d.add_vertex(VertexRecord::new(p(a))).unwrap();
+    let vb = d.add_vertex(VertexRecord::new(p(b))).unwrap();
+    // the long arc [2, 2 pi] on `circle`, the short one [0, 2] on `other` as [-pi/2, 2 - pi/2]
+    let long = Extent1d::new(b, TAU).unwrap();
+    let short = Extent1d::new(a - half, b - half).unwrap();
+    assert!((other.point(short.min()) - p(a)).length() <= 1e-15);
+    assert!((other.point(short.max()) - p(b)).length() <= 1e-15);
+    // each recorded to a micron's thousandth: the move onto the kept circle is recorded
+    let recorded = |curve: &Curve, interval, ends| {
+        let mut g = EdgeGeom::new(
+            EdgeShape::Curve {
+                curve: curve.clone(),
+                interval,
+            },
+            ends,
+        );
+        g.accuracy = Some(Arc::new(Recorded {
+            acc: Accuracy::new(Length::from_mm(1e-9)).unwrap(),
+            basis: Basis::Measured,
+        }));
+        g
+    };
+    let e0 = d.add_edge(recorded(&other, short, [va, vb])).unwrap();
+    let e1 = d.add_edge(recorded(&circle, long, [vb, va])).unwrap();
+    let uses = vec![
+        EdgeUse::new(e0, Sense::Forward, pcurve(&other, short, &plate)),
+        EdgeUse::new(e1, Sense::Forward, pcurve(&circle, long, &plate)),
+    ];
+    d.add_face(FaceRecord::new(
+        plate,
+        [outer, outer],
+        vec![LoopRecord::new(uses)],
+    ))
+    .unwrap();
+    checked(&d);
+    let j = d.join_curves_at(vb, &doc()).unwrap();
+    assert_eq!((j.survivor, j.absorbed), (e0, e1));
+    assert_eq!(counts(&d), (1, 1, 1));
+    let EdgeShape::Curve { curve, interval } = d.edge(e0).unwrap().shape().unwrap().clone() else {
+        panic!("a curve");
+    };
+    assert_eq!(curve, circle);
+    assert!((interval.length() - TAU).abs() <= 1e-15);
+    assert_eq!(d.edge(e0).unwrap().ends(), [va, va]);
+    // grown by no more than rounding
+    let acc = d
+        .edge_mut(e0)
+        .unwrap()
+        .accuracy
+        .clone()
+        .unwrap()
+        .acc
+        .length()
+        .mm();
+    assert!((1e-9..=1.0001e-9).contains(&acc), "{acc}");
+    checked(&d);
 }

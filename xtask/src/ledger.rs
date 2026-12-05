@@ -5,7 +5,8 @@
 //! `cargo xtask sampled-ledger [--check]` writes it into `docs/05-status.md` between
 //! `<!-- sampled-ledger:begin -->` and `<!-- sampled-ledger:end -->`, one entry a kind:
 //!
-//! - the **proof** owed: the text after `Owed: ` in the variant's doc (`scx-num`'s `cert.rs`);
+//! - the **proof** owed: the text after `Owed: ` in the kind's doc (`scx-num`'s
+//!   `cert/owed/<Name>.md`, the kind declared in the table `cert/owed.rs`);
 //! - the **pin method** the port follows (`Owed::pin_method`), with its file and line from
 //!   the pin function ledger (`docs/research/88-data/pin_fn_ledger.tsv`);
 //! - the **sites**: every expression of a library crate that names the kind, however it is
@@ -44,13 +45,14 @@ use crate::{Role, layer_roles, read};
 
 const BEGIN: &str = "<!-- sampled-ledger:begin -->";
 const END: &str = "<!-- sampled-ledger:end -->";
-/// The file that defines the kinds.
-const CERT: &str = "crates/scx-num/src/cert.rs";
+/// The table of kinds, one line each, and the directory of their docs (`<Name>.md`).
+const TABLE: &str = "crates/scx-num/src/cert/owed.rs";
+const DOCS: &str = "crates/scx-num/src/cert/owed";
 /// Files that name every kind without giving one: the definition and the wire mappings.
 const NOT_SITES: &[&str] = &["scx-num/src/cert.rs", "scx-record/src/body.rs"];
 const PIN_FNS: &str = "docs/research/88-data/pin_fn_ledger.tsv";
 
-/// One kind as `cert.rs` declares it.
+/// One kind as the table declares it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Kind {
     name: String,
@@ -71,95 +73,48 @@ fn plain(doc: &str) -> String {
         .replace("`]", "`")
 }
 
-fn doc_of(attrs: &[syn::Attribute]) -> String {
-    let mut out = String::new();
-    for a in attrs {
-        if let syn::Meta::NameValue(nv) = &a.meta
-            && nv.path.is_ident("doc")
-            && let syn::Expr::Lit(l) = &nv.value
-            && let syn::Lit::Str(s) = &l.lit
-        {
-            out.push_str(&s.value());
-            out.push('\n');
-        }
-    }
-    plain(&out)
-}
-
-/// The string an arm of `pin_method` answers: a literal, or a block holding one.
-fn literal(e: &syn::Expr) -> Option<String> {
-    match e {
-        syn::Expr::Lit(l) => match &l.lit {
-            syn::Lit::Str(s) => Some(s.value()),
-            _ => None,
-        },
-        syn::Expr::Block(b) => match b.block.stmts.as_slice() {
-            [syn::Stmt::Expr(e, None)] => literal(e),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn pat_kinds(p: &syn::Pat, out: &mut Vec<String>) {
-    match p {
-        syn::Pat::Or(o) => o.cases.iter().for_each(|c| pat_kinds(c, out)),
-        syn::Pat::Path(p) => out.extend(p.path.segments.last().map(|s| s.ident.to_string())),
-        _ => {}
-    }
-}
-
-/// The arms of `Owed::pin_method`.
-#[derive(Default)]
-struct PinMethods(BTreeMap<String, String>);
-
-impl<'a> Visit<'a> for PinMethods {
-    fn visit_impl_item_fn(&mut self, f: &'a syn::ImplItemFn) {
-        if f.sig.ident == "pin_method" {
-            visit::visit_impl_item_fn(self, f);
-        }
-    }
-
-    fn visit_arm(&mut self, a: &'a syn::Arm) {
-        let mut names = Vec::new();
-        pat_kinds(&a.pat, &mut names);
-        if let Some(s) = literal(&a.body) {
-            for n in names {
-                self.0.insert(n, s.clone());
-            }
-        }
-    }
-}
-
-/// The kinds `text` (`cert.rs`) declares, in order.
-fn kinds(text: &str) -> Result<Vec<Kind>, String> {
-    let ast = syn::parse_file(text).map_err(|e| format!("{CERT}: {e}"))?;
-    let mut pins = PinMethods::default();
-    pins.visit_file(&ast);
-    let owed = ast
+/// The kinds the table `text` (`cert/owed.rs`) declares, in order, each doc read by `doc`
+/// from its name (`cert/owed/<Name>.md`).
+fn kinds(text: &str, doc: impl Fn(&str) -> Result<String, String>) -> Result<Vec<Kind>, String> {
+    let ast = syn::parse_file(text).map_err(|e| format!("{TABLE}: {e}"))?;
+    let table = ast
         .items
         .iter()
         .find_map(|i| match i {
-            syn::Item::Enum(e) if e.ident == "Owed" => Some(e),
+            syn::Item::Macro(m) if m.mac.path.is_ident("owed_kinds") => Some(&m.mac),
             _ => None,
         })
-        .ok_or_else(|| format!("{CERT}: no enum Owed"))?;
-    Ok(owed
-        .variants
-        .iter()
-        .map(|v| {
-            let name = v.ident.to_string();
-            let doc = doc_of(&v.attrs);
-            let (head, unused) = doc.split_once("Unused: ").unwrap_or((&doc, ""));
-            let proof = head.split_once("Owed: ").map_or("", |(_, p)| p);
-            Kind {
-                proof: proof.trim().to_string(),
-                unused: unused.trim().to_string(),
-                pin: pins.0.get(&name).cloned().unwrap_or_default(),
-                name,
-            }
-        })
-        .collect())
+        .ok_or_else(|| format!("{TABLE}: no owed_kinds! table"))?;
+    let mut out = Vec::new();
+    let mut entry: Vec<TokenTree> = Vec::new();
+    for t in table.tokens.clone() {
+        if !matches!(&t, TokenTree::Punct(p) if p.as_char() == ';') {
+            entry.push(t);
+            continue;
+        }
+        let (Some(TokenTree::Ident(name)), Some(TokenTree::Literal(pin))) =
+            (entry.first(), entry.last())
+        else {
+            return Err(format!(
+                "{TABLE}: an entry is not `Name = code, \"word\", \"pin\";`"
+            ));
+        };
+        let name = name.to_string();
+        let pin = syn::parse_str::<syn::LitStr>(&pin.to_string())
+            .map_err(|e| format!("{TABLE}: {name}'s pin method: {e}"))?
+            .value();
+        let doc = plain(&doc(&name)?);
+        let (head, unused) = doc.split_once("Unused: ").unwrap_or((&doc, ""));
+        let proof = head.split_once("Owed: ").map_or("", |(_, p)| p);
+        out.push(Kind {
+            proof: proof.trim().to_string(),
+            unused: unused.trim().to_string(),
+            pin,
+            name,
+        });
+        entry.clear();
+    }
+    Ok(out)
 }
 
 /// Each function of the pin by key: its file under `solidcore/crates/` and its line.
@@ -236,7 +191,8 @@ impl Scan {
             ));
         } else if name.starts_with(char::is_uppercase) {
             let within = self.within.last().map_or("", String::as_str);
-            let site = format!("{at} ({within})");
+            // No line: the block changes only when a site does, not when code above it moves.
+            let site = format!("{} ({within})", self.rel());
             self.sites.entry(name.to_string()).or_default().push(site);
         }
     }
@@ -415,7 +371,8 @@ fn scan(crates: &Path, krate: &str) -> Result<Scan, String> {
     Ok(s)
 }
 
-/// Every site of every library crate, by kind: `crate/src/path.rs:line (function)`.
+/// Every site of every library crate, by kind: `crate/src/path.rs (function)`, one entry
+/// an expression (a function giving a kind twice is listed twice).
 fn sites(root: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
     let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut errors = Vec::new();
@@ -489,7 +446,9 @@ struct Ledger {
 impl Ledger {
     fn of(root: &Path) -> Result<Self, String> {
         Ok(Self {
-            kinds: kinds(&read(&root.join(CERT))?)?,
+            kinds: kinds(&read(&root.join(TABLE))?, |name| {
+                read(&root.join(DOCS).join(format!("{name}.md")))
+            })?,
             sites: sites(root)?,
             cases: cases(root)?,
             pin_fns: pin_fns(root)?,
@@ -625,24 +584,20 @@ mod tests {
     use super::*;
 
     const DECLARED: &str = r#"
-        pub enum Owed {
-            /// A rib. Owed: a bound, as
-            /// [`Owed::B`] owes.
-            A,
-            /// Owed: a curve. Unused: never given.
-            B,
-            /// Says nothing.
-            C,
-        }
-        impl Owed {
-            pub const fn pin_method(self) -> &'static str {
-                match self {
-                    Self::A | Self::B => "k::f",
-                    Self::C => { "blend" }
-                }
-            }
+        owed_kinds! {
+            A = 0, "a", "k::f";
+            B = 3, "b", "k::f";
+            C = 1, "c", "blend";
         }
     "#;
+
+    fn declared_doc(name: &str) -> &'static str {
+        match name {
+            "A" => "A rib. Owed: a bound, as\n[`Owed::B`] owes.\n",
+            "B" => "Owed: a curve. Unused: never given.\n",
+            _ => "Says nothing.\n",
+        }
+    }
 
     fn scanned(text: &str) -> Scan {
         let mut s = Scan {
@@ -683,11 +638,11 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("A", "x/src/lib.rs:2 (BASIS)"),
-                ("B", "x/src/lib.rs:6 (after)"),
-                ("C", "x/src/lib.rs:7 (after)"),
-                ("D", "x/src/lib.rs:8 (after)"),
-                ("E", "x/src/lib.rs:9 (after)"),
+                ("A", "x/src/lib.rs (BASIS)"),
+                ("B", "x/src/lib.rs (after)"),
+                ("C", "x/src/lib.rs (after)"),
+                ("D", "x/src/lib.rs (after)"),
+                ("E", "x/src/lib.rs (after)"),
             ]
         );
         assert!(s.errors.is_empty());
@@ -713,11 +668,11 @@ mod tests {
 
     #[test]
     fn a_kind_missing_what_a_prover_needs_is_a_fault() {
-        let declared = kinds(DECLARED).expect("parses");
+        let declared = kinds(DECLARED, |n| Ok(declared_doc(n).to_string())).expect("parses");
         assert_eq!(declared[0].proof, "a bound, as `Owed::B` owes.");
         assert_eq!(declared[1].proof, "a curve.");
         assert_eq!(declared[1].unused, "never given.");
-        let at = |k: &str| (k.to_string(), vec!["x/src/lib.rs:2 (f)".to_string()]);
+        let at = |k: &str| (k.to_string(), vec!["x/src/lib.rs (f)".to_string()]);
         let mut l = Ledger {
             kinds: declared,
             sites: [at("A")].into(),
@@ -732,7 +687,7 @@ mod tests {
         assert!(l.faults().is_empty());
         let b = l.render();
         assert!(b.contains("- Pin method: `k::f` (`k/src/f.rs:9`)"));
-        assert!(b.contains("- Sites: 1: `x/src/lib.rs:2 (f)`"));
+        assert!(b.contains("- Sites: 1: `x/src/lib.rs (f)`"));
         assert!(b.contains("- Unused: never given."));
         let doc = format!("a\n{BEGIN}\nold\n{END}\nb\n");
         assert_eq!(splice(&doc, &b), Some(format!("a\n{b}\nb\n")));

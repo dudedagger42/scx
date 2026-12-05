@@ -294,15 +294,16 @@ fn polylines(m: &Mesh) -> Vec<Vec<[u64; 3]>> {
     out
 }
 
-/// The spike's end vertex on the long edge, or past it by less than the resolution: the vertex
-/// goes into that edge for every face on it (its wall, its cap, and with two cells the wall
-/// and the cap of the other), and its distance into the edge's chord. Past the resolution the
-/// edges cross, and are refused.
+/// The spike's end vertex on the long edge, or past it by less than the resolution, or past it
+/// by more but within the chord, where the two edges' chords cross (the pin's `snap_touches`):
+/// the vertex goes into that edge for every face on it (its wall, its cap, and with two cells
+/// the wall and the cap of the other), and its distance into the edge's chord. Past the chord
+/// the edges cross, and are refused.
 #[test]
 fn a_vertex_within_the_resolution_of_an_edge_it_runs_back_along_is_put_in() {
     let walls = 60.0 + 40.0 + 8.0 + 20.0 * 2.0_f64.sqrt() + 24.0 + 20.0 + 32.0;
     for cells in [1, 2] {
-        for part in [0.0, 0.5, 0.95] {
+        for part in [0.0, 0.5, 0.95, 1.05, 10.0] {
             let off = part * zone();
             let b = spiked(off, cells, &[], false);
             let flat = spec(&b);
@@ -333,8 +334,10 @@ fn a_vertex_within_the_resolution_of_an_edge_it_runs_back_along_is_put_in() {
                 assert_eq!(held, 1);
             }
         }
-        for over in [1.05, 10.0] {
-            let b = spiked(over * zone(), cells, &[], false);
+        for over in [1.5, 4.0] {
+            let b = spiked(0.0, cells, &[], false);
+            let chord = spec(&b).chord().mm();
+            let b = spiked(over * chord, cells, &[], false);
             let e = mesh(&b, &spec(&b)).unwrap_err();
             assert!(
                 matches!(e, TessError::Defect(TessDefect::Crossing { .. })),
@@ -481,8 +484,12 @@ fn notched(gap: f64, first: usize) -> Brep {
         .body
 }
 
-/// Edges farther apart than the resolution are mended, and nearer refused, wherever the outline
-/// begins, so whichever was made first.
+/// Edges farther apart than the resolution are cut until their chords part, wherever the
+/// outline begins, so whichever was made first. Nearer, they meet: the corner goes into the
+/// arc's chord where the two cross (the pin's `snap_touches`), and the cap is pinched there; but
+/// the round wall then runs along the notch's upright edge at the corner, a side of three faces'
+/// triangles, and the body is refused at that edge (the pin meshes it, a side of four
+/// triangles).
 #[test]
 fn the_resolution_parts_edges_mended_from_edges_refused() {
     let gap = 4.0 * zone();
@@ -507,18 +514,17 @@ fn the_resolution_parts_edges_mended_from_edges_refused() {
         for out in [0.99, 0.5] {
             let (b, m) = at(out);
             let e = m.unwrap_err();
-            let TessError::Defect(TessDefect::Crossing { face }) = e else {
+            let TessError::Defect(TessDefect::Crack { edge }) = e else {
                 panic!("{first} {out}: {e}")
             };
-            // The first of the two caps, as with no mend.
-            let caps = b
-                .faces()
-                .filter(|f| f.loops().map(scx_brep::Loop::len).sum::<usize>() == 7);
-            assert_eq!(
-                caps.map(scx_brep::Face::id).min(),
-                Some(face),
-                "{first} {out}"
-            );
+            // The upright edge at the corner: a line between two planes, the notch's walls.
+            let edge = b.edge(edge).unwrap();
+            let EdgeShape::Curve { curve, .. } = edge.shape() else {
+                panic!("{first} {out}: no curve")
+            };
+            assert!(matches!(curve, Curve::Line(_)), "{first} {out}");
+            let walls = edge.uses().map(|u| u.face().surface());
+            assert!(walls.into_iter().all(|s| matches!(s, Surface::Plane(_))));
         }
     }
 }

@@ -141,7 +141,7 @@ pub(crate) fn chords_at(
 }
 
 /// The share of the tolerance that may be left of an unproved section's system.
-const SETTLED: f64 = 1e-3;
+pub(crate) const SETTLED: f64 = 1e-3;
 
 impl Rolling<'_> {
     /// The unproved section at `t`; `None` where it does not settle or a foot of it is off
@@ -226,10 +226,11 @@ impl Rolling<'_> {
             entry: None,
             vanish: [None, None],
             zeros: [None, None],
+            runs_out: [false; 2],
             past: self.run.past(),
             unrolled: [None, None],
+            swapped: [None, None],
             sampled: None,
-            kept: None,
         };
         let face = pick(self.faces, first);
         let other = pick(self.faces, !first);

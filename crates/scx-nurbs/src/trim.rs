@@ -20,7 +20,7 @@
 //!
 //! | solidcore at the pin (`BSplineCurve`) | here |
 //! |---|---|
-//! | `trim` (`Trim`), with snapping within `100` scaled zeros, the zone tolerance's short end spans removed, `TrimMode` | [`NurbsCurve::trimmed`]: no snapping and no span removal (a caller that wants either chooses the range); `IntervalOnly` is not a mode (the range is the caller's) |
+//! | `trim` (`Trim`), with snapping within `100` scaled zeros, the zone tolerance's short end spans removed, `TrimMode` | [`NurbsCurve::trimmed`]: the exact cut, no snapping and no span removal; the pin's edge trim with both is [`crate::zone_trim`] (`zone_trimmed`, and `zone_range` for `IntervalOnly`) |
 //! | `subdivide_at_discontinuity` (`SubdivideAtDiscontinuity`) at `C0` | [`NurbsCurve::split_at_c0`] (by multiplicity) and [`NurbsCurve::split_at_corners`] (by the turn of the tangent) |
 //! | `split_sharp_ends` (cuts off an end whose radius of curvature fails `AssertValid` test 14) | not ported: it rests on the pin's property analysis and its tolerance; Open in 81 §52 |
 //! | `join_with` (`JoinWith`): an end of each, a gap defaulting to `1000 * SM_EFF_ZERO_SQRT` times the lengths, two lines merged into one, `create_by_joining` otherwise, `EndsApart` | [`NurbsCurve::joined`]: this end to the next start (reverse a curve first with [`NurbsCurve::reversed`]), the gap given, a typed [`NurbsError::EndsApart`]; two lines are merged by [`NurbsCurve::remove_knot`] at the joint |

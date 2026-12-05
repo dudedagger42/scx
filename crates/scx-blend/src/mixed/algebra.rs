@@ -87,6 +87,8 @@ pub enum MixedStep {
     TangentPlaneTurns,
     /// A trimline is not traced from `X` to its rail end on the round.
     Trimline,
+    /// A side given no support is not a point (the pin's `FreeBoundaryNotDegenerate`).
+    FreeSideNotPoint,
 }
 
 impl MixedStep {
@@ -107,6 +109,7 @@ impl MixedStep {
             Self::InflectionTangentsParallel => "mixed_inflection_tangents_parallel",
             Self::TangentPlaneTurns => "mixed_tangent_plane_turns",
             Self::Trimline => "mixed_trimline",
+            Self::FreeSideNotPoint => "mixed_free_side_not_point",
         }
     }
 }

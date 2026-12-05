@@ -37,22 +37,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use scx_bodyq::{Along, BodyqError, BodyqUnsupported, PointClass, classify_point, sides_along};
-use scx_brep::{
-    Brep, Drafting, EdgeId, EdgeShape, Entity, Face, FaceId, FaceRecord, FaceSide, RegionId, UvSide,
-};
+use scx_brep::{Brep, Draft, EdgeId, EdgeShape, Entity, FaceId, FaceSide, RegionId, UvSide};
+use scx_curve::Curve;
 use scx_num::budget::{Budget, Stop};
+use scx_num::certified::gamma;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::Sense;
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
-use scx_surface::{Cylinder, Surface};
+use scx_surface::{Cylinder, Plane, Surface};
 
 use crate::error::{BooleanDefect, BooleanError, BooleanRefusal, BooleanUnsupported};
 use crate::faceface::FaceFace;
 use crate::geom::{Operands, Side, face_foot};
-use crate::imprint::{Imprint, SAMPLES, ring_of};
+use crate::imprint::Imprint;
 
 #[cfg(test)]
 mod tests;
@@ -415,8 +415,9 @@ fn point_class(
     }
 }
 
-/// The class of the draft face `f` of `side` by the first of the points [`inner_uvs`] gives
-/// across it, after the first, that lies in a region of the other operand. `None` when
+/// The class of the draft face `f` of `side` by the first of the points
+/// [`inner_uvs`](scx_brep::record::FaceRecord::inner_uvs) gives across it, after the first,
+/// that lies in a region of the other operand. `None` when
 /// every one lies on a face of the other (a wall thinner than the resolution over the
 /// piece: [`BooleanRefusal::ThinWall`] for the caller); the classification's defect when
 /// one lies on an edge or vertex of the other, as before.
@@ -440,7 +441,7 @@ fn across(
     });
     let view = m.draft.face(f).ok_or(fail)?;
     let other = ops.of(side.other());
-    for uv in inner_uvs(view.record()).into_iter().skip(1) {
+    for uv in view.record().inner_uvs().into_iter().skip(1) {
         stop.check()?;
         let q = view.surface().point(uv);
         match classify_point(other, q, budget, stop).map_err(|x| bodyq(x, side, f))? {
@@ -492,7 +493,7 @@ fn lies_on(
     if !far_from(gb.surface(), &corners).is_some_and(|d| d <= reach) {
         return Ok(None);
     }
-    let Some(uv) = inner_uv(view) else {
+    let Some(uv) = view.inner_uv() else {
         return Ok(None);
     };
     let Some(nf) = view.surface().normal(uv, [Approach::Above; 2]) else {
@@ -653,22 +654,34 @@ fn strips(
                 let (Some(sa), Some(sb)) = (ops.a.face(ga), ops.b.face(gb)) else {
                     continue;
                 };
-                // One of the two a cylinder, read before the edges: no other pair is a strip.
-                let (walk, piece, to) = match (sa.surface(), sb.surface()) {
+                // One of the two a cylinder, or both planes, read before the edges: no other
+                // pair is a strip.
+                let read = match (sa.surface(), sb.surface()) {
                     (Surface::Cylinder(c), s @ (Surface::Cylinder(_) | Surface::Plane(_))) => {
-                        (c, pa, s)
+                        Read::Wall(c, pa, s)
                     }
-                    (s @ Surface::Plane(_), Surface::Cylinder(c)) => (c, pb, s),
+                    (s @ Surface::Plane(_), Surface::Cylinder(c)) => Read::Wall(c, pb, s),
+                    // A pair stage 4 found coincident (one plane) is read as coincident
+                    // pieces, above: only planes crossing within coincidence are strips.
+                    (Surface::Plane(_), Surface::Plane(_))
+                        if ff.coincident.iter().any(|c| c.faces == [ga, gb]) =>
+                    {
+                        continue;
+                    }
+                    (Surface::Plane(p), Surface::Plane(q)) => Read::Flat(pa, p, q),
                     _ => continue,
                 };
                 if edges(pa) != edges(pb) {
                     continue;
                 }
-                let Some((gap, with)) = m
-                    .draft
-                    .face(piece)
-                    .and_then(|f| strip_gap(walk, &f.uv_box()?, to))
-                else {
+                let gap = match read {
+                    Read::Wall(walk, piece, to) => m
+                        .draft
+                        .face(piece)
+                        .and_then(|f| strip_gap(walk, &f.uv_box()?, to)),
+                    Read::Flat(piece, own, to) => flat_gap(&m.draft, piece, own, to),
+                };
+                let Some((gap, with)) = gap else {
                     continue;
                 };
                 if gap <= ops.coincidence(sa.accuracy(), sb.accuracy()) {
@@ -679,6 +692,42 @@ fn strips(
         }
     }
     Ok(out)
+}
+
+/// How a pair of pieces is read as a strip: a cylinder's piece against a plane or a
+/// cylinder, or a plane's piece against a plane.
+enum Read<'a> {
+    Wall(&'a Cylinder, FaceId, &'a Surface),
+    Flat(FaceId, &'a Plane, &'a Plane),
+}
+
+/// The farthest any point of the piece `piece` of the plane `own` lies from the plane `to`,
+/// and whether their normals agree. `None` where an edge of the piece is not a line.
+///
+/// Bounded by lines, the piece is a polygon of its plane, and the distance from `to` is
+/// affine along it: its largest size is at a corner. Each corner's distance carries its
+/// rounding (the pin's `PlanePos::signed_distance` bound).
+fn flat_gap(draft: &Draft, piece: FaceId, own: &Plane, to: &Plane) -> Option<(f64, bool)> {
+    let face = draft.face(piece)?;
+    let origin = to.frame().origin();
+    let normal = to.frame().z().as_vec();
+    let mut gap: f64 = 0.0;
+    for u in face.uses() {
+        let edge = u.edge()?;
+        if !matches!(
+            edge.shape()?,
+            EdgeShape::Curve {
+                curve: Curve::Line(_),
+                ..
+            }
+        ) {
+            return None;
+        }
+        let x = u.start()?.point();
+        let rounding = gamma(16) * (x.to_vec().length() + origin.to_vec().length());
+        gap = gap.max((x - origin).dot(normal).abs() + rounding);
+    }
+    Some((gap, own.frame().z().dot(*to.frame().z()) > 0.0))
 }
 
 /// The farthest any point of the cylinder `c` over `uv` lies from `s`, a plane or a cylinder
@@ -805,134 +854,8 @@ fn inside(ops: Operands<'_>, m: &Imprint, side: Side, f: FaceId) -> Result<Point
         face: f,
     });
     let view = m.draft.face(f).ok_or(fail)?;
-    let uv = inner_uv(view).ok_or(fail)?;
+    let uv = view.inner_uv().ok_or(fail)?;
     Ok(view.surface().point(uv))
-}
-
-/// The scan lines' fractions of the box, in order: off the middle by an odd step, so a
-/// line seldom runs through a vertex.
-const SCANS: [f64; 5] = [0.513_791, 0.381_966, 0.618_034, 0.257_135, 0.742_865];
-
-/// [`SCANS`] and then lines nearer the box's sides, for [`inner_uvs`]: a wall that thins
-/// from one side of the face to the other is thickest near a side (CO7).
-const SCANS_ACROSS: [f64; 9] = [
-    0.513_791, 0.381_966, 0.618_034, 0.257_135, 0.742_865, 0.097_014, 0.902_986, 0.031_623,
-    0.968_377,
-];
-
-/// The samples per use [`inner_uv`] tries, in order: a region narrower than its loops'
-/// chords' sag at the first (a ring 0.01 wide between circles of radius 4, whose 16-chord
-/// polygons cross) is found at a finer one (research 75, BO29). Each finer try runs only
-/// when the coarser found no point.
-const DENSITIES: [usize; 3] = [SAMPLES, 16 * SAMPLES, 256 * SAMPLES];
-
-/// A uv point inside `face`'s region: the middle of the widest run of a scan line across
-/// its loops' samples that the face's own test proves inside, at the first of
-/// [`DENSITIES`] that finds one.
-pub(crate) fn inner_uv(face: Face<'_, Drafting<'_>>) -> Option<Point2> {
-    inner_uv_of(face.record())
-}
-
-/// [`inner_uv`] of a face's record, built or drafting.
-pub(crate) fn inner_uv_of(face: &FaceRecord) -> Option<Point2> {
-    DENSITIES.into_iter().find_map(|n| scan_uv(face, n))
-}
-
-/// Points inside `face`'s region, one for each scan line of [`SCANS_ACROSS`] that finds
-/// one, along then across, at the first of [`DENSITIES`] that finds any: the first is
-/// [`inner_uv`]'s point.
-pub(crate) fn inner_uvs(face: &FaceRecord) -> Vec<Point2> {
-    DENSITIES
-        .into_iter()
-        .map(|n| {
-            let mut uvs = Vec::new();
-            scan_each(face, n, &SCANS_ACROSS, |uv| {
-                uvs.push(uv);
-                false
-            });
-            uvs
-        })
-        .find(|uvs| !uvs.is_empty())
-        .unwrap_or_default()
-}
-
-/// [`inner_uv`] with the loops sampled `samples` times per use.
-fn scan_uv(face: &FaceRecord, samples: usize) -> Option<Point2> {
-    let mut got = None;
-    scan_each(face, samples, &SCANS, |uv| {
-        got = Some(uv);
-        true
-    });
-    got
-}
-
-/// Gives `take` points inside `face`'s region with its loops sampled `samples` times per
-/// use, until it returns true: on each line of `scans` (along, then across), the middle of
-/// the widest run the face's own test proves inside.
-fn scan_each(
-    face: &FaceRecord,
-    samples: usize,
-    scans: &[f64],
-    mut take: impl FnMut(Point2) -> bool,
-) {
-    let rings: Vec<Vec<Point2>> = face.loops.iter().map(|lp| ring_of(lp, samples)).collect();
-    let mut lo = Point2::new(f64::INFINITY, f64::INFINITY);
-    let mut hi = Point2::new(f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for p in rings.iter().flatten() {
-        lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
-        hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
-    }
-    if !(lo.x <= hi.x && lo.y <= hi.y) {
-        return;
-    }
-    for across in [false, true] {
-        for &f in scans {
-            let mut hits = Vec::new();
-            let at = if across {
-                lo.x + f * (hi.x - lo.x)
-            } else {
-                lo.y + f * (hi.y - lo.y)
-            };
-            for r in &rings {
-                let n = r.len();
-                for i in 0..n {
-                    let (Some(a), Some(b)) = (r.get(i), r.get((i + 1) % n)) else {
-                        continue;
-                    };
-                    let (a0, a1, b0, b1) = if across {
-                        (a.x, a.y, b.x, b.y)
-                    } else {
-                        (a.y, a.x, b.y, b.x)
-                    };
-                    if (a0 > at) != (b0 > at) {
-                        hits.push(a1 + (at - a0) / (b0 - a0) * (b1 - a1));
-                    }
-                }
-            }
-            hits.sort_by(f64::total_cmp);
-            let mut runs: Vec<(f64, f64)> = hits
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&[s, e]| (s, e))
-                .collect();
-            runs.sort_by(|p, q| (q.1 - q.0).total_cmp(&(p.1 - p.0)));
-            for (s, e) in runs {
-                let mid = 0.5 * (s + e);
-                let uv = if across {
-                    Point2::new(at, mid)
-                } else {
-                    Point2::new(mid, at)
-                };
-                if face.contains_uv(uv) == Some(UvSide::Inside) {
-                    if take(uv) {
-                        return;
-                    }
-                    break;
-                }
-            }
-        }
-    }
 }
 
 /// A union-find over faces.

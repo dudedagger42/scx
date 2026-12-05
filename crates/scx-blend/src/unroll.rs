@@ -18,9 +18,12 @@
 //! pcurve's bound (research 80, `BL45g`). A surface that does not close exactly is not
 //! unrolled, and the trace's seam refusal stands.
 
+use scx_num::domain::ParamDomain;
+use scx_num::extent1d::Extent1d;
 use scx_num::vector2d::Point2;
 use scx_nurbs::KnotVector;
 use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis, closure};
+use scx_surface::Definition;
 use scx_surface::Surface;
 
 /// `x + y` when the sum is exact in floating point (Knuth's two-sum error is zero).
@@ -61,18 +64,14 @@ fn closes(n: &NurbsSurface<3>, axis: ParamAxis) -> Option<f64> {
 /// `periods`).
 pub(crate) type Moves = ([f64; 2], [Option<f64>; 2]);
 
-/// `uv` on `s` moved by whole lengths into `s`'s domain along the axis a NURBS `s` closes
-/// on exactly ([`closed_axis`]), with the moves `m` and lengths that take it there (for
+/// `uv` on `s` moved by whole lengths into `s`'s domain along the axis `s` closes on
+/// ([`closed_on`]), with the moves `m` and lengths that take it there (for
 /// [`scx_brep::pcurve::shifted`]); `uv` itself and `None` where it is inside or `s` does
 /// not close.
 pub(crate) fn home(s: &Surface, uv: Point2) -> (Point2, Option<Moves>) {
-    let Surface::Nurbs(n) = s else {
+    let Some((axis, l, d)) = closed_on(s) else {
         return (uv, None);
     };
-    let Some((axis, l)) = closed_axis(n) else {
-        return (uv, None);
-    };
-    let d = n.knot_vector(axis).domain();
     let x = match axis {
         ParamAxis::U => uv.x,
         ParamAxis::V => uv.y,
@@ -91,6 +90,33 @@ pub(crate) fn home(s: &Surface, uv: Point2) -> (Point2, Option<Moves>) {
     match axis {
         ParamAxis::U => (Point2::new(moved, uv.y), Some(([k, 0.0], [Some(l), None]))),
         ParamAxis::V => (Point2::new(uv.x, moved), Some(([0.0, k], [None, Some(l)]))),
+    }
+}
+
+/// The axis `s` closes on, its length and its domain along it: a NURBS face's that closes
+/// exactly ([`closed_axis`]), or an offset's whose definition has a period along one axis
+/// (its base closing smoothly, research 88 `PF960`), where a closed chamfer's support was
+/// a net of it unrolled ([`crate::trace`]).
+fn closed_on(s: &Surface) -> Option<(ParamAxis, f64, Extent1d)> {
+    match s {
+        Surface::Nurbs(n) => {
+            let (axis, l) = closed_axis(n)?;
+            Some((axis, l, n.knot_vector(axis).domain()))
+        }
+        Surface::Procedural(p) if matches!(p.definition(), Definition::Offset(_)) => {
+            let d = p.domain();
+            let (axis, period, base) = match (d.u, d.v) {
+                (ParamDomain::Periodic { period, base, .. }, v) if v.period().is_none() => {
+                    (ParamAxis::U, period, base)
+                }
+                (u, ParamDomain::Periodic { period, base, .. }) if u.period().is_none() => {
+                    (ParamAxis::V, period, base)
+                }
+                _ => return None,
+            };
+            Some((axis, period, Extent1d::new(base, base + period)?))
+        }
+        _ => None,
     }
 }
 
@@ -186,14 +212,21 @@ fn norm(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum::<f64>().sqrt() * (1.0 + fmath_tiny())
 }
 
-/// [`copy_gap`] of the face surface `s` across the axis it closes on ([`closed_axis`]);
-/// `None` where `s` does not close or the gap is not bounded.
+/// [`copy_gap`] of the face surface `s` across the axis it closes on ([`closed_axis`]), `0`
+/// for an offset closed by its definition ([`closed_on`]); `None` where `s` does not close or
+/// the gap is not bounded.
 pub(crate) fn home_gap(s: &Surface) -> Option<f64> {
-    let Surface::Nurbs(n) = s else {
-        return None;
-    };
-    let (axis, l) = closed_axis(n)?;
-    copy_gap(n, axis, l)
+    match s {
+        Surface::Nurbs(n) => {
+            let (axis, l) = closed_axis(n)?;
+            copy_gap(n, axis, l)
+        }
+        // the face is read by its definition, whose period is exact: the copy the rail was
+        // traced on is its support's, whose gap the rail's bound carries already
+        // (`crate::trace`, research 88 `PF960`)
+        Surface::Procedural(_) => closed_on(s).map(|_| 0.0),
+        _ => None,
+    }
 }
 
 /// The number of control lines across `axis`: rows for `U`, columns for `V`.

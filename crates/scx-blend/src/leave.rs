@@ -13,15 +13,22 @@
 //!    and the surface's own parameters, steps 2 to 4 of [`patch`] (row `BL7n`). Where that
 //!    system cannot prove the crossing of a smooth seam (a double root), the edge's
 //!    [`fence`] is read in its place as an analytic face across, and the leave is
-//!    [`Leave::smooth`] (row `BL47`). A support or a face across that is procedural is
-//!    [`TraceError::Procedural`].
+//!    [`Leave::smooth`] (row `BL47`). A procedural face across (an earlier round's net) has no
+//!    crossing here either: its edge is passed over where the rail is proved clear of it over
+//!    the window ([`Leaver::clear`]), and is [`TraceError::Procedural`] where it is not. A
+//!    procedural support is [`TraceError::Procedural`].
 //! 2. **Window.** The bracket, widened back towards the face by its own width and then
 //!    doubled (at most [`WIDEN`] times) until some candidate's `g` has a proved sign at
 //!    both ends that differs: the inside end of the trace's bracket may be only near the
 //!    face, so the crossing can lie just before it. The outside end is widened outwards
 //!    too while a sign there is unproved: a face across square to the spine's end is met
 //!    at the spine's end itself, where the trace's outside foot is off the face only
-//!    within its bound.
+//!    within its bound. Where the rail meets a surface across at a shallow angle, the
+//!    first widening reaches back as far as the rail's foot, within the trace's tolerance
+//!    and the edge's accuracy of that surface, is from it over the rail's approach
+//!    ([`Leaver::shallow`]): the trace read the boundary by the edge's curve on the face,
+//!    which stands within that accuracy of the surface, so the exact crossing can lie far
+//!    back along a rail that runs nearly along the edge (#2358).
 //! 3. **Root.** Over the window `T`, [`scx_surface::blend::Blend::rail_sweep`] encloses
 //!    the foot's parameters and their derivatives, so the derivative
 //!    `g'(T) = grad f_N(S(U, V)) . (S_u u' + S_v v')` is enclosed. With `0` not in `g'(T)` the root is unique, and the interval
@@ -54,10 +61,10 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::Approach;
 use scx_ssi::general::Implicit;
 use scx_surface::Surface;
-use scx_surface::blend::{Blend, RailKnot, RailSpan, RailSweep, Station};
+use scx_surface::blend::{Blend, RailError, RailKnot, RailSpan, RailSweep, Station};
 use scx_surface::patch::Patch;
 
-use crate::chain::curve_of;
+use crate::chain::{accuracy, curve_of};
 use crate::{Run, TraceEnd, TraceError};
 
 mod fence;
@@ -206,11 +213,41 @@ pub(crate) fn leaves_in(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Vec<Leave>, TraceError> {
+    let got = leaves_read(body, run, seams, bridged, budget, stop)?;
+    got.unsettled.map_or(Ok(got.read), Err)
+}
+
+/// What [`leaves_read`] reads of a run.
+pub(crate) struct Leaves {
+    /// The leaves with a crossing.
+    pub(crate) read: Vec<Leave>,
+    /// The first cause a rail has no crossing for ([`TraceError::NoCrossing`],
+    /// [`TraceError::Grazing`]).
+    pub(crate) unsettled: Option<TraceError>,
+    /// The run's ends where a rail has none.
+    pub(crate) open: [bool; 2],
+}
+
+/// [`leaves_in`], with the rails' ends no crossing is read at beside the other ends' leaves:
+/// an end at a tangent corner has no crossing, and the run's other ends are where they cross.
+pub(crate) fn leaves_read(
+    body: &Brep,
+    run: &Run,
+    seams: bool,
+    bridged: [bool; 2],
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Leaves, TraceError> {
+    let mut out = Leaves {
+        read: Vec::new(),
+        unsettled: None,
+        open: [false; 2],
+    };
     if let Some(closed) = run.closed() {
         // a closed-form run made its leaves with its rails (`crate::closed`)
-        return Ok(closed.leaves.clone());
+        out.read.clone_from(&closed.leaves);
+        return Ok(out);
     }
-    let mut out = Vec::new();
     for (j, ends) in run.ends().iter().enumerate() {
         for (end, e) in ends.iter().enumerate() {
             if bridged.get(end).copied().unwrap_or(false) {
@@ -218,7 +255,16 @@ pub(crate) fn leaves_in(
             }
             if let TraceEnd::Boundary { bracket } = e {
                 stop.check()?;
-                out.push(leave(body, run, j, end, *bracket, seams, budget, stop)?);
+                match leave(body, run, j, end, *bracket, seams, budget, stop) {
+                    Ok(l) => out.read.push(l),
+                    Err(cause @ (TraceError::NoCrossing { .. } | TraceError::Grazing { .. })) => {
+                        out.unsettled.get_or_insert(cause);
+                        if let Some(o) = out.open.get_mut(end) {
+                            *o = true;
+                        }
+                    }
+                    Err(cause) => return Err(cause),
+                }
             }
         }
     }
@@ -233,6 +279,17 @@ pub(crate) enum Across<'a> {
     Analytic(&'a Surface),
     /// A NURBS surface: crossed where the rail's point is the surface's ([`patch`]).
     Nurbs(&'a Surface),
+    /// A procedural surface: no crossing with it is certified, only that there is none
+    /// ([`Leaver::clear`]).
+    Procedural,
+}
+
+impl Across<'_> {
+    /// Whether it is an analytic kind, which the closed form's rails are cut with
+    /// ([`crate::closed`]).
+    pub(crate) const fn is_analytic(&self) -> bool {
+        matches!(self, Self::Analytic(_))
+    }
 }
 
 /// A boundary edge of the rail's face and the surface across it.
@@ -246,18 +303,20 @@ pub(crate) struct Candidate<'a> {
     pub(crate) ends: [(VertexId, Point3); 2],
 }
 
-/// One candidate's certified crossing: its window, the station at the window's middle, and
-/// the rail's sweep over the window the derivative was proved on (which holds it).
+/// One candidate's certified crossing: its window, and the rail's point there with a bound
+/// on its distance to the exact foot at every `t` of the window ([`Leaver::reach`]).
 struct Root {
     t: Ivl,
-    station: Station,
-    sweep: RailSweep,
+    point: Point3,
+    bound: f64,
 }
 
 /// The first certified crossing so far: its candidate, root, point and bound, and its
 /// foot on the edge.
 struct Best {
     k: usize,
+    onto: FaceId,
+    vertex: Option<VertexId>,
     root: Root,
     point: Point3,
     bound: f64,
@@ -266,15 +325,23 @@ struct Best {
     gap: f64,
 }
 
+#[derive(Clone, Copy)]
 struct Leaver<'a> {
+    body: &'a Brep,
+    /// The run's end vertex at the end read, as [`through_vertex`] reads it.
+    end_vertex: Option<VertexId>,
     run: &'a Run,
+    /// The blend the rail is read on: the run's, or one piece of it past a NURBS support's
+    /// knot line ([`Leaver::across_line`]).
+    blend: &'a Blend,
     j: usize,
     face: FaceId,
+    /// The rail's support's surface (of the piece read).
     surface: &'a Surface,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn leave(
+pub(crate) fn leave(
     body: &Brep,
     run: &Run,
     j: usize,
@@ -299,8 +366,14 @@ fn leave(
         return Err(TraceError::Procedural { face: face_id });
     }
     let candidates = candidates(body, e, face_id)?;
+    let end_vertex = body
+        .edge(e)
+        .and_then(|x| [x.start().id(), x.end().id()].get(end).copied());
     let lv = Leaver {
+        body,
+        end_vertex,
         run,
+        blend: run.blend(),
         j,
         face: face_id,
         surface: support.surface(),
@@ -403,8 +476,21 @@ fn leave(
         }
     }
 
+    // the first crossing is the one found, or there is none, only where no procedural face's
+    // edge is met before it
+    let [a, b] = [bracket[0].min(bracket[1]), bracket[0].max(bracket[1])];
+    let met = best
+        .as_ref()
+        .map_or_else(|| Ivl::new(a, b), |found| found.root.t.hull(Ivl::new(a, b)));
+    for c in &candidates {
+        if matches!(c.across, Across::Procedural) && !lv.clear(c, met, budget)? {
+            return Err(TraceError::Procedural { face: c.onto });
+        }
+    }
     let Some(Best {
         k,
+        onto: _,
+        vertex: _,
         root,
         point,
         bound,
@@ -422,11 +508,7 @@ fn leave(
         edge: e,
         face: face_id,
     })?;
-    let vertex = c
-        .ends
-        .iter()
-        .find(|(_, p)| up((*p - point).length()) <= bound + c.accuracy)
-        .map(|(v, _)| *v);
+    let vertex = near_vertex(c, point, bound + c.accuracy);
     Ok(Leave {
         rail: j,
         end,
@@ -460,7 +542,6 @@ pub(crate) fn candidates_of(
     face: FaceId,
 ) -> Result<Vec<Candidate<'_>>, TraceError> {
     let f = body.face(face).ok_or(TraceError::RegionUnproved { face })?;
-    let zone = body.resolution().zone().mm();
     let mut out: Vec<Candidate<'_>> = Vec::new();
     for lp in f.loops() {
         for u in lp.uses() {
@@ -485,19 +566,16 @@ pub(crate) fn candidates_of(
                 .ok_or(TraceError::RegionUnproved { face: onto })?;
             let across = match across.surface() {
                 s @ Surface::Nurbs(_) => Across::Nurbs(s),
-                Surface::Procedural(_) => return Err(TraceError::Procedural { face: onto }),
+                Surface::Procedural(_) => Across::Procedural,
                 s => Across::Analytic(s),
             };
-            let accuracy = edge
-                .accuracy()
-                .map_or(zone, |r| r.acc.length().mm().max(zone));
             out.push(Candidate {
                 edge: id,
                 onto,
                 across,
                 curve,
                 interval,
-                accuracy,
+                accuracy: accuracy(body, edge),
                 ends: [
                     (edge.start().id(), edge.start().point()),
                     (edge.end().id(), edge.end().point()),
@@ -508,9 +586,52 @@ pub(crate) fn candidates_of(
     Ok(out)
 }
 
+/// The order of two crossings of one rail at end `end` of its run, onto faces `a` and `b`
+/// (candidates `ka` and `kb` of the face's list), whose windows overlap, both at one vertex of
+/// the rail's face (row `PF1007`): the rail passes through that vertex, and the bounds do not
+/// decide which edge it crosses first. Read by parameter, rounding decided it, so the answer
+/// depended on where the part was placed. The crossing onto a face that does not hold the
+/// run's end vertex `v` comes first: there the section reaches past the end face's corner,
+/// which the plan takes as an overflow. One onto a face that holds `v` would read as the end
+/// face's own end, its rail's end on the end face's corner. Where both or neither hold `v`,
+/// the candidate listed first, by the face's own order. `Less` where `a` comes first.
+pub(crate) fn through_vertex(
+    body: &Brep,
+    v: Option<VertexId>,
+    (a, ka): (FaceId, usize),
+    (b, kb): (FaceId, usize),
+) -> std::cmp::Ordering {
+    let holds = |f: FaceId| {
+        v.is_some_and(|v| {
+            body.face(f)
+                .is_some_and(|f| f.uses().any(|u| u.start().id() == v))
+        })
+    };
+    holds(a).cmp(&holds(b)).then(ka.cmp(&kb))
+}
+
+/// The vertex of candidate `c` within `reach` of `point`, the first listed.
+pub(crate) fn near_vertex(c: &Candidate<'_>, point: Point3, reach: f64) -> Option<VertexId> {
+    c.ends
+        .iter()
+        .find(|(_, p)| up((*p - point).length()) <= reach)
+        .map(|(v, _)| *v)
+}
+
 impl Leaver<'_> {
     fn blend(&self) -> &Blend {
-        self.run.blend()
+        self.blend
+    }
+
+    /// This leaver on the piece `piece` of the run's blend (a
+    /// [`scx_surface::blend::RailJoint`]'s near or far).
+    fn on_piece<'b>(&'b self, piece: &'b Blend) -> Option<Leaver<'b>> {
+        let surface = piece.supports().get(self.j)?.surface();
+        Some(Leaver {
+            blend: piece,
+            surface,
+            ..*self
+        })
     }
 
     /// The crossings of the rail with the analytic `forms` (candidate index and form), by
@@ -545,6 +666,9 @@ impl Leaver<'_> {
             if !crossing.is_empty() || round == WIDEN {
                 break;
             }
+            if round == 0 {
+                reach = reach.max(self.shallow(candidates, forms, &s_in, &s_out));
+            }
             s_in = self.station(t_in + back * reach, budget)?;
             // the outside end too, while a sign there is unproved: where the rail meets the
             // surface across at the spine's own end (an end face square to the edge), the
@@ -573,6 +697,52 @@ impl Leaver<'_> {
         Ok(on)
     }
 
+    /// How far back from the inside end `s_in` of a bracket the crossing with a surface across
+    /// may lie where the rail meets it at a shallow angle (#2358): the trace reads its face's
+    /// boundary by the edges' curves on the face, which stand within the edge's accuracy of
+    /// the surface across, so where the rail's foot at `s_in` is within the trace's tolerance
+    /// and that accuracy of the surface, on the same side as at `s_out`, the exact crossing can
+    /// lie back along the rail by that distance over the rail's approach to the surface. The
+    /// rate of approach is read between the bracket's two stations, and the window is the
+    /// distance at `s_in` over it, for the forms whose value grows from `s_in` out to `s_out`
+    /// (the rail running towards the surface backwards). `0` where no form is so near.
+    fn shallow(
+        &self,
+        candidates: &[Candidate<'_>],
+        forms: &[(usize, &Implicit)],
+        s_in: &Station,
+        s_out: &Station,
+    ) -> f64 {
+        let dt = (s_out.t() - s_in.t()).abs();
+        let mut reach: f64 = 0.0;
+        for &(k, form) in forms {
+            let Some(c) = candidates.get(k) else { continue };
+            let (Some(g_in), Some(g_out)) = (self.value(form, s_in), self.value(form, s_out))
+            else {
+                continue;
+            };
+            // a proved sign, one side at both ends, the rail nearer the surface inside
+            let same = (g_in.lo > 0.0 && g_out.lo > 0.0) || (g_in.hi < 0.0 && g_out.hi < 0.0);
+            let [near, far] = [g_in.mag(), g_out.mag()];
+            if !same || !(near < far) || !(dt > 0.0) {
+                continue;
+            }
+            let Some(x) = self.proved(s_in).and_then(|(u, v)| self.foot_over(u, v)) else {
+                continue;
+            };
+            let grad = form.grad(x).norm().lo;
+            if !(grad > 0.0) || !(near / grad <= self.run.tolerance() + c.accuracy) {
+                continue;
+            }
+            let rate = (g_out.mig() - g_in.mig()) / dt;
+            let back = g_in.mig() / rate;
+            if rate > 0.0 && back.is_finite() {
+                reach = reach.max(back);
+            }
+        }
+        reach
+    }
+
     /// Takes the certified `root` of candidate `k` as the best so far where its point lies
     /// on the candidate's edge (module docs step 4) and it comes first along the march at
     /// rail end `end` (step 5); whether it lies on the edge.
@@ -587,7 +757,7 @@ impl Leaver<'_> {
         budget: &mut Budget,
         stop: &Stop,
     ) -> Result<bool, TraceError> {
-        let (point, bound) = self.reach(&root)?;
+        let Root { t: _, point, bound } = root;
         budget.charge(1)?;
         let domain = Extent1d::new(c.interval[0], c.interval[1]);
         let inv = c
@@ -607,8 +777,13 @@ impl Leaver<'_> {
         if !on {
             return Ok(false);
         }
+        let vertex = near_vertex(c, point, bound + c.accuracy);
         let first = best.as_ref().is_none_or(|b| {
-            if end == 1 {
+            let overlap = root.t.lo <= b.root.t.hi && b.root.t.lo <= root.t.hi;
+            if overlap && vertex.is_some() && vertex == b.vertex {
+                // through a vertex: which edge comes first is not decided by the bounds
+                through_vertex(self.body, self.end_vertex, (c.onto, k), (b.onto, b.k)).is_lt()
+            } else if end == 1 {
                 root.t.lo < b.root.t.lo
             } else {
                 root.t.hi > b.root.t.hi
@@ -617,6 +792,8 @@ impl Leaver<'_> {
         if first {
             *best = Some(Best {
                 k,
+                onto: c.onto,
+                vertex,
                 root,
                 point,
                 bound,
@@ -751,6 +928,26 @@ impl Leaver<'_> {
         Ok(d.is_finite().then_some((d, r)))
     }
 
+    /// Whether the rail is proved clear of `c`'s edge over `met`, widened by its own width on
+    /// either side: the box of the rail's foot there, by its sweep, is off the edge's by more
+    /// than the trace's tolerance and the edge's accuracy, so the rail as stored is clear of
+    /// the edge as stored. `false` too where the sweep is not proved.
+    fn clear(&self, c: &Candidate<'_>, met: Ivl, budget: &mut Budget) -> Result<bool, TraceError> {
+        let width = met.hi - met.lo;
+        let over = Ivl::new(met.lo - width, met.hi + width);
+        let Some(sweep) = patch::sweep(self, over, budget)? else {
+            return Ok(false);
+        };
+        let [u, v] = sweep.uv();
+        let Some(rail) = self.foot_over(u, v) else {
+            return Ok(false);
+        };
+        let edge = c.curve.enclose_over(c.interval[0], c.interval[1]);
+        let off = self.run.tolerance() + c.accuracy;
+        let apart = |p: Ivl, q: Ivl| p.lo - q.hi > off || q.lo - p.hi > off;
+        Ok(apart(rail.x, edge.x) || apart(rail.y, edge.y) || apart(rail.z, edge.z))
+    }
+
     /// The candidate's crossing in `[a, b]`, where its `g` has proved opposite signs at the
     /// ends: halved by the middle's sign until `g'` is proved away from zero (the root is
     /// then unique), then narrowed by interval Newton.
@@ -770,12 +967,20 @@ impl Leaver<'_> {
         let lo_sign = self.sign(form, &lo).ok_or(grazing)?;
         let mut halvings = 0;
         let (slope, sweep) = loop {
-            let ka = self.knot(&lo, Approach::Above, budget)?;
-            let kb = self.knot(&hi, Approach::Below, budget)?;
-            if let Some((d, r)) = self.slope(form, &ka, &kb, [lo.t(), hi.t()], budget)?
-                && (d.lo > 0.0 || d.hi < 0.0)
-            {
-                break (d, r);
+            match self.window_slope(form, &lo, &hi, budget) {
+                Ok(Some((d, r))) if d.lo > 0.0 || d.hi < 0.0 => break (d, r),
+                // no strict slope yet, or an end station on a NURBS support's knot line,
+                // its box reaching across it: the window is read across the line below
+                Ok(_)
+                | Err(TraceError::Rail {
+                    cause: RailError::KnotLine { .. },
+                    ..
+                }) => {}
+                Err(e) => return Err(e),
+            }
+            // a window across a knot line: read piece by piece, as the trace's joint is
+            if let Some(root) = self.across_line(form, &lo, &hi, lo_sign, budget)? {
+                return Ok(root);
             }
             if halvings == HALVINGS {
                 return Err(grazing);
@@ -788,8 +993,108 @@ impl Leaver<'_> {
                 None => return Err(grazing),
             }
         };
-        // interval Newton, g' enclosed once over the window (it holds on every part of it)
-        let mut t = Ivl::new(lo.t(), hi.t());
+        let t = self.newton(form, Ivl::new(lo.t(), hi.t()), slope, budget)?;
+        let station = self.station(t.mid(), budget)?;
+        let (point, bound) = self.reach(t, &station, &sweep)?;
+        Ok(Root { t, point, bound })
+    }
+
+    /// `g'` over the window `lo..hi` on this leaver's blend, with the rail's sweep there
+    /// ([`Leaver::slope`]), from the knots at its ends.
+    fn window_slope(
+        &self,
+        form: &Implicit,
+        lo: &Station,
+        hi: &Station,
+        budget: &mut Budget,
+    ) -> Result<Option<(Ivl, RailSweep)>, TraceError> {
+        let ka = self.knot(lo, Approach::Above, budget)?;
+        let kb = self.knot(hi, Approach::Below, budget)?;
+        self.slope(form, &ka, &kb, [lo.t(), hi.t()], budget)
+    }
+
+    /// The crossing in the window `lo..hi` where the rail's feet cross one interior knot
+    /// line of a NURBS support between its ends (row `PF1065`): no one series of the rail
+    /// holds across the line, and an end station within rounding of it has a proof box
+    /// reaching over it. The window is split at the rails' crossing of the line
+    /// ([`Blend::rail_joint`], the trace's joint), each part read on its own piece, whose
+    /// polynomial is its surface up to the line and continues past it. With `g'` proved of
+    /// one strict sign on both parts the root is unique in the window (`g` is continuous
+    /// across the line: the rail is); `g`'s sign at the joint picks the part holding it,
+    /// and where that is undecided (the face's edge lies on the line, as where a blend's
+    /// surface is continued past its face) each part is narrowed and the crossing is their
+    /// hull. `None` where the window holds no single line or a part is not proved: the
+    /// caller halves on.
+    fn across_line(
+        &self,
+        form: &Implicit,
+        lo: &Station,
+        hi: &Station,
+        lo_sign: bool,
+        budget: &mut Budget,
+    ) -> Result<Option<Root>, TraceError> {
+        let Some(line) = self.blend().crossed_line(lo.uv(), hi.uv()) else {
+            return Ok(None);
+        };
+        budget.charge(6)?;
+        let Ok(joint) = self.blend().rail_joint(line, lo.t(), lo.uv(), 1.0) else {
+            return Ok(None);
+        };
+        let tj = joint.t;
+        if !(lo.t() < tj && tj < hi.t()) {
+            return Ok(None);
+        }
+        let (Some(near), Some(far)) = (self.on_piece(&joint.near), self.on_piece(&joint.far))
+        else {
+            return Ok(None);
+        };
+        let (sn, sf) = (*joint.near_knot.station(), *joint.far_knot.station());
+        let parts = (
+            near.window_slope(form, lo, &sn, budget),
+            far.window_slope(form, &sf, hi, budget),
+        );
+        let (Ok(Some((dn, rn))), Ok(Some((df, rf)))) = parts else {
+            return Ok(None);
+        };
+        let up_both = dn.lo > 0.0 && df.lo > 0.0;
+        if !(up_both || (dn.hi < 0.0 && df.hi < 0.0)) {
+            return Ok(None);
+        }
+        let read = |lv: &Leaver<'_>, t: Ivl, d: Ivl, r: &RailSweep, budget: &mut Budget| {
+            let t = lv.newton(form, t, d, budget)?;
+            let station = lv.station(t.mid(), budget)?;
+            let (point, bound) = lv.reach(t, &station, r)?;
+            Ok::<_, TraceError>(Root { t, point, bound })
+        };
+        let near_part = Ivl::new(lo.t(), tj);
+        let far_part = Ivl::new(tj, hi.t());
+        match near.sign(form, &sn) {
+            Some(s) if s == lo_sign => read(&far, far_part, df, &rf, budget).map(Some),
+            Some(_) => read(&near, near_part, dn, &rn, budget).map(Some),
+            None => {
+                let a = read(&near, near_part, dn, &rn, budget)?;
+                let b = read(&far, far_part, df, &rf, budget)?;
+                // one point for both parts: the near part's, its bound reaching the far's
+                let apart = up((b.point - a.point).length());
+                Ok(Some(Root {
+                    t: a.t.hull(b.t),
+                    point: a.point,
+                    bound: a.bound.max(up(apart + b.bound)),
+                }))
+            }
+        }
+    }
+
+    /// The window `t` narrowed onto the root of `g` by interval Newton, `g'` enclosed once
+    /// over it as `slope` (it holds on every part of it).
+    fn newton(
+        &self,
+        form: &Implicit,
+        t: Ivl,
+        slope: Ivl,
+        budget: &mut Budget,
+    ) -> Result<Ivl, TraceError> {
+        let mut t = t;
         for _ in 0..NEWTON {
             let m = t.mid();
             if !(t.lo < m && m < t.hi) {
@@ -812,25 +1117,23 @@ impl Leaver<'_> {
                 break;
             }
         }
-        let station = self.station(t.mid(), budget)?;
-        Ok(Root { t, station, sweep })
+        Ok(t)
     }
 
-    /// The rail's point at the root (its station's foot) and a certified bound on its
-    /// distance to the exact foot at every `t` of the root's window: there the foot's
-    /// parameters lie in the station's proved box widened by the sweep's slope times the
-    /// window's reach from the station, met with the sweep's box.
-    fn reach(&self, root: &Root) -> Result<(Point3, f64), TraceError> {
-        let s = &root.station;
+    /// The rail's point at the root window `t` (the foot of its station `s`) and a
+    /// certified bound on its distance to the exact foot at every `t` of the window: there
+    /// the foot's parameters lie in the station's proved box widened by the sweep's slope
+    /// times the window's reach from the station, met with the sweep's box.
+    fn reach(&self, t: Ivl, s: &Station, sweep: &RailSweep) -> Result<(Point3, f64), TraceError> {
         let point = s
             .feet()
             .get(self.j)
             .copied()
             .ok_or_else(|| self.unproved())?;
         let (u, v) = self.proved(s).ok_or_else(|| self.unproved())?;
-        let dt = root.t - Ivl::from(s.t());
-        let [su, sv] = root.sweep.uv();
-        let [du, dv] = root.sweep.slope();
+        let dt = t - Ivl::from(s.t());
+        let [su, sv] = sweep.uv();
+        let [du, dv] = sweep.slope();
         let meet = |p: Ivl, q: Ivl| Ivl::new(p.lo.max(q.lo), p.hi.min(q.hi));
         let (uu, vv) = (meet(u + du * dt, su), meet(v + dv * dt, sv));
         if !(uu.lo <= uu.hi && vv.lo <= vv.hi) {

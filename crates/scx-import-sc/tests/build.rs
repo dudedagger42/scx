@@ -20,15 +20,23 @@ use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeShape};
 use scx_curve::Curve;
 use scx_import_sc::build::{BuildCause, BuildError, Built, Kept, Why, build, curve, surface};
+use scx_import_sc::record::blend::{
+    BlendDefinition, NurbsSurfaceRecord, OffsetDefinitionRecord, ParameterMapRecord,
+};
 use scx_import_sc::record::{
     self, Face, Frame, Loop, OrientedFace, Shell, Site, StructureCause, Surface,
 };
 use scx_mass::{MassSpec, RelAccuracy, mass};
 use scx_num::budget::{Budget, Stop};
 use scx_num::error::ErrorKind;
+use scx_num::extent2d::Extent2d;
 use scx_num::fmath::{cos, sin, tan};
+use scx_num::units::Length;
+use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs::Approach;
+use scx_nurbs::{Approach, KnotVector};
+use scx_nurbs_surface::{Net, NurbsSurface, ParamAxis};
+use scx_surface::{Offset, ProceduralError};
 
 fn run<R>(f: impl FnOnce(&mut Cx<'_>) -> R) -> R {
     let (doc, settings, stop) = (Document::default(), Settings::new(), Stop::new());
@@ -548,6 +556,18 @@ fn definitions_a_face_keeps_are_returned_as_data() {
     );
     assert_eq!(built.forms.len(), 1);
     assert_eq!(built.forms[0].why, Why::PlacedRevolution);
+    // A screw sweep likewise (the pin builds it on its net and keeps the definition as a label
+    // no evaluation reads).
+    let sweep = Surface::Sweep {
+        definition: Box::new(common::record_samples::sweep()),
+    };
+    rec.faces[0].surface = sweep.clone();
+    let built = build_it(&rec).unwrap();
+    assert_eq!(
+        (built.stored[0].face, &built.stored[0].surface),
+        (0, &sweep)
+    );
+    assert_eq!(built.forms[0].why, Why::Sweep);
 }
 
 #[test]
@@ -905,4 +925,207 @@ fn a_jump_along_a_side_that_does_not_collapse_is_still_refused() {
     // The patch is a true quad: the jump does not lie on one point.
     let e = build_it(&triangle_patch_tetra(false)).unwrap_err();
     assert!(matches!(e.cause, BuildCause::Pcurve(_)), "{e:?}");
+}
+
+/// An offset's definition as the pin writes it, its net made here: a parabolic wall
+/// `(u, u^2 / 2, v)` over `[0, 1]^2`, offset by `0.25` along its normal `(u, -1, 0) / |..|`.
+fn parabola_offset() -> (OffsetDefinitionRecord, NurbsSurface<3>) {
+    let base = NurbsSurfaceRecord {
+        u_degree: 2,
+        v_degree: 1,
+        u_count: 3,
+        v_count: 2,
+        u_knots: vec![0., 0., 0., 1., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![
+            [0., 0., 0.],
+            [0., 0., 1.],
+            [0.5, 0., 0.],
+            [0.5, 0., 1.],
+            [1., 0.5, 0.],
+            [1., 0.5, 1.],
+        ],
+        weights: None,
+    };
+    let kernel = NurbsSurface::new(
+        KnotVector::new(2, base.u_knots.clone()).unwrap(),
+        KnotVector::new(1, base.v_knots.clone()).unwrap(),
+        Net::new(3, 2, base.points.clone()).unwrap(),
+        None,
+    )
+    .unwrap();
+    let o = Offset::new(
+        scx_surface::Surface::Nurbs(std::sync::Arc::new(kernel)),
+        Length::from_mm(0.25),
+        Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap(),
+        1e-5,
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap();
+    let record = OffsetDefinitionRecord {
+        base,
+        distance: 0.25,
+        bound: 1e-5,
+        map: ParameterMapRecord {
+            a: [0.0; 2],
+            b: [1.0; 2],
+            swapped: false,
+        },
+    };
+    (record, o.net().clone())
+}
+
+/// A face on the offset `o` with `net` as its form.
+fn offset_face(o: &OffsetDefinitionRecord, net: &NurbsSurface<3>) -> Face {
+    let rows = net.points().nrows();
+    let cols = net.points().ncols();
+    let all = net.points().points();
+    let points = (0..rows)
+        .map(|i| all[i * cols..(i + 1) * cols].to_vec())
+        .collect();
+    let mut f = face_of(Surface::Blend {
+        definition: Box::new(BlendDefinition::Offset(Box::new(o.clone()))),
+    });
+    f.nurbs = Some(Surface::Spline {
+        u_knots: net.knots(ParamAxis::U).to_vec(),
+        v_knots: net.knots(ParamAxis::V).to_vec(),
+        points,
+    });
+    f
+}
+
+/// `net` with its knots along `axis` at `(k - a) / b`, `b > 0`: the pin's reparametrised net.
+fn remapped(net: &NurbsSurface<3>, axis: ParamAxis, a: f64, b: f64) -> NurbsSurface<3> {
+    let k = |of| {
+        let kv = net.knot_vector(of);
+        let knots = kv.knots().iter();
+        let moved = |k: &f64| if of == axis { (k - a) / b } else { *k };
+        KnotVector::new(kv.degree(), knots.map(moved).collect()).unwrap()
+    };
+    NurbsSurface::new(k(ParamAxis::U), k(ParamAxis::V), net.points().clone(), None).unwrap()
+}
+
+/// An offset's face is the offset itself, not its net: every point the closed form's, the bound
+/// the record's, and the normal the net's own whichever way the map takes the net's parameters
+/// (a swap or a reversal turns the net's normal against the base's).
+#[test]
+fn an_offset_is_built_by_its_definition() {
+    let (o, net) = parabola_offset();
+    let (u, v) = (ParamAxis::U, ParamAxis::V);
+    let cases = [
+        (net.clone(), [0.0, 0.0], [1.0, 1.0], false, true),
+        (net.reversed(u), [0.0, 0.0], [-1.0, 1.0], false, true),
+        (
+            net.reversed(u).reversed(v),
+            [0.0, 0.0],
+            [-1.0, -1.0],
+            false,
+            true,
+        ),
+        (net.swapped(), [0.0, 0.0], [1.0, 1.0], true, false),
+        (
+            net.reversed(v).swapped(),
+            [0.0, 0.0],
+            [1.0, -1.0],
+            true,
+            false,
+        ),
+        (
+            remapped(&net, u, 0.5, 0.25),
+            [0.5, 0.0],
+            [0.25, 1.0],
+            false,
+            false,
+        ),
+        (
+            remapped(&net, v, -1.0, 4.0).reversed(v),
+            [0.0, -1.0],
+            [1.0, -4.0],
+            false,
+            false,
+        ),
+    ];
+    for (form, a, b, swapped, same_uv) in cases {
+        let what = format!("{a:?} {b:?} {swapped}");
+        let mut o = o.clone();
+        o.map = ParameterMapRecord { a, b, swapped };
+        let (surf, kept) = surface(&offset_face(&o, &form), 1e-9).unwrap();
+        assert_eq!(kept, Kept::Defined { same_uv }, "{what}");
+        let scx_surface::Surface::Procedural(p) = &surf else {
+            panic!("{what}: not by its definition")
+        };
+        assert_eq!(p.bound(), 1e-5, "{what}");
+        let d = form.domain();
+        for (s, t) in [(0.1, 0.3), (0.5, 0.5), (0.8, 0.9)] {
+            let uv = [
+                d.x_min() + s * (d.x_max() - d.x_min()),
+                d.y_min() + t * (d.y_max() - d.y_min()),
+            ];
+            let at = form.point(uv, [Approach::Above; 2]).unwrap();
+            let at = Point3::new(at[0], at[1], at[2]);
+            let foot = surf
+                .invert(at, None, None, &mut Budget::unlimited(), &Stop::new())
+                .unwrap();
+            let foot = foot.foot();
+            assert!(foot.distance <= 1e-5, "{what}: {}", foot.distance);
+            if same_uv {
+                let q = surf.point(Point2::new(uv[0], uv[1]));
+                assert!(q.distance(at) <= 1e-5, "{what}");
+            }
+            // The definition's closed form: the foot's parabola parameter x solves
+            // x + x / (4 sqrt(1 + x^2)) = X.
+            let q = surf.point(foot.at);
+            let mut x = q.x;
+            for _ in 0..60 {
+                x = q.x - 0.25 * x / (1.0 + x * x).sqrt();
+            }
+            let y = 0.5 * x * x - 0.25 / (1.0 + x * x).sqrt();
+            assert!((q.y - y).abs() < 1e-12, "{what}: {} for {y}", q.y);
+            let n = scx_surface::Surface::Nurbs(std::sync::Arc::new(form.clone()))
+                .normal(Point2::new(uv[0], uv[1]), [Approach::Above; 2])
+                .unwrap()
+                .as_vec();
+            let got = surf.normal(foot.at, [Approach::Above; 2]).unwrap().as_vec();
+            assert!(got.dot(n) > 1.0 - 1e-6, "{what}: {got:?} and {n:?}");
+        }
+    }
+}
+
+/// An offset's net must be what its record says: one moved past the stated bound, one past the
+/// base's end, and a distance the offset folds at are refused with the kernel's cause.
+#[test]
+fn an_offset_whose_net_is_not_it_is_refused() {
+    let (o, net) = parabola_offset();
+    let cause = |o: &OffsetDefinitionRecord, net: &NurbsSurface<3>| match surface(
+        &offset_face(o, net),
+        1e-9,
+    ) {
+        Err(BuildError {
+            cause: cause @ BuildCause::Offset(e),
+            ..
+        }) => {
+            assert_eq!(cause.kind(), ErrorKind::Refused);
+            e
+        }
+        other => panic!("{other:?}"),
+    };
+    let moved = net.points().map(|p| [p[0], p[1] + 2e-5, p[2]]);
+    let far = net.with_points(moved).unwrap();
+    assert!(matches!(
+        cause(&o, &far),
+        ProceduralError::NotAsStated { stated: 1e-5, bound } if bound >= 1.9e-5
+    ));
+    let mut past = o.clone();
+    past.map.a[0] = 0.5;
+    assert_eq!(
+        cause(&past, &net),
+        ProceduralError::PastBase { axis: ParamAxis::U }
+    );
+    let mut folded = o.clone();
+    folded.distance = -1.5;
+    assert!(matches!(
+        cause(&folded, &net),
+        ProceduralError::SelfIntersecting { .. }
+    ));
 }

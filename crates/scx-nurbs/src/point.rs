@@ -23,6 +23,9 @@ pub(crate) trait Control: Copy {
     /// `self + alpha a`.
     #[must_use]
     fn blend(self, alpha: f64, a: Self) -> Self;
+
+    /// The largest absolute coordinate (a weight counted as one).
+    fn size(&self) -> f64;
 }
 
 /// `alpha a + (1 - alpha) b` for one coordinate, `a` where `a == b`.
@@ -57,6 +60,10 @@ impl<const D: usize> Control for [f64; D] {
             *r += alpha * a;
         }
         r
+    }
+
+    fn size(&self) -> f64 {
+        self.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
     }
 }
 
@@ -94,6 +101,10 @@ impl<const D: usize> Control for Weighted<D> {
             point: self.point.blend(alpha, a.point),
             weight: self.weight + alpha * a.weight,
         }
+    }
+
+    fn size(&self) -> f64 {
+        self.point.size().max(self.weight.abs())
     }
 }
 

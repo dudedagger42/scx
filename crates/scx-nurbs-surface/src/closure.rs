@@ -6,7 +6,7 @@
 //! (`SmSurface::IsClosed`), `Surface::is_periodic` (`IsPeriodic`) and
 //! `Surface::calculate_continuities` (`CalculateContinuities`), with the join of two curve
 //! ends they share ([`join`], the pin's `geom_utility::evaluate_curve_continuity` without
-//! its G3 test, which none of these asks for).
+//! its G3 test in [`third_join`], which none of these asks for).
 //!
 //! Every answer is read at samples, as the pin's: six iso lines across the domain for the
 //! seam, one to five iso lines across a knot line. A seam that opens or a knot line that
@@ -19,6 +19,7 @@
 //! | `IsClosed(uv_domain, param, opt_tol, want_continuity)` | [`closure`] over the surface's whole domain (a caller wanting part of it restricts the surface first) for one direction, the seam's join always read |
 //! | `IsPeriodic(uv_domain, param)` | [`periodic`] |
 //! | `CalculateContinuities(param)`: the iso curves made and classified at their knots | [`knot_joins`]: the one-sided jets of the surface across each knot read directly, no curve made |
+//! | `FindKnotsByMaxContinuity(max, at_continuity)` | [`KnotJoins::knots_up_to`] on each direction's [`knot_joins`] |
 //!
 //! Decisions where the pin's answer is not the true one (each in its function's doc): the
 //! short-iso-line filter of [`closure`] runs whether or not the seam's join is read (the pin
@@ -28,10 +29,12 @@
 
 use std::sync::Arc;
 
+use scx_algo::geom::line::line_point_distance;
 use scx_num::cert::{Basis, Owed};
 use scx_num::consts::ZONE_DEFAULT;
+use scx_num::eft;
 use scx_num::math::{EFF_ZERO, EFF_ZERO_SQRT, PI};
-use scx_num::vector3d::{UnitVec3, Vec3};
+use scx_num::vector3d::{Point3, UnitVec3, Vec3};
 use scx_nurbs::{Approach, KnotVector};
 
 use crate::{Net, NurbsSurface, ParamAxis};
@@ -114,6 +117,13 @@ impl Join {
         parametric: Order::Two,
     };
 
+    /// The join's place on the pin's ladder of `SmContinuityType` codes: by parametric order,
+    /// then geometric (`C0 < G1 < G1G2 < C1 < C1G2 < C2`).
+    #[must_use]
+    pub const fn rank(self) -> (Order, Order) {
+        (self.parametric, self.geometric)
+    }
+
     /// The lesser of two joins, order by order.
     #[must_use]
     pub fn min(self, other: Self) -> Self {
@@ -158,7 +168,7 @@ fn angle_deg(a: Vec3, b: Vec3) -> f64 {
 }
 
 /// How the ends `a` and `b` join, `None` when their positions are apart (the pin's
-/// `evaluate_curve_continuity`, G3 left out).
+/// `evaluate_curve_continuity`, G3 in [`third_join`]).
 ///
 /// G0: the positions within `EFF_ZERO (1 + |p|max)`. A first derivative shorter than
 /// `EFF_ZERO (1 + |d1|max)` leaves the join at G0. G1: the tangents within `angle_deg`. C1:
@@ -214,6 +224,66 @@ pub fn join(a: &End, b: &End, angle: f64) -> Option<Join> {
         out.parametric = Order::Two;
     }
     Some(out)
+}
+
+/// Whether a join of curve ends also joins in the third derivative, geometrically (G3) and
+/// parametrically (C3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ThirdJoin {
+    /// The third derivatives agree as the Taylor series of one curve does across the join.
+    pub geometric: bool,
+    /// And the third derivatives themselves are within a tenth of the zone tolerance, scaled
+    /// (needs parametric [`Order::Two`]).
+    pub parametric: bool,
+}
+
+/// The third-order grades of the join `grade` of the ends `a` and `b` whose third derivatives
+/// are `third.0` and `third.1` (the G3 and C3 test of the pin's `evaluate_curve_continuity`,
+/// which [`join`] leaves out; `grade` is `join`'s answer for the same ends).
+///
+/// Only a join that is geometrically [`Order::Two`] is tested. G3 is the algebraic Taylor test:
+/// with `a1` the part of `a.d1` along `b.d1` and `a2` the part along it of `a.d2 - a1^2 b.d2`,
+/// the part of `a.d3 - a1^3 b.d3 - 3 a1 a2 b.d2` across `b.d1` must be within the largest of
+/// a tenth of the zone tolerance scaled by the first derivatives, the same by all three
+/// derivatives, and the gaps of the first two orders (each the part of its target across
+/// `b.d1`). A gap or tolerance that is not finite (an overflow) is not G3. C3 is G3 with
+/// parametric `Two` and the third derivatives within a tenth of the zone tolerance, scaled.
+#[must_use]
+pub fn third_join(a: &End, b: &End, third: (Vec3, Vec3), grade: Join) -> ThirdJoin {
+    let none = ThirdJoin {
+        geometric: false,
+        parametric: false,
+    };
+    if grade.geometric != Order::Two {
+        return none;
+    }
+    let (t1, t2) = third;
+    let param_zero = ZONE_DEFAULT / 10.0;
+    let d1_max = max_abs(a.d1).max(max_abs(b.d1));
+    let d2_max = max_abs(a.d2).max(max_abs(b.d2));
+    let d3_max = max_abs(t1).max(max_abs(t2));
+    let across =
+        |target: Vec3| line_point_distance(Point3::new(0.0, 0.0, 0.0), b.d1, target.to_point());
+    let mut tol = param_zero * (1.0 + d1_max);
+    let Some((g1_gap, a1)) = across(a.d1) else {
+        return none;
+    };
+    tol = tol.max(g1_gap);
+    let Some((g2_gap, a2)) = across(a.d2 - b.d2 * (a1 * a1)) else {
+        return none;
+    };
+    tol = tol.max(g2_gap);
+    tol = tol.max(param_zero * (1.0 + d1_max.max(d2_max).max(d3_max)));
+    let g3_target = t1 - t2 * (a1 * a1 * a1) - b.d2 * (3.0 * a1 * a2);
+    // an overflow makes the gap not finite (`None`) or the tolerance infinite: neither passes
+    let geometric = tol.is_finite() && across(g3_target).is_some_and(|(gap, _)| gap <= tol);
+    let parametric = geometric
+        && grade.parametric == Order::Two
+        && (t1 - t2).length() < param_zero * (1.0 + d3_max);
+    ThirdJoin {
+        geometric,
+        parametric,
+    }
 }
 
 /// How far apart the two ends of an iso line may be for the surface to close.
@@ -440,6 +510,95 @@ impl NurbsSurface<3> {
         Ok(self)
     }
 
+    /// The same point set with its seam along `axis` moved to the iso line at `t`: the
+    /// surface over `[t, t + L]`, `L` the period, which is this surface on `[t, b]` and this
+    /// surface moved by one period on `[b, b + t - a]` for the domain `[a, b]` (the pin's
+    /// `surface::spline_seam::spline_seam_at`, SolidCraft #19691: a seam is the
+    /// parameterisation, not a feature of the body).
+    ///
+    /// The net is split at `t` by knot insertion to the degree's multiplicity
+    /// ([`NurbsSurface::split`]), and the two parts are joined the other way round on the old
+    /// seam: the part above `t` first, then the part below with its first row (the old
+    /// seam's, the same curve as the part above's last) left out and its knots moved by the
+    /// period. The old seam becomes an inner knot line of multiplicity the degree; the new
+    /// seam's two end rows are the one row the insertion made at `t`, which is moved by at
+    /// most an ulp of `t + L` to where the new domain's length is exact. Knot insertion is
+    /// convex combinations of the control points, so the moved surface is this one to their
+    /// rounding, and it is closed across its new ends ([`NurbsSurface::with_period`]).
+    ///
+    /// Only a smooth seam moves: closed across `axis` (its period, or
+    /// [`NurbsSurface::with_period`]'s proof) and the partial along `axis` one side of the
+    /// seam the other's times one positive factor at every parameter across
+    /// ([`NurbsSurface::smooth_at_cut`]). A crease there is part of the shape.
+    ///
+    /// # Errors
+    ///
+    /// [`NurbsSurfaceError::NotClosed`](crate::NurbsSurfaceError::NotClosed) for a surface not
+    /// closed across `axis`; [`NurbsSurfaceError::SeamCrease`](crate::NurbsSurfaceError::SeamCrease)
+    /// for one closed with a crease there, and `NotClosed` where no `t` an ulp away gives the
+    /// new domain an exact length; [`NurbsSurfaceError::Edit`](crate::NurbsSurfaceError::Edit)
+    /// for a `t` not strictly inside the domain (the split's).
+    pub fn seam_moved(&self, axis: ParamAxis, t: f64) -> crate::Result<Self> {
+        if axis == ParamAxis::V {
+            // The swapped surface's u is this one's v: its refusals name v.
+            return match self.swapped().seam_moved(ParamAxis::U, t) {
+                Ok(s) => Ok(s.swapped()),
+                Err(crate::NurbsSurfaceError::NotClosed { .. }) => {
+                    Err(crate::NurbsSurfaceError::NotClosed { axis })
+                }
+                Err(crate::NurbsSurfaceError::SeamCrease { .. }) => {
+                    Err(crate::NurbsSurfaceError::SeamCrease { axis })
+                }
+                Err(crate::NurbsSurfaceError::Edit { cause, .. }) => {
+                    Err(crate::NurbsSurfaceError::Edit { axis, cause })
+                }
+                Err(e) => Err(e),
+            };
+        }
+        let closed = match self.period(axis) {
+            Some(_) => self.clone(),
+            None => self.clone().with_period(axis)?,
+        };
+        let period = closed
+            .period(axis)
+            .ok_or(crate::NurbsSurfaceError::NotClosed { axis })?;
+        if !closed.smooth_at_cut(axis) {
+            return Err(crate::NurbsSurfaceError::SeamCrease { axis });
+        }
+        // The new domain `[t, t + L]` must have an exact length for the period's proof: `t`
+        // is taken where `t + L` is exact, `fl(fl(t + L) - L)`, an ulp of `t + L` from it at
+        // most (the seam lies there, the point set is the same).
+        let end = t + period;
+        let t = end - period;
+        if !(eft::two_sum(t, period).1 == 0.0 && eft::two_sum(end, -t) == (period, 0.0)) {
+            return Err(crate::NurbsSurfaceError::NotClosed { axis });
+        }
+        let (below, above) = closed.split(axis, t)?;
+        let kv = above.knot_vector(axis);
+        let p = kv.degree();
+        let mut knots = kv.knots().to_vec();
+        knots.pop();
+        knots.extend(
+            below
+                .knot_vector(axis)
+                .knots()
+                .iter()
+                .skip(p + 1)
+                .map(|&k| k + period),
+        );
+        let u = KnotVector::new(p, knots)
+            .map_err(|cause| crate::NurbsSurfaceError::Edit { axis, cause })?;
+        let points = joined(above.points(), below.points())?;
+        let weights = match (above.weights(), below.weights()) {
+            (Some(a), Some(b)) => Some(joined(a, b)?),
+            _ => None,
+        };
+        let v = self.knot_vector(ParamAxis::V).clone();
+        let moved =
+            Self::new(u, v, points, weights)?.with_periods_of([None, self.period(ParamAxis::V)]);
+        moved.with_period(axis)
+    }
+
     /// The surface with its period in each direction [`NurbsSurface::with_period`] proves
     /// one in, and in no other: a surface closed in neither is returned as it was.
     #[must_use]
@@ -614,51 +773,135 @@ impl NurbsSurface<3> {
         }
     }
 
-    /// Whether the partial along `axis` at the domain's end is that at its start, up to one
-    /// positive factor and an angle of [`SMOOTH_CUT`], at every parameter of the cut: shown from
-    /// the control points, for a net whose end rows are one curve.
+    /// The parameters of `axis` at which the surface, taken as one sheet, is cut into faces:
+    /// the interior knots of full multiplicity where the two sides make a crease or are two
+    /// shapes (a line and the arc tangent to it).
     ///
-    /// With `P`, `w` the first row and `Q`, `x` the second, the partial at the start is `(p /
-    /// span) sum B_j x_j (Q_j - C) / w(v)`, `C` the point. Its sum is `sum B_j (E_j + m_j w_j
-    /// (P_j - C))` with the legs `E_j = x_j (Q_j - P_j)` and `m_j = x_j / w_j`, and the `m`
-    /// part is zero where `m` is one number for all `j`. So the two partials are in proportion
-    /// where every end leg is `k` times its start leg to [`SMOOTH_CUT`] of its length, and the
-    /// end's `m` less `k` times the start's is one number to rounding. A column with no leg at
-    /// either end (a pole of the net) asks nothing.
-    fn smooth_at_cut(&self, axis: ParamAxis) -> bool {
-        let Some([start, end]) = self.cut_legs(axis) else {
-            return false;
-        };
-        let scale = rounding_scale(self);
-        let longest = start
-            .iter()
-            .zip(&end)
-            .max_by(|a, b| a.0.0.length_squared().total_cmp(&b.0.0.length_squared()));
-        let Some((&(a, _), &(b, _))) = longest else {
-            return false;
-        };
-        let k = a.dot(b) / a.length_squared();
-        if !(k.is_finite() && k > 0.0) {
-            return false;
+    /// - A crease: the partials along `axis` from the two sides are not shown to run one way
+    ///   (to 1e-4 radians) at every parameter across. Their lengths may differ: a joint of two
+    ///   collinear lines is no cut, whatever their lengths.
+    /// - Two shapes: neither the partial nor the curvature runs on, as [`knot_joins`] reads
+    ///   them. That is read at samples and only ever adds a cut to a smooth joint.
+    ///
+    /// The pin's `find_knots_by_max_continuity` at `G1`, which reads both at samples and so
+    /// misses a crease that is none at any of them.
+    #[must_use]
+    pub fn cuts(&self, axis: ParamAxis) -> Vec<f64> {
+        let kv = self.knot_vector(axis);
+        let (a, b) = kv.ends();
+        let full: Vec<f64> = kv
+            .breakpoints()
+            .filter(|&(t, m)| a < t && t < b && m >= kv.degree())
+            .map(|(t, _)| t)
+            .collect();
+        if full.is_empty() {
+            return full;
         }
-        let m0 = start.first().zip(end.first()).map(|(a, b)| b.1 - k * a.1);
-        start.iter().zip(&end).all(|(&(a, m), &(b, n))| {
-            let apart = (b - a * k).length();
-            let turned = apart <= SMOOTH_CUT * (k * a.length()).min(b.length());
-            let turn = m0.map_or(f64::NAN, |m0| ((n - k * m) - m0).abs());
-            (turned || apart <= scale * (1.0 + k))
-                && turn <= 1000.0 * EFF_ZERO * (n.abs() + k * m.abs())
+        let joins = knot_joins(self, axis).at;
+        let one_shape = |t: f64| {
+            let join = joins.iter().find(|&&(k, _)| k == t).and_then(|&(_, j)| j);
+            join.is_none_or(|j| j.geometric == Order::Two || j.parametric >= Order::One)
+        };
+        full.into_iter()
+            .filter(|&t| !(self.runs_on(axis, t) && one_shape(t)))
+            .collect()
+    }
+
+    /// Whether the partials along `axis` on the two sides of the interior knot `t` of
+    /// multiplicity `degree` are shown to run one way: they are in proportion
+    /// ([`NurbsSurface::leg_factor`]), or every leg of both sides runs along one line.
+    fn runs_on(&self, axis: ParamAxis, t: f64) -> bool {
+        let legs = || {
+            let row = self.knot_vector(axis).span(t, Approach::Below).ok()?;
+            let after = self.legs(axis, row, row + 1)?;
+            Some((after, self.legs(axis, row, row.checked_sub(1)?)?))
+        };
+        legs().is_some_and(|(after, before)| {
+            self.leg_factor(&after, &before).is_some() || self.legs_in_line(&after, &before)
         })
     }
 
-    /// Per column of the cut across `axis`, the leg and the weight ratio
-    /// [`NurbsSurface::smooth_at_cut`] reads, at the start and at the end (its leg forwards).
-    #[allow(clippy::type_complexity)]
-    fn cut_legs(&self, axis: ParamAxis) -> Option<[Vec<(Vec3, f64)>; 2]> {
-        let (rows, cols) = (self.points().nrows(), self.points().ncols());
-        let (along, across) = match axis {
-            ParamAxis::U => (rows, cols),
-            ParamAxis::V => (cols, rows),
+    /// Whether every leg of both sides points one way to [`SMOOTH_CUT`], each side's weight
+    /// ratios one number to rounding: a partial is then a sum of its legs with factors of one
+    /// sign (the `m` part of [`NurbsSurface::leg_factor`] is zero), so it points that way too.
+    fn legs_in_line(&self, after: &[(Vec3, f64)], before: &[(Vec3, f64)]) -> bool {
+        let scale = rounding_scale(self);
+        let longest = after
+            .iter()
+            .map(|&(leg, _)| leg)
+            .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+        let Some(way) = longest.and_then(Vec3::normalized) else {
+            return false;
+        };
+        [after, before].iter().all(|side| {
+            let m0 = side.first().map_or(f64::NAN, |&(_, m)| m);
+            side.iter().all(|&(leg, m)| {
+                let length = leg.length();
+                let on = (leg - *way * length).length() <= SMOOTH_CUT * length;
+                (on || length <= scale) && (m - m0).abs() <= 1000.0 * EFF_ZERO * m0.abs()
+            })
+        })
+    }
+
+    /// Whether the partial along `axis` at the domain's end is that at its start, up to one
+    /// positive factor and an angle of [`SMOOTH_CUT`], at every parameter of the cut: shown from
+    /// the control points ([`NurbsSurface::leg_factor`]), for a net whose end rows are one
+    /// curve.
+    fn smooth_at_cut(&self, axis: ParamAxis) -> bool {
+        let last = match axis {
+            ParamAxis::U => self.points().nrows() - 1,
+            ParamAxis::V => self.points().ncols() - 1,
+        };
+        let legs = self.legs(axis, 0, 1).zip(self.legs(axis, last, last - 1));
+        legs.is_some_and(|(start, end)| self.leg_factor(&start, &end).is_some())
+    }
+
+    /// The one positive factor by which the partial before a row of the net is the partial
+    /// after it times the ratio of the knot spans, up to an angle of [`SMOOTH_CUT`] at every
+    /// parameter across; `None` where the control points do not show one. `after` and `before`
+    /// are the row's [`NurbsSurface::legs`] on its two sides.
+    ///
+    /// With `P`, `w` the row and `Q`, `x` the next one, the partial after it is `(p / span) sum
+    /// B_j x_j (Q_j - C) / w(v)`, `C` the point. Its sum is `sum B_j (E_j + m_j w_j (P_j - C))`
+    /// with the legs `E_j = x_j (Q_j - P_j)` and `m_j = x_j / w_j`, and the `m` part is zero
+    /// where `m` is one number for all `j`. So the two partials are in proportion where every
+    /// leg before is `k` times its leg after to [`SMOOTH_CUT`] of its length, and the `m`
+    /// before less `k` times the one after is one number to rounding. A column with no leg on
+    /// either side (a pole of the net) asks nothing.
+    fn leg_factor(&self, after: &[(Vec3, f64)], before: &[(Vec3, f64)]) -> Option<f64> {
+        let scale = rounding_scale(self);
+        let longest = after
+            .iter()
+            .zip(before)
+            .max_by(|a, b| a.0.0.length_squared().total_cmp(&b.0.0.length_squared()));
+        let (&(a, _), &(b, _)) = longest?;
+        let k = a.dot(b) / a.length_squared();
+        if !(k.is_finite() && k > 0.0) {
+            return None;
+        }
+        let m0 = after
+            .first()
+            .zip(before.first())
+            .map(|(a, b)| b.1 - k * a.1);
+        after
+            .iter()
+            .zip(before)
+            .all(|(&(a, m), &(b, n))| {
+                let apart = (b - a * k).length();
+                let turned = apart <= SMOOTH_CUT * (k * a.length()).min(b.length());
+                let turn = m0.map_or(f64::NAN, |m0| ((n - k * m) - m0).abs());
+                (turned || apart <= scale * (1.0 + k))
+                    && turn <= 1000.0 * EFF_ZERO * (n.abs() + k * m.abs())
+            })
+            .then_some(k)
+    }
+
+    /// Per column of the net's row `row` across `axis`, the leg and the weight ratio
+    /// [`NurbsSurface::leg_factor`] reads towards the neighbouring row `next`, both forwards.
+    fn legs(&self, axis: ParamAxis, row: usize, next: usize) -> Option<Vec<(Vec3, f64)>> {
+        let across = match axis {
+            ParamAxis::U => self.points().ncols(),
+            ParamAxis::V => self.points().nrows(),
         };
         let at = |i: usize, j: usize| {
             let (i, j) = match axis {
@@ -671,18 +914,13 @@ impl NurbsSurface<3> {
             };
             Some((Vec3::from_array(*self.points().get(i, j)?), w))
         };
-        let legs = |row: usize, next: usize, sign: f64| {
-            (0..across)
-                .map(|j| {
-                    let ((p, w), (q, x)) = (at(row, j)?, at(next, j)?);
-                    Some(((q - p) * (sign * x), sign * x / w))
-                })
-                .collect::<Option<Vec<_>>>()
-        };
-        Some([
-            legs(0, 1, 1.0)?,
-            legs(along.checked_sub(1)?, along.checked_sub(2)?, -1.0)?,
-        ])
+        let sign = if next > row { 1.0 } else { -1.0 };
+        (0..across)
+            .map(|j| {
+                let ((p, w), (q, x)) = (at(row, j)?, at(next, j)?);
+                Some(((q - p) * (sign * x), sign * x / w))
+            })
+            .collect()
     }
 
     /// The domain's length along `axis` where [`NurbsSurface::with_period`]'s proof holds.
@@ -695,7 +933,7 @@ impl NurbsSurface<3> {
     fn closed_to(&self, axis: ParamAxis, scale: f64) -> Option<f64> {
         let kv = self.knot_vector(axis);
         let (a, b) = kv.ends();
-        let (l, err) = scx_num::eft::two_sum(b, -a);
+        let (l, err) = eft::two_sum(b, -a);
         if !(kv.is_clamped() && err == 0.0 && l.is_finite() && l > 0.0) {
             return None;
         }
@@ -713,6 +951,14 @@ impl NurbsSurface<3> {
         }
         ends_within(self, axis, scale).then_some(l)
     }
+}
+
+/// The rows of `a` followed by those of `b` after its first, which stands for `a`'s last.
+fn joined<P: Copy>(a: &Net<P>, b: &Net<P>) -> crate::Result<Net<P>> {
+    let cols = a.ncols();
+    let mut points: Vec<P> = a.rows().flatten().copied().collect();
+    points.extend(b.rows().skip(1).flatten().copied());
+    Net::new(points.len() / cols, cols, points)
 }
 
 /// `net` once for each of `copies` along `axis`, each copy's first row left out for the last of
@@ -835,6 +1081,26 @@ pub struct KnotJoins {
     pub basis: Basis,
 }
 
+impl KnotJoins {
+    /// The knots whose join is at most `max` on the pin's ladder ([`Join::rank`]), a knot no
+    /// iso line was read across counting as below all; with `exactly`, those whose join is
+    /// `max` (the pin's `find_knots_by_max_continuity` in one direction, `at_continuity`).
+    #[must_use]
+    pub fn knots_up_to(&self, max: Join, exactly: bool) -> Vec<f64> {
+        self.at
+            .iter()
+            .filter(|&&(_, j)| {
+                if exactly {
+                    j == Some(max)
+                } else {
+                    j.is_none_or(|j| j.rank() <= max.rank())
+                }
+            })
+            .map(|&(t, _)| t)
+            .collect()
+    }
+}
+
 /// The values of `axis`'s other direction the iso lines are read at: its breakpoints, the
 /// middle added to a single span, five fixed fractions of its domain where there are more
 /// than five.
@@ -854,17 +1120,52 @@ fn knot_samples(s: &NurbsSurface<3>, axis: ParamAxis) -> Vec<f64> {
     out
 }
 
-/// Whether the iso line of `s` along `axis` at `across` is degenerate: its control points
-/// all within `EFF_ZERO` of the first, or it cannot be made.
+/// Whether the iso line of `s` along `axis` at `across` is degenerate (the pin's
+/// `BSplineCurve::is_degenerate` at its default `SM_EFF_ZERO`, `sm_IsNCrvDegenerate`): the box
+/// of its control points no wider than `EFF_ZERO (1 + m)`, `m` the box's largest absolute
+/// coordinate, so a pole far from the origin is one at the rounding of its place (PF1069); or
+/// the line cannot be made.
 fn degenerate(s: &NurbsSurface<3>, axis: ParamAxis, across: f64) -> bool {
     s.iso(other(axis), across).map_or(true, |c| {
-        let pts = c.points();
-        let first = pts.first().copied().map(Vec3::from_array);
-        first.is_none_or(|f| {
-            pts.iter()
-                .all(|p| (Vec3::from_array(*p) - f).length_squared() <= EFF_ZERO * EFF_ZERO)
-        })
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for q in c.points() {
+            for ((l, h), &x) in lo.iter_mut().zip(hi.iter_mut()).zip(q) {
+                *l = l.min(x);
+                *h = h.max(x);
+            }
+        }
+        let m = lo.iter().chain(&hi).fold(0.0_f64, |m, x| m.max(x.abs()));
+        let tol = EFF_ZERO * (1.0 + m);
+        // (no control point: every comparison is with an infinity, and fails)
+        lo.iter().zip(&hi).all(|(l, h)| h - l <= tol)
     })
+}
+
+/// The values of `axis`'s other direction at which [`knot_joins`] reads the iso lines along
+/// `axis`, in order: the samples of the other direction (its breakpoints, the middle added to
+/// a single span, five fixed fractions of its domain where there are more than five), a
+/// degenerate line (a pole row) skipped and, while no line has been read, the one halfway back
+/// to the previous sample tried in its place (the pin's `calculate_continuities`).
+#[must_use]
+pub fn join_lines(s: &NurbsSurface<3>, axis: ParamAxis) -> Vec<f64> {
+    let samples = knot_samples(s, axis);
+    let mut out = Vec::with_capacity(samples.len());
+    let mut prev: Option<f64> = None;
+    for t in samples {
+        let mut across = t;
+        if degenerate(s, axis, across) {
+            let retry = prev.filter(|_| out.is_empty()).map(|p| 0.5 * (p + t));
+            prev = Some(t);
+            match retry {
+                Some(r) if !degenerate(s, axis, r) => across = r,
+                _ => continue,
+            }
+        } else {
+            prev = Some(t);
+        }
+        out.push(across);
+    }
+    out
 }
 
 /// The unit normal `Su x Sv` at `uv` from the side `side` in both coordinates.
@@ -880,10 +1181,9 @@ fn normal(s: &NurbsSurface<3>, uv: [f64; 2], side: Approach) -> Option<Vec3> {
 /// How smoothly `s` joins across each interior knot of `axis` (the pin's
 /// `calculate_continuities`).
 ///
-/// The iso lines along `axis` are read at the other direction's breakpoints (the middle too
-/// when it has one span; five fixed fractions, `0, 0.345, 0.5, 0.845, 1`, of its domain when
-/// it has more than five). A degenerate line (a pole row) is skipped; while no line has been
-/// read, the one halfway back to the previous sample is tried in its place. Across each
+/// The iso lines along `axis` are read at [`join_lines`] (the other direction's breakpoints,
+/// the middle too when it has one span, five fixed fractions, `0, 0.345, 0.5, 0.845, 1`, of
+/// its domain when it has more than five; a degenerate line skipped). Across each
 /// interior knot the line's two one-sided jets give its [`join`] at [`JOIN_ANGLE_DEG`]; a
 /// line kinked there (below geometric G1) whose surface normals on the two sides are within
 /// one degree is a herringbone, not a crease, and joins at geometric G1. A knot's join is the
@@ -903,22 +1203,7 @@ pub fn knot_joins(s: &NurbsSurface<3>, axis: ParamAxis) -> KnotJoins {
         .collect();
     let mut at_knots: Vec<(f64, Option<Join>)> = knots.iter().map(|&k| (k, None)).collect();
     let mut seen = vec![false; at_knots.len()];
-    let samples = knot_samples(s, axis);
-    let mut read_any = false;
-    let mut prev: Option<f64> = None;
-    for &t in &samples {
-        let mut across = t;
-        if degenerate(s, axis, across) {
-            let retry = prev.filter(|_| !read_any).map(|p| 0.5 * (p + t));
-            prev = Some(t);
-            match retry {
-                Some(r) if !degenerate(s, axis, r) => across = r,
-                _ => continue,
-            }
-        } else {
-            prev = Some(t);
-        }
-        read_any = true;
+    for across in join_lines(s, axis) {
         for ((k, slot), seen) in at_knots.iter_mut().zip(&mut seen) {
             let uv = at(axis, *k, across);
             let ends = end_along(s, axis, uv, Approach::Below).zip(end_along(

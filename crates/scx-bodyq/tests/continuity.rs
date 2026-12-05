@@ -11,6 +11,7 @@
 )]
 
 use crate::along_common;
+use crate::common::nurbs_twin;
 
 use std::f64::consts::FRAC_PI_2;
 
@@ -22,6 +23,7 @@ use scx_brep::{Brep, EdgeId};
 use scx_num::budget::{Budget, Stop};
 use scx_num::fmath;
 use scx_num::frame::Frame;
+use scx_num::interval::Ivl;
 use scx_num::units::Length;
 use scx_testkit::bodies::made::{block, cylinder};
 
@@ -248,4 +250,86 @@ fn past_the_curvature_jump_the_rates_are_proved_equal() {
     assert_eq!(c.proved, Some(Order::G4), "{c:?}");
     assert_eq!(c.limit, None);
     near(&c, Order::G2, 0.5, 1e-9);
+}
+
+/// The order past G2 is not read through a net's use: undecided at the edge's start, its
+/// drops whole.
+fn unread_past_g2(c: &Continuity) {
+    for o in [Order::G3, Order::G4] {
+        let d = c.measured[o as usize];
+        assert_eq!(d.bracket, Ivl::whole(), "{o:?}");
+    }
+}
+
+#[test]
+fn a_nurbs_face_meets_its_plane_at_its_slope_and_no_closer() {
+    // the patch rises at 45 degrees from the floor's edge: G0, and G1 refuted by pi / 4
+    let (body, e, _) = along_common::nurbs_meets_plane();
+    let c = run(&body, e);
+    assert_eq!(c.proved, Some(Order::G0), "{c:?}");
+    assert_eq!(refuted_at(&c), Order::G1);
+    near(&c, Order::G0, 0.0, 1e-9);
+    near(&c, Order::G1, 0.25 * std::f64::consts::PI, 1e-9);
+    unread_past_g2(&c);
+}
+
+#[test]
+fn a_nurbs_twin_stadium_jumps_in_curvature_by_the_inverse_radius() {
+    // every face a net: the same G1 edges and the same jump of 1/2 as the analytic stadium
+    let (body, f) = stadium();
+    let twin = nurbs_twin(&body);
+    let walls = &f.walls[0];
+    let mut seen = 0;
+    for (i, &w) in walls.iter().enumerate() {
+        for e in between(&twin, w, walls[(i + 1) % walls.len()]) {
+            let c = run(&twin, e);
+            assert_eq!(c.proved, Some(Order::G1), "{c:?}");
+            assert_eq!(refuted_at(&c), Order::G2);
+            near(&c, Order::G0, 0.0, 1e-9);
+            near(&c, Order::G1, 0.0, 1e-9);
+            near(&c, Order::G2, 0.5, 1e-9);
+            unread_past_g2(&c);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 4);
+}
+
+#[test]
+fn a_nurbs_twin_cylinder_seam_is_g2_and_unread_past_it() {
+    // one rational net on both sides of the seam: G2 proved, G3 left undecided
+    let m = cylinder(
+        &Frame::WORLD,
+        Length::from_mm(3.0),
+        Length::from_mm(7.0),
+        &doc(),
+    )
+    .unwrap();
+    let twin = nurbs_twin(&m.body);
+    let s = seams(&twin);
+    assert!(!s.is_empty());
+    for e in s {
+        let c = run(&twin, e);
+        assert_eq!(c.proved, Some(Order::G2), "{c:?}");
+        assert!(
+            matches!(
+                c.limit,
+                Some(Limit::Undecided {
+                    order: Order::G3,
+                    ..
+                })
+            ),
+            "{c:?}"
+        );
+        near(&c, Order::G2, 0.0, 1e-9);
+        unread_past_g2(&c);
+    }
+    for cap in [m.faces.bottom, m.faces.top] {
+        for e in between(&twin, m.faces.wall, cap) {
+            let c = run(&twin, e);
+            assert_eq!(c.proved, Some(Order::G0));
+            assert_eq!(refuted_at(&c), Order::G1);
+            near(&c, Order::G1, FRAC_PI_2, 1e-9);
+        }
+    }
 }

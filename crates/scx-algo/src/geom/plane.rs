@@ -74,9 +74,20 @@ pub fn intersect_three_planes(a: &Plane, b: &Plane, c: &Plane) -> Option<Point3>
     if det.is_nan() || det.abs() < EFF_ZERO {
         return None;
     }
-    let work = (a.point.to_vec().dot(v1) * v2.cross(v3))
-        + (b.point.to_vec().dot(v2) * v3.cross(v1))
-        + (c.point.to_vec().dot(v3) * v1.cross(v2));
+    cramer([(a.point, v1), (b.point, v2), (c.point, v3)], det)
+}
+
+/// The point common to three planes `n_i . (x - o_i) = 0` by Cramer's rule,
+/// `(d1 n2 × n3 + d2 n3 × n1 + d3 n1 × n2) / det` with `d_i = n_i . o_i` and `det` the
+/// caller's `n1 . (n2 × n3)`; `None` when the point is not finite. The caller decides
+/// whether the normals are independent ([`intersect_three_planes`] by `SM_EFF_ZERO`, the
+/// datum constructions by their tolerances).
+#[must_use]
+pub(crate) fn cramer(planes: [(Point3, Vec3); 3], det: f64) -> Option<Point3> {
+    let [(o1, v1), (o2, v2), (o3, v3)] = planes;
+    let work = (o1.to_vec().dot(v1) * v2.cross(v3))
+        + (o2.to_vec().dot(v2) * v3.cross(v1))
+        + (o3.to_vec().dot(v3) * v1.cross(v2));
     let point = (work / det).to_point();
     point.is_finite().then_some(point)
 }

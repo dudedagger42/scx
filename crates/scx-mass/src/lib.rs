@@ -48,6 +48,7 @@
 //!
 //! Every per-piece evaluation is charged to the budget, the stop flag checked first.
 
+mod bands;
 mod body;
 mod breaks;
 mod closed;

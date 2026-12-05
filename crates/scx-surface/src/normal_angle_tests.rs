@@ -283,3 +283,34 @@ fn a_degenerate_ask_has_no_interval() {
         "{out:?}"
     );
 }
+
+/// A sphere's pole lines have one proved normal each, along its axis; a cone's apex (steep
+/// or shallow, either sense) has none: its normals turn all round it.
+#[test]
+fn a_pole_line_has_a_proved_normal_on_a_sphere_and_none_at_a_cones_apex() {
+    let line = |s: &Surface, k: usize| {
+        let pole = s.pole_lines()[k].unwrap();
+        let u = s.domain().u.working(scx_num::domain::Clamp::Sample);
+        Extent2d::from_intervals(u, scx_num::extent1d::Extent1d::point(pole.v).unwrap())
+    };
+    for sense in [Sense::Forward, Sense::Reversed] {
+        let sphere =
+            Surface::Sphere(Sphere::new(Frame::WORLD, Length::from_mm(5.0), sense).unwrap());
+        for k in 0..2 {
+            let pole = sphere.pole_lines()[k].unwrap();
+            let (axis, half) = sphere.normal_cone_over(line(&sphere, k)).unwrap();
+            let want = pole.point.to_vec() * sense.sign();
+            let off = fmath::atan2(axis.cross(want).length(), axis.dot(want));
+            assert!(off <= half && half < 1e-9, "{off} {half}");
+        }
+        for angle in [0.2, FRAC_PI_4, 1.4] {
+            let cone = Surface::Cone(
+                crate::Cone::new(Frame::WORLD, Length::from_mm(2.0), angle, sense).unwrap(),
+            );
+            assert!(cone.pole_lines()[1].is_none());
+            assert!(cone.normal_cone_over(line(&cone, 0)).is_none());
+        }
+    }
+    let flat = Surface::Plane(Plane::new(Frame::WORLD));
+    assert_eq!(flat.pole_lines(), [None, None]);
+}

@@ -504,3 +504,108 @@ fn the_answer_is_the_same_each_time() {
     };
     assert_eq!(dump(&first), dump(&second));
 }
+
+/// Each edge of `body` (through its faces' uses, each once) with its ends.
+fn edge_ends(body: &Brep) -> Vec<(scx_brep::EdgeId, [Point3; 2])> {
+    let mut out: Vec<(scx_brep::EdgeId, [Point3; 2])> = Vec::new();
+    for f in body.faces() {
+        for u in f.uses() {
+            let e = u.edge().id();
+            if !out.iter().any(|(x, _)| *x == e) {
+                out.push((e, [u.start().point(), u.end().point()]));
+            }
+        }
+    }
+    out
+}
+
+/// The edge of `body` whose ends both pass `at`.
+fn edge_at(body: &Brep, at: impl Fn(Point3) -> bool) -> scx_brep::EdgeId {
+    let found: Vec<_> = edge_ends(body)
+        .into_iter()
+        .filter(|(_, [p, q])| at(*p) && at(*q))
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found[0].0
+}
+
+fn of(side: u32, e: scx_brep::EdgeId) -> Origin {
+    Origin::Operand(scx_brep::Operand::from_raw(side), Entity::Edge(e))
+}
+
+#[test]
+fn each_result_edge_names_the_operand_edges_it_runs_along() {
+    // Two strips side by side, overlapping over x 1..2: the union's bottom runs along both
+    // bottoms, its ends along one strip's end each; a's right end (x = 2) and b's left
+    // (x = 1) lie inside and bound nothing.
+    let doc = Document::default();
+    let a = rect(0.0, 0.0, 2.0, 1.0, &doc);
+    let b = rect(1.0, 0.0, 3.0, 1.0, &doc);
+    let r = run_with_lineage(&a, &b, &doc);
+    let (a_bottom, b_bottom) = (edge_at(&a, |p| p.y == 0.0), edge_at(&b, |p| p.y == 0.0));
+    let (a_left, a_right) = (edge_at(&a, |p| p.x == 0.0), edge_at(&a, |p| p.x == 2.0));
+    let (b_left, b_right) = (edge_at(&b, |p| p.x == 1.0), edge_at(&b, |p| p.x == 3.0));
+    let mut seen_bottom = [false; 2];
+    for (e, [p, q]) in edge_ends(&r.body) {
+        let origins = r.changes.edges.origins(e).unwrap();
+        assert!(!origins.contains(of(0, a_right)) && !origins.contains(of(1, b_left)));
+        let (lo, hi) = (p.x.min(q.x), p.x.max(q.x));
+        if p.y.abs() < 1e-12 && q.y.abs() < 1e-12 {
+            assert_eq!(origins.contains(of(0, a_bottom)), lo < 2.0, "{lo}..{hi}");
+            assert_eq!(origins.contains(of(1, b_bottom)), hi > 1.0, "{lo}..{hi}");
+            seen_bottom = [seen_bottom[0] || lo == 0.0, seen_bottom[1] || hi == 3.0];
+        } else if lo == hi && lo == 0.0 {
+            assert_eq!(origins.as_slice(), &[of(0, a_left)]);
+        } else if lo == hi && lo == 3.0 {
+            assert_eq!(origins.as_slice(), &[of(1, b_right)]);
+        }
+    }
+    assert_eq!(seen_bottom, [true, true]);
+}
+
+#[test]
+fn a_disc_cut_from_a_plate_leaves_an_arc_of_the_disc() {
+    // The corner disc's arc bounds the cut; the plate's top keeps x 0..6 of its edge.
+    let doc = Document::default();
+    let a = rect(0.0, 0.0, 10.0, 10.0, &doc);
+    let b = disc(10.0, 10.0, 4.0, &doc);
+    let settings = Settings::new();
+    let mut scratch = Scratch::new();
+    let stop = Stop::new();
+    let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+    let r = planar(&a, &b, BooleanOp::Subtract, &mut cx).unwrap();
+    let circle = b.faces().next().unwrap().uses().next().unwrap().edge().id();
+    let top = edge_at(&a, |p| p.y == 10.0);
+    let mut arcs = 0;
+    for (e, [p, q]) in edge_ends(&r.body) {
+        let origins = r.changes.edges.origins(e).unwrap();
+        let on_circle = [p, q].iter().all(|x| {
+            let (dx, dy) = (x.x - 10.0, x.y - 10.0);
+            (dx * dx + dy * dy - 16.0).abs() < 1e-8
+        });
+        let straight = r.body.edges().find(|x| x.id() == e).is_some_and(|x| {
+            matches!(
+                x.shape(),
+                scx_brep::EdgeShape::Curve {
+                    curve: scx_curve::Curve::Line(_),
+                    ..
+                }
+            )
+        });
+        if on_circle && !straight {
+            arcs += 1;
+            assert_eq!(origins.as_slice(), &[of(1, circle)]);
+        } else if p.y == 10.0 && q.y == 10.0 {
+            assert_eq!(origins.as_slice(), &[of(0, top)]);
+            assert!(((p.x - q.x).abs() - 6.0).abs() < 1e-9);
+        } else {
+            assert!(
+                origins
+                    .iter()
+                    .all(|o| matches!(o, Origin::Operand(op, _) if op.raw() == 0))
+            );
+            assert_eq!(origins.as_slice().len(), 1);
+        }
+    }
+    assert_eq!(arcs, 1);
+}

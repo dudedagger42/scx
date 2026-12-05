@@ -17,13 +17,16 @@ use core::f64::consts::TAU;
 use std::sync::Arc;
 
 use scx_num::budget::{Budget, Stop};
+use scx_num::cert::Owed;
 use scx_num::extent2d::Extent2d;
 use scx_num::frame::{Frame, Sense};
 use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_ssi::SsiError;
-use scx_ssi::general::{CriticalKind, Loops, Plan, Seed, Site, Survey, intersect};
+use scx_ssi::general::{
+    CriticalKind, Loops, Plan, Seed, Site, Survey, intersect, intersect_sampled,
+};
 use scx_surface::{Cylinder, Plane, Sphere, Surface};
 use scx_testkit::ssi_truth::{self as truth, Truth};
 
@@ -459,9 +462,10 @@ fn a_contact_of_order_two_along_a_line_is_a_valley_refused_as_untraced() {
 }
 
 #[test]
-fn a_contact_of_order_four_along_a_line_is_a_flat_valley_refused_as_singular() {
+fn a_contact_of_order_four_along_a_line_is_refused_certified_and_traced_sampled() {
     // z = (x - 1/2)^4 on the plane z = 0: they touch along x = 1/2, z = 0, where the
-    // relative form vanishes (the Bernstein coefficients of (x - 1/2)^4 are +-1/16).
+    // relative form vanishes (the Bernstein coefficients of (x - 1/2)^4 are +-1/16). The pin
+    // answers two touches, at the line's ends on the strip's sides (bug:flat-contact-misread).
     let h = 1.0 / 16.0;
     let quartic = bezier_strip(&[0.0, 1.0, 2.0, 3.0, 4.0].map(|i: f64| {
         let z = if i % 2.0 == 0.0 { h } else { -h };
@@ -488,4 +492,167 @@ fn a_contact_of_order_four_along_a_line_is_a_flat_valley_refused_as_singular() {
     // On the line of contact: where the gap is within the coincidence, |x - 1/2| is at most
     // its fourth root.
     assert!((p.x - 0.5).abs() <= 1e-2 && p.z.abs() <= 1e-9, "{p:?}");
+    // Sampled, the tangent pass traces the line from side to side (row PF1072): its probe's
+    // circle is chosen past the band where the surfaces are within the coincidence.
+    let mut ends: Vec<[u64; 3]> = Vec::new();
+    for (a, b) in [(&quartic, &plane), (&plane, &quartic)] {
+        let (got, owed) = intersect_sampled(
+            &a.0,
+            &a.1,
+            &b.0,
+            &b.1,
+            acc(),
+            res(),
+            mm(5e-6),
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+        .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(owed, Some(Owed::TangentTrace));
+        assert!(got.touches.is_empty(), "{got:?}");
+        let [br] = got.branches.as_slice() else {
+            panic!("{got:?}");
+        };
+        let d = br.curve.domain();
+        let mut ys = Vec::new();
+        for i in 0..=16 {
+            let t = d.min() + (d.max() - d.min()) * f64::from(i) / 16.0;
+            let q = br.curve.point(t, scx_nurbs::Approach::Above).unwrap();
+            assert!((q[0] - 0.5).abs() <= 1e-2 && q[2].abs() <= 1e-9, "{q:?}");
+            ys.push(q[1]);
+        }
+        let (lo, hi) = ys
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), &y| {
+                (l.min(y), h.max(y))
+            });
+        assert!(lo <= 1e-6 && hi >= 1.0 - 1e-6, "{ys:?}");
+        ends.push([lo.to_bits(), hi.to_bits(), d.max().to_bits()]);
+    }
+    assert_eq!(ends[0], ends[1]);
+}
+
+#[test]
+fn an_isolated_contact_of_order_four_is_a_touch() {
+    // z = (x - 1/2)^4 + (y - 1/2)^4 on the plane z = 0: they touch at (1/2, 1/2, 0) alone,
+    // where the relative form vanishes (a flat valley). The box of a touch's reach around it
+    // is shallow and holds every critical point, so it is the touch (row PF1072). The pin
+    // reads such a point as a touch when it meets one, but its search does not meet this one
+    // and it answers nothing (bug:flat-contact-misread).
+    let c = |i: usize| {
+        if i.is_multiple_of(2) {
+            1.0 / 16.0
+        } else {
+            -1.0 / 16.0
+        }
+    };
+    let knots = || {
+        scx_nurbs::KnotVector::new(4, vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+            .unwrap()
+    };
+    let points: Vec<[f64; 3]> = (0..5)
+        .flat_map(|i| (0..5).map(move |j| [i as f64 / 4.0, j as f64 / 4.0, c(i) + c(j)]))
+        .collect();
+    let net = scx_nurbs_surface::Net::new(5, 5, points).unwrap();
+    let n = scx_nurbs_surface::NurbsSurface::new(knots(), knots(), net, None).unwrap();
+    let bump = (Surface::Nurbs(Arc::new(n.clone())), n.domain());
+    let plane = bezier_strip(&[
+        [[-0.5, -0.5, 0.0], [-0.5, 1.5, 0.0]],
+        [[1.5, -0.5, 0.0], [1.5, 1.5, 0.0]],
+    ]);
+    let run = |(a, ae): &(Surface, Extent2d), (b, be): &(Surface, Extent2d)| {
+        intersect(
+            a,
+            ae,
+            b,
+            be,
+            acc(),
+            res(),
+            scx_num::units::coincident(res(), acc()[0], acc()[1]),
+            &mut Budget::new(200_000),
+            &Stop::new(),
+        )
+        .unwrap()
+    };
+    let (t, swapped) = (run(&bump, &plane), run(&plane, &bump));
+    assert!(t.branches.is_empty() && t.nodes.is_empty(), "{t:?}");
+    assert_eq!(t.touches.len(), 1, "{t:?}");
+    assert_eq!(swapped.touches.len(), 1, "{swapped:?}");
+    let (p, q) = (t.touches[0].point, swapped.touches[0].point);
+    assert_eq!(arr(p).map(f64::to_bits), arr(q).map(f64::to_bits));
+    // Where the gap is within the coincidence, each of |x - 1/2| and |y - 1/2| is at most
+    // its fourth root.
+    assert!(
+        (p.x - 0.5).abs() <= 1e-2 && (p.y - 0.5).abs() <= 1e-2 && p.z.abs() <= 1e-9,
+        "{p:?}"
+    );
+    for (k, s) in [&bump, &plane].iter().enumerate() {
+        let on = s.0.point(t.touches[0].uv[k]);
+        assert!((on - p).length() <= 1e-9, "uv {k}: {on:?}");
+    }
+}
+
+/// Two walls that leave the same straight side smoothly, `gap` apart across it, in a frame no
+/// axis of which is a coordinate's: a flat one in `x <= -gap`, `z = 0`, and one whose section is the
+/// parabola from the origin along `x` with the control points (0, 0), (2, 0), (2, 2), both over `y`
+/// from 0 to 8. The second lies in `x >= 0`, so they are `gap` apart exactly, all along the side.
+/// The second starts at the height `shift` beside the first, so no side or middle of one is
+/// level with the other's.
+fn beside(gap: f64, shift: f64) -> [(Surface, Extent2d); 2] {
+    let x = Vec3::new(0.48, 0.6, 0.64);
+    let y = Vec3::new(0.8, -0.6, 0.0) - x * x.dot(Vec3::new(0.8, -0.6, 0.0));
+    let y = *y.normalized().unwrap();
+    let z = x.cross(y);
+    let at = |a: f64, b: f64, c: f64| {
+        let p = x * a + y * b + z * c;
+        [p.x, p.y, p.z]
+    };
+    let row = |a: f64, c: f64, y0: f64| [at(a, y0, c), at(a, y0 + 8.0, c)];
+    [
+        bezier_strip(&[
+            row(-3.0, 0.0, 0.0),
+            row(-1.0, 0.0, 0.0),
+            row(-gap, 0.0, 0.0),
+        ]),
+        bezier_strip(&[
+            row(0.0, 0.0, shift),
+            row(2.0, 0.0, shift),
+            row(2.0, 2.0, shift),
+        ]),
+    ]
+}
+
+/// The plans of the pair and the work they took, or the refusal.
+fn planned(
+    [(a, ae), (b, be)]: &[(Surface, Extent2d); 2],
+    budget: u64,
+) -> Result<(usize, u64), SsiError> {
+    let (mut budget, stop) = (Budget::new(budget), Stop::new());
+    let survey = Survey::new(a, ae, b, be, acc(), res(), &mut budget, &stop)?;
+    let plans = survey.plans(&mut budget, &stop)?;
+    Ok((plans.len(), budget.used()))
+}
+
+/// Walls that leave a straight side smoothly are proved apart at once where they are further
+/// apart than the coincidence by a ten-thousandth of it (1e-13 mm, some fifty roundings of their
+/// coordinates), and not where they are nearer by as much (row PF965). Main proved neither
+/// below twice the coincidence.
+#[test]
+fn walls_beside_a_straight_side_are_apart_by_more_than_the_coincidence() {
+    let tol = scx_num::units::coincident(res(), acc()[0], acc()[1]).mm();
+    for shift in [0.0, 0.3, 5.0] {
+        let far = beside(tol * (1.0 + 1e-4), shift);
+        let [a, b] = far.clone();
+        for pair in [far, [b, a]] {
+            let (plans, used) = planned(&pair, 2_000).unwrap();
+            assert_eq!(plans, 0, "{shift}");
+            assert!(used < 100, "{shift}: {used}");
+        }
+        let near = beside(tol * (1.0 - 1e-4), shift);
+        let [a, b] = near.clone();
+        for pair in [near, [b, a]] {
+            let got = planned(&pair, 2_000);
+            assert!(!matches!(got, Ok((0, _))), "{shift}: {got:?}");
+        }
+    }
 }

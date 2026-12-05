@@ -389,6 +389,38 @@ impl<'a> Memo<'a> {
         let du = c.get(1).map_or(Ivl::whole(), |x| x[0]);
         (u, v, du.lo == 0.0 && du.hi == 0.0)
     }
+
+    /// `u` and `v`, a piece's ranges over `[t0, t1]`, each cut to its values at the ends
+    /// where its derivative over the cell keeps one sign (the mean value theorem): a box
+    /// evaluation's wrapping can otherwise push the range across a knot line the piece
+    /// never reaches (the pin's `tighten_monotone`).
+    fn tightened(&mut self, p: &Piece<'a>, (t0, t1): (f64, f64), u: Ivl, v: Ivl) -> (Ivl, Ivl) {
+        if t0 >= t1 {
+            return (u, v);
+        }
+        let d = self
+            .coeffs(p, Ivl::new(t0, t1), 1)
+            .get(1)
+            .copied()
+            .unwrap_or([Ivl::whole(); 2]);
+        let mono = |x: Ivl| x.lo >= 0.0 || x.hi <= 0.0;
+        let (mono_u, mono_v) = (mono(d[0]), mono(d[1]));
+        if !mono_u && !mono_v {
+            return (u, v);
+        }
+        let mut at = |t: f64| self.coeffs(p, Ivl::from(t), 0).first().copied();
+        let (Some(a), Some(b)) = (at(t0), at(t1)) else {
+            return (u, v);
+        };
+        let clamp = |cur: Ivl, h: Ivl| {
+            let (lo, hi) = (cur.lo.max(h.lo), cur.hi.min(h.hi));
+            if lo <= hi { Ivl::new(lo, hi) } else { cur }
+        };
+        (
+            if mono_u { clamp(u, a[0].hull(b[0])) } else { u },
+            if mono_v { clamp(v, a[1].hull(b[1])) } else { v },
+        )
+    }
 }
 
 /// A trim's knots, each with how smooth the trim is across it (see [`curve_joins`]), kept
@@ -647,6 +679,33 @@ fn eval<const L: usize>(
     })
 }
 
+/// The spans of a column from `base` to a piece whose `v` ranges over `v`: the lines
+/// between them, from the base toward it, in `(base, v.lo]` above it, `[v.hi, base)` below;
+/// a piece straddling a line has its last span straddle it too, enclosed by its range until
+/// split clear. A piece held exactly at `level` on a line adds no span from that line to
+/// itself: the span is empty, its integrand zero (the pin's `constant_v_at`).
+fn column_spans(s: &Surface, base: f64, v: Ivl, level: Option<f64>) -> Vec<(End, End)> {
+    let ends: Vec<f64> = if v.lo >= base {
+        rough(s, Dir::V, base, f64::next_up(v.lo))
+    } else if v.hi <= base {
+        let mut b = rough(s, Dir::V, f64::next_down(v.hi), base);
+        b.reverse();
+        b
+    } else {
+        Vec::new()
+    };
+    let mut out = Vec::with_capacity(ends.len() + 1);
+    let mut a = End::Const(base);
+    for b in ends.into_iter().map(End::Const).chain([End::Curve]) {
+        let empty = matches!((a, b, level), (End::Const(x), End::Curve, Some(l)) if x == l);
+        if !empty {
+            out.push((a, b));
+        }
+        a = b;
+    }
+    out
+}
+
 /// The lines across which `s` may not be smooth, strictly inside `(lo, hi)`: an analytic
 /// kind's arc joins (its uv is the rational quarter arcs', C1 at a join: each arc's formula
 /// continued past its end is the circle at other angles) and a NURBS surface's inner knots.
@@ -689,32 +748,67 @@ fn torn(s: &Surface, dir: Dir, x: Ivl) -> bool {
     })
 }
 
-/// The near point of every patch a box `[u] x [v]` meets; `None` when it meets more than
-/// [`MAX_PATCHES`] or is not finite.
-fn patches(s: &Surface, u: Ivl, v: Ivl) -> Option<Vec<Point2>> {
+/// Every patch a box `[u] x [v]` meets, as its part of the box: `[u] x [v]` cut at the lines
+/// across which `s` may not be smooth ([`rough`]). `None` when it meets more than
+/// [`MAX_PATCHES`] or is not finite. Each part is read by its own patch's formula alone
+/// ([`Patch::clip`]), as the pin's `partials_over` reads each piece over its own span:
+/// a patch's formula continued over the rest of the box can be unbounded there (a span a
+/// rounding wide, from a quarter arc's parametrisation, has coefficients of its inverse
+/// width's powers).
+fn patches(s: &Surface, u: Ivl, v: Ivl) -> Option<Vec<Patch>> {
     if !(u.is_finite() && v.is_finite()) {
         return None;
     }
-    let mids = |dir, x: Ivl| {
+    let parts = |dir, x: Ivl| {
         let mut ends = vec![x.lo];
         ends.extend(rough(s, dir, x.lo, x.hi));
         ends.push(x.hi);
         ends.windows(2)
             .filter_map(|w| match *w {
-                [a, b] => Some(a + (b - a) / 2.0),
+                [a, b] => Some(Ivl::new(a, b)),
                 _ => None,
             })
-            .collect::<Vec<f64>>()
+            .collect::<Vec<Ivl>>()
     };
-    let (us, vs) = (mids(Dir::U, u), mids(Dir::V, v));
+    let (us, vs) = (parts(Dir::U, u), parts(Dir::V, v));
     if us.len() * vs.len() > MAX_PATCHES {
         return None;
     }
     Some(
         us.iter()
-            .flat_map(|&a| vs.iter().map(move |&b| Point2::new(a, b)))
+            .flat_map(|&a| vs.iter().map(move |&b| Patch { u: a, v: b }))
             .collect(),
     )
+}
+
+/// A patch's part of a box ([`patches`]).
+#[derive(Clone, Copy)]
+struct Patch {
+    u: Ivl,
+    v: Ivl,
+}
+
+impl Patch {
+    /// The point its formula is taken about: the middle.
+    fn near(&self) -> Point2 {
+        Point2::new(
+            self.u.lo + (self.u.hi - self.u.lo) / 2.0,
+            self.v.lo + (self.v.hi - self.v.lo) / 2.0,
+        )
+    }
+
+    /// The series `u` and `v` with their constant terms (their ranges over the box) met with
+    /// the part: the box's points on this patch. `None` when either misses it (no point of
+    /// the box lies on it).
+    fn clip<const L: usize>(&self, u: &Ser<L>, v: &Ser<L>) -> Option<(Ser<L>, Ser<L>)> {
+        let meets = |x: Ivl, p: Ivl| x.lo.max(p.lo) <= x.hi.min(p.hi);
+        (meets(u.at(0, 0), self.u) && meets(v.at(0, 0), self.v)).then(|| {
+            (
+                u.clip_constant(self.u.lo, self.u.hi),
+                v.clip_constant(self.v.lo, self.v.hi),
+            )
+        })
+    }
 }
 
 /// Whether a line across which `s` may not be smooth lies strictly inside `x`.
@@ -991,8 +1085,12 @@ fn join_length(face: Face<'_>, e: Point2, d: Vec2) -> Result<Ivl, MassError> {
         return Ok(Ivl::whole());
     };
     let (mut su, mut sv) = (Ivl::from(0.0), Ivl::from(0.0));
+    let (us, vs) = (Ser::<SMALL>::var_t(u, 1), Ser::var_s(v, 1));
     for n in near {
-        let p = eval(face, &Ser::<SMALL>::var_t(u, 1), &Ser::var_s(v, 1), n)?;
+        let Some((us, vs)) = n.clip(&us, &vs) else {
+            continue;
+        };
+        let p = eval(face, &us, &vs, n.near())?;
         su = su.hull(norm(p.map(|c| c.at(1, 0))));
         sv = sv.hull(norm(p.map(|c| c.at(0, 1))));
     }
@@ -1138,20 +1236,7 @@ impl<'a> Engine<'a, '_> {
         if flat {
             return Ok(());
         }
-        // The lines between the base and the piece, from the base toward it: in
-        // `(base, v.lo]` above it, `[v.hi, base)` below; a piece straddling a line has its
-        // last span straddle it too, enclosed by its range until split clear.
-        let ends: Vec<f64> = if v.lo >= base {
-            rough(s, Dir::V, base, f64::next_up(v.lo))
-        } else if v.hi <= base {
-            let mut b = rough(s, Dir::V, f64::next_down(v.hi), base);
-            b.reverse();
-            b
-        } else {
-            Vec::new()
-        };
-        let mut a = End::Const(base);
-        for b in ends.into_iter().map(End::Const).chain([End::Curve]) {
+        for (a, b) in column_spans(s, base, v, p.level(1)) {
             self.add(
                 Kind::Span {
                     face,
@@ -1166,7 +1251,6 @@ impl<'a> Engine<'a, '_> {
                 t1,
                 depth,
             )?;
-            a = b;
         }
         Ok(())
     }
@@ -1309,7 +1393,7 @@ impl<'a> Engine<'a, '_> {
         // Between two constant ends the integrand is `g(u(t), s) u'(t)`: its integral over
         // `t` is that of `g` over `u` from `u(t0)` to `u(t1)` whatever the trim does between,
         // so a cell across joins follows the chord instead, one smooth run.
-        let (trace, cuts, u, v) =
+        let (trace, cuts, mut u, v) =
             if let (End::Const(_), End::Const(_), false) = (ends.0, ends.1, cuts.is_empty()) {
                 let at = |memo: &mut Memo<'a>, t: f64| {
                     memo.coeffs(&p, Ivl::from(t), 0)
@@ -1324,20 +1408,35 @@ impl<'a> Engine<'a, '_> {
                 let (u, v, _) = self.memo.ranges(&p, t0, t1);
                 (Trace::Trim, cuts, u, v)
             };
-        let at = |e: End| match e {
+        let surface = fc.surface();
+        let at = |v: Ivl, e: End| match e {
             End::Const(c) => Ivl::from(c),
             End::Curve => v,
         };
-        let (va, vb) = (at(ends.0), at(ends.1));
-        let vr = span_range(va, vb, s0, s1);
-        let surface = fc.surface();
-        let (on_u, on_v) = (crosses(surface, Dir::U, u), crosses(surface, Dir::V, vr));
+        let reads = |u: Ivl, v: Ivl| {
+            let (va, vb) = (at(v, ends.0), at(v, ends.1));
+            let vr = span_range(va, vb, s0, s1);
+            let on = (crosses(surface, Dir::U, u), crosses(surface, Dir::V, vr));
+            (va, vb, vr, on)
+        };
+        let (mut va, mut vb, mut vr, (mut on_u, mut on_v)) = reads(u, v);
+        // A trim cell that seems to cross a line is read again with its ranges cut by
+        // monotonicity first, as the pin does before it ranges a cell.
+        if (on_u || on_v) && matches!(trace, Trace::Trim) {
+            let (ut, vt) = self.memo.tightened(&p, (t0, t1), u, v);
+            u = ut;
+            (va, vb, vr, (on_u, on_v)) = reads(u, vt);
+        }
         if on_u || on_v {
             // Over a line where the surface may not be smooth: the integrand's range,
             // hulled over each patch the cell meets, times the cell's area.
             // Along `t` when `u` is on the line, or when `v` is and its range over the cell
             // comes more from the curve's `v` moving along `t` than from `s`: splitting `s`
-            // alone never takes a cell clear of a line the trim itself crosses.
+            // alone never takes a cell clear of a line the trim itself crosses. A cell over a
+            // `u` line goes along `s` instead where its range comes more from `s` than from
+            // `t` (below): each patch read over its own part (`Patch::clip`) is bounded, but
+            // over the whole span of `s` it can be wide (a rational surface's weight over it),
+            // and splitting `t` never narrows that.
             let dv = vb - va;
             let from_t = s0.abs().max(s1.abs()) * (dv.hi - dv.lo);
             let from_s = (s1 - s0) * dv.mag();
@@ -1354,11 +1453,39 @@ impl<'a> Engine<'a, '_> {
             let cv: Vec<Ivl> = c.iter().map(|x| x[1]).collect();
             let (ut, vt) = (Ser::<SMALL>::in_t(&cu, 1), Ser::in_t(&cv, 1));
             let vv = Self::span_v(ends, &vt, &Ser::var_s(Ivl::new(s0, s1), 1));
+            // `s` held at its middle, read only where it decides the split
+            let rational = patch::net_of(surface).is_some_and(|n| n.weights().is_some());
+            let by_s = rational && on_u && cuts.is_empty() && s0 < s1;
+            let vm = Self::span_v(ends, &vt, &Ser::var_s(Ivl::from(s0 + (s1 - s0) / 2.0), 1));
             let mut range: Option<Ivl> = None;
+            // the widest patch's range, and its range with `s` held
+            let mut widest: Option<(f64, f64)> = None;
             for q in &near {
-                let phi = eval(fc, &ut, &vv, *q)?;
+                let Some((uq, vq)) = q.clip(&ut, &vv) else {
+                    continue;
+                };
+                let phi = eval(fc, &uq, &vq, q.near())?;
                 let r = Self::integrand(&phi, z0, false).at(0, 0);
                 range = Some(range.map_or(r, |x| x.hull(r)));
+                let w = r.hi - r.lo;
+                if by_s
+                    && widest.is_none_or(|(x, _)| w > x)
+                    && let Some((uq, vq)) = q.clip(&ut, &vm)
+                {
+                    let phi = eval(fc, &uq, &vq, q.near())?;
+                    let h = Self::integrand(&phi, z0, false).at(0, 0);
+                    widest = Some((w, h.hi - h.lo));
+                }
+            }
+            // Along `s` where one patch of a rational net makes most of the width and most of
+            // its own comes from `s`; where the patches' ranges differ (a jump across the
+            // line) only `t` narrows the hull, and a polynomial patch's range over `s` is no
+            // wider than its net.
+            if let (Some(r), Some((w, h))) = (range, widest)
+                && 2.0 * w > r.hi - r.lo
+                && 2.0 * h < w
+            {
+                cell.split_t = false;
             }
             let area = (Ivl::from(t1) - Ivl::from(t0)) * (Ivl::from(s1) - Ivl::from(s0));
             let value = range.unwrap_or(Ivl::whole()) * area * Ivl::from(p.sign * w);
@@ -1595,7 +1722,7 @@ impl<'a> Engine<'a, '_> {
         let (cu, cv) = (crosses(s, Dir::U, u), crosses(s, Dir::V, v));
         let (gap, slope) = if cu || cv || coarse {
             let near = if cu || cv {
-                patches(s, u, v)
+                patches(s, u, v).map(|ps| ps.iter().map(Patch::near).collect())
             } else {
                 Some(vec![Point2::new(u.mid(), v.mid())])
             };
@@ -2940,6 +3067,51 @@ mod tests {
         assert!((cols[0].1 - (u - 1.0)).abs() < 1e-12, "{cols:?}");
     }
 
+    /// The pin's `constant_v_at_is_exact_on_the_piece_control_points`: a piece held at
+    /// `v` on a sphere's one `v` line (its arcs' join) adds no span from the line to itself; a
+    /// piece whose `v` only reaches the line, or held off it, keeps its last span.
+    #[test]
+    fn a_piece_held_on_a_v_line_adds_no_empty_span() {
+        use scx_num::frame::Frame;
+        use scx_num::units::Length;
+        use scx_num::vector3d::Vec3;
+        let f = Frame::new(
+            Point3::ORIGIN,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let s = Surface::Sphere(
+            scx_surface::Sphere::new(f, Length::from_mm(1.0), Sense::Forward).unwrap(),
+        );
+        // the sphere's one `v` line, its arcs' join
+        let lines = rough(&s, Dir::V, -10.0, 10.0);
+        let [l] = lines.as_slice() else {
+            panic!("{lines:?}")
+        };
+        let l = *l;
+        let (lo, hi) = (l - 0.5, l + 0.5);
+        let on = column_spans(&s, lo, Ivl::from(l), Some(l));
+        assert!(
+            matches!(on.as_slice(), [(End::Const(a), End::Const(b))] if *a == lo && *b == l),
+            "{on:?}"
+        );
+        assert_eq!(column_spans(&s, lo, Ivl::from(l), None).len(), 2);
+        assert_eq!(
+            column_spans(&s, lo, Ivl::new(l, l + 0.25), Some(l + 0.1)).len(),
+            2
+        );
+        assert_eq!(
+            column_spans(&s, lo, Ivl::from(l + 0.25), Some(l + 0.25)).len(),
+            2
+        );
+        let below = column_spans(&s, hi, Ivl::from(l), Some(l));
+        assert!(
+            matches!(below.as_slice(), [(End::Const(a), End::Const(b))] if *a == hi && *b == l),
+            "{below:?}"
+        );
+    }
+
     /// A kept coefficient set cut to each degree is the curve's own coefficients at that
     /// degree, bit for bit, at a point and over a box, and a second ask is served from it.
     #[test]
@@ -3224,5 +3396,47 @@ mod tests {
             assert!(p[i].lo <= want && want <= p[i].hi, "{i}: {:?}", p[i]);
             assert!(a[i].lo <= abs && abs <= a[i].hi, "{i}: {:?}", a[i]);
         }
+    }
+
+    /// PF1020: a span a rounding wide (a quarter arc's parametrisation over a box a rounding
+    /// past the quarter) has a formula of its inverse width's powers; over a cell that
+    /// crosses its knot it is read on its own part of the cell alone, which stays bounded,
+    /// where read over the whole cell it is some 1e13 wide.
+    #[test]
+    fn a_patch_is_read_over_its_own_part_of_a_cell() {
+        use scx_nurbs::KnotVector;
+        use scx_nurbs_surface::{Net, NurbsSurface};
+        let sliver = 3e-14;
+        let ku = KnotVector::new(2, vec![0.0, 0.0, 0.0, sliver, sliver, 1.0, 1.0, 1.0]).unwrap();
+        let kv = KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let xs = [0.0, 0.0, 1e-13, 0.5, 1.0];
+        let pts: Vec<[f64; 3]> = xs
+            .iter()
+            .flat_map(|&x| [[x, 0.0, 0.0], [x, 1.0, 0.0]])
+            .collect();
+        let s = Surface::Nurbs(std::sync::Arc::new(
+            NurbsSurface::new(ku, kv, Net::new(5, 2, pts).unwrap(), None).unwrap(),
+        ));
+        let (u, v) = (Ivl::new(0.0, 0.5), Ivl::new(0.25, 0.75));
+        let parts = patches(&s, u, v).unwrap();
+        assert_eq!(parts.len(), 2);
+        let (us, vs) = (Ser::<SMALL>::var_t(u, 1), Ser::var_s(v, 1));
+        let x = |p: &Patch, clip: bool| {
+            let (a, b) = if clip {
+                p.clip(&us, &vs).unwrap()
+            } else {
+                (us, vs)
+            };
+            patch::eval(&s, &a, &b, p.near()).unwrap()[0].at(0, 0)
+        };
+        let sliver_part = parts.first().unwrap();
+        assert!(x(sliver_part, false).hi > 1e12);
+        for p in &parts {
+            let got = x(p, true);
+            assert!(-1e-12 <= got.lo && got.hi <= 0.5 + 1e-12, "{got:?}");
+        }
+        // a cell whose `u` misses a part reads none of it
+        let right = Ser::<SMALL>::var_t(Ivl::new(0.25, 0.5), 1);
+        assert!(sliver_part.clip(&right, &vs).is_none());
     }
 }

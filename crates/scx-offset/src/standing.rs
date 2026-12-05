@@ -22,6 +22,12 @@
 //! drafted body must be manifold. It is in two pieces where the sides lean in so far that the
 //! top ends short of the boss, which stays where it stood (as the pin builds it). Nothing is
 //! sampled.
+//!
+//! **On a moved plane** (the pin's #22810): a boss or pad on a plane face that is moved, past
+//! the contact line of a round between it and a side, comes off the same way
+//! ([`over_moved_round`]). The plane moves with its round following, and the feature goes
+//! back with its underside moved by the plane's distance: the part as modelled with the top
+//! moved first, the feature's top where it was.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,6 +45,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_surface::{Plane, Surface};
 
 use crate::error::{BlendWhy, OffsetError, OffsetUnsupported};
+use crate::join::Join;
 use crate::shell::solid_boolean;
 
 /// The faces standing on a plane, and the plane with its normal out of the body.
@@ -220,6 +227,43 @@ pub(crate) fn over_round(
     Ok(None)
 }
 
+/// A round beside an asked plane face, tangent to it, with a face on the plane facing the
+/// other way beside it: a feature standing on the moved plane that overhangs the round past
+/// its contact line (the pin's #22810). Returned with what stands on that plane
+/// ([`standing_on`]; `None` where it cannot be told from the rest of the body) and the
+/// plane's distance. The first asked plane in order that has one.
+pub(crate) fn over_moved_round(
+    body: &Brep,
+    asks: &[(FaceId, Length)],
+    cx: &mut Cx<'_>,
+) -> Result<Option<(FaceId, Option<Standing>, Length)>, OffsetError> {
+    let asked: BTreeSet<FaceId> = asks.iter().map(|&(f, _)| f).collect();
+    for &(p, d) in asks {
+        let Some(face) = body.face(p).filter(|_| is_plane(body, p)) else {
+            continue;
+        };
+        // The rounds of the plane: the curved faces beside it across a tangent edge (a
+        // feature's curved wall meets it at an angle, and stands).
+        let mut rounds = BTreeSet::new();
+        for (edge, r) in beside(face) {
+            if !asked.contains(&r) && !is_plane(body, r) && tangent(body, edge, cx)? {
+                rounds.insert(r);
+            }
+        }
+        for &r in &rounds {
+            let Some(round) = body.face(r) else { continue };
+            let near = beside(round).into_iter().map(|(_, f)| f);
+            let Some(on) = OnPlane::of(body, p, near) else {
+                continue;
+            };
+            if !on.under.is_empty() {
+                return Ok(Some((r, standing_on(body, p, &asked, &rounds), d)));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// What stands on a plane beside a curved face beside an asked one, the first such plane whose
 /// standing faces hold `face` (`None`: any).
 pub(crate) fn holding(
@@ -296,7 +340,7 @@ fn standing_on(
     })
 }
 
-/// The refusal of a draft under what stands over the round `face`.
+/// The refusal of a draft or move under what stands over the round `face`.
 pub(crate) fn refused(face: FaceId) -> OffsetError {
     OffsetError::Unsupported(OffsetUnsupported::Blend {
         face,
@@ -318,11 +362,13 @@ fn settled<T>(r: Result<T, BooleanError>) -> Result<Option<T>, OffsetError> {
 }
 
 /// `body` with `standing` taken off, `act` done to the rest and `standing` put back where it
-/// was (module docs); `None` where it does not come off or go back whole. The errors are
-/// `act`'s.
+/// was, its underside first moved `lift` along the plane's outward normal with the plane it
+/// stands on when that plane moves (module docs); `None` where it does not come off, its
+/// underside does not move or it does not go back whole. The errors are `act`'s.
 pub(crate) fn without<K>(
     body: &Brep,
     standing: &Standing,
+    lift: Length,
     cx: &mut Cx<'_>,
     act: impl FnOnce(&Brep, &mut Cx<'_>) -> Result<Done<K>, OffsetError>,
 ) -> Result<Option<Done<K>>, OffsetError> {
@@ -341,6 +387,25 @@ pub(crate) fn without<K>(
     if !holds_only(&part.body, &part.changes, standing) {
         return Ok(None);
     }
+    let part = if lift == Length::ZERO {
+        part
+    } else {
+        // The underside faces down, so it moves by the opposite distance.
+        let under: Vec<(FaceId, Length)> = part
+            .body
+            .faces()
+            .filter(|f| on_plane_under(&part.body, f.id(), standing))
+            .map(|f| (f.id(), Length::from_mm(-lift.mm())))
+            .collect();
+        let lifted = match crate::join::offset_faces_by(&part.body, &under, Join::Extend, cx) {
+            Ok(l) => l,
+            Err(OffsetError::Stopped) => return Err(OffsetError::Stopped),
+            Err(_) => return Ok(None),
+        };
+        let changes = part.changes.then(lifted.changes, &lifted.body, |o| o);
+        let work = part.report.work.saturating_add(lifted.report.work);
+        Done::new(lifted.body, changes, Report::empty(work))
+    };
     renamed(&mut rest.changes, &owned);
     let mut work = rest.report.work.saturating_add(part.report.work);
     let moved = act(&rest.body, cx)?;
@@ -393,12 +458,16 @@ fn holds_only(part: &Brep, changes: &Changes, standing: &Standing) -> bool {
                 o.iter()
                     .any(|o| matches!(o, Origin::Face(g) if standing.faces.contains(g)))
             })
-            || outward_plane(part, f.id()).is_ok_and(|p| {
-                p.outward.dot(standing.up) < 0.0
-                    && p.outward.cross(standing.up).length() <= 1e-9
-                    && (p.point - standing.origin).dot(standing.up).abs()
-                        <= part.resolution().xsect().mm()
-            })
+            || on_plane_under(part, f.id(), standing)
+    })
+}
+
+/// Whether face `f` of `part` is a plane on the standing plane facing down into it.
+fn on_plane_under(part: &Brep, f: FaceId, standing: &Standing) -> bool {
+    outward_plane(part, f).is_ok_and(|p| {
+        p.outward.dot(standing.up) < 0.0
+            && p.outward.cross(standing.up).length() <= 1e-9
+            && (p.point - standing.origin).dot(standing.up).abs() <= part.resolution().xsect().mm()
     })
 }
 

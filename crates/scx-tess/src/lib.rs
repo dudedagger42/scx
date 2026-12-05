@@ -13,17 +13,27 @@
 //! names the rest in [`PlanStats`]; [`PreviewBudget`] bounds a preview's triangles; a mesh
 //! is moved rigidly by [`Mesh::transformed`].
 //!
+//! Display guides ([`mesh_with_guides`], the pin's guided charts): a display mesh of a body
+//! of spline rectangles whose triangle sides run along given paths, for a profile drawn on
+//! a Forms skin.
+//!
+//! Display isoparm lines ([`isoparms`], the pin's `iso`): lines of constant `u` and `v` inside
+//! each face's parameter box, cut by the display mesh's triangles in `(u, v)` and drawn on them.
+//!
 //! The planar constrained Delaunay triangulation under them is public as
 //! [`cdt::triangulate`]: points and segments in, the triangles of the region the segments
 //! bound out, with no point added (research 78 ME5, for the mesh caps of a cut).
 
 mod boundary;
+mod cap;
 pub mod cdt;
 mod curved;
 mod edge;
 mod error;
 mod face;
 mod grid;
+mod guided;
+mod iso;
 mod mesh;
 mod preview;
 mod shape;
@@ -33,11 +43,13 @@ mod tolerance;
 mod wire;
 
 pub use edge::{EdgeSamples, sample_edge};
-pub use error::{TessDefect, TessError, TessRefusal, TessUnsupported};
+pub use error::{ChartFault, GuideFault, TessDefect, TessError, TessRefusal, TessUnsupported};
 pub use face::{plan, tessellate, tessellate_faces};
+pub use guided::{DisplayGuide, DisplayGuidePoint, GuidedMesh, mesh_with_guides};
+pub use iso::{IsoLine, MAX_ISOPARMS, isoparms};
 pub use mesh::{EdgePolyline, Mesh};
 pub use preview::PreviewBudget;
 pub use spec::{MAX_MESH_MIN_ANGLE, MESH_MIN_ANGLE, SizeField, TessSpec};
-pub use stats::{PlanStats, RefusedEdge, RefusedFace, Unshaped};
+pub use stats::{AveragedPole, PlanStats, RefusedEdge, RefusedFace, Unshaped};
 pub use tolerance::{DISPLAY_ANGLE, DISPLAY_ANGLE_FLOOR, MIN_DISPLAY_ANGLE, MeshTolerance, extent};
 pub use wire::wireframe;

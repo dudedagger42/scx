@@ -17,6 +17,7 @@ use scx_num::vector3d::Point3;
 use crate::error::{StitchDefect, StitchError, StitchUnsupported, draft_defect, too_large};
 use crate::points::{Group, Item, identify};
 use crate::report::{Identified, NoItems, StitchReport, Stitched, Want};
+use crate::sliver::{slivers, without};
 
 /// Work charged per entity copied or end measured.
 const UNIT: u64 = 1;
@@ -112,6 +113,32 @@ pub(crate) fn stitched(
         }
     }
     let mut budget = cx.budget();
+    let zone = res.zone().mm();
+    // Lamina slivers out of each sheet first (the pin's `remove_laminar_slivers`): sheet 0's
+    // removal is composed into the result's changes, the others' faces are never copied.
+    let mut removed = Vec::new();
+    let mut cleaned: Vec<Option<Brep>> = Vec::with_capacity(sheets.len());
+    let mut first_changes = None;
+    for (i, s) in (0..n).zip(sheets) {
+        let operand = Operand::from_raw(i);
+        let found = slivers(s, operand, zone, &mut budget, cx.stop)?;
+        if found.is_empty() {
+            cleaned.push(None);
+            continue;
+        }
+        let (body, changes) = without(s, &found, *cx.doc)?;
+        if i == 0 {
+            first_changes = Some(changes);
+        }
+        removed.extend(found.into_iter().map(|f| (operand, f)));
+        cleaned.push(Some(body));
+    }
+    let refs: Vec<&Brep> = cleaned
+        .iter()
+        .zip(sheets)
+        .map(|(c, s)| c.as_ref().unwrap_or(s))
+        .collect();
+    let sheets: &[&Brep] = &refs;
     let Some(first) = sheets.first() else {
         let (body, changes) = Draft::new()
             .finish(cx.doc)
@@ -124,12 +151,12 @@ pub(crate) fn stitched(
                     split: Vec::new(),
                     joined: Vec::new(),
                     left: Vec::new(),
+                    removed,
                 },
             },
             BTreeMap::new(),
         ));
     };
-    let zone = res.zone().mm();
     let reach = |r: Option<&Recorded>| r.map_or(zone, |r| r.acc.length().mm().max(zone));
     let mut items = Vec::new();
     let mut start = Vec::with_capacity(sheets.len());
@@ -196,6 +223,10 @@ pub(crate) fn stitched(
             .finish(cx.doc)
             .map_err(|u| StitchError::Defect(StitchDefect::Finish(Box::new(u.cause))))?
     };
+    let changes = match first_changes {
+        Some(c) => c.then(changes, &body, |o| o),
+        None => changes,
+    };
     Ok((
         Stitched {
             done: Done::new(
@@ -208,6 +239,7 @@ pub(crate) fn stitched(
                 split: edges.split,
                 joined: edges.joined,
                 left: edges.left,
+                removed,
             },
         },
         std::mem::take(&mut b.edge_name),

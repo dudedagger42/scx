@@ -480,12 +480,13 @@ fn tess_case(wire_only: bool, r: &Recipe, sb: &Brep, pb: PinBrep) -> Option<Case
     let t = r.truth?;
     let chord = (CHORD * scx_num::fmath::cbrt(t.volume)).max(1e-4);
     let spec = scx_tess::TessSpec::new(mm(chord), sb.resolution()).ok()?;
+    let wire_spec = spec.clone();
     let full = move |b: &Brep| {
         scx_tess::tessellate(b, &spec, &mut Budget::unlimited(), &Stop::new())
             .map_or(0, |m| count(m.triangles.len()))
     };
     let wire = move |b: &Brep| {
-        scx_tess::wireframe(b, &spec, &mut Budget::unlimited(), &Stop::new())
+        scx_tess::wireframe(b, &wire_spec, &mut Budget::unlimited(), &Stop::new())
             .map_or(0, |m| count(m.positions.len()))
     };
     let pin = |b: &PinBrep| {

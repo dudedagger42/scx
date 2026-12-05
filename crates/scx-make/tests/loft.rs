@@ -163,7 +163,7 @@ fn path(a: f64, b: f64, d: [Option<f64>; 2], s: f64) -> (f64, f64) {
 fn weights(ends: [LoftEnd; 2]) -> [Option<f64>; 2] {
     ends.map(|e| match e {
         LoftEnd::Square { weight } => Some(weight),
-        LoftEnd::Free => None,
+        LoftEnd::Free | LoftEnd::Leave(_) => None,
     })
 }
 
@@ -843,4 +843,43 @@ fn a_hull_loft_refuses_a_free_form_segment() {
         }))
     );
     assert_eq!(e.name(), "loft_hull_free_form");
+}
+
+// A plane through a loft's NURBS wall cuts it along its section (the pin's
+// `create_planar_section_curves`, which takes NURBS faces too). A ruled loft of two circles
+// is the stack of circles between them, so each cut is a circle: centre x 0.1 z, radius
+// 5 - 0.2 z.
+#[test]
+fn a_plane_through_a_lofts_nurbs_wall_cuts_its_circle() {
+    let shifted = vec![Segment::circle(Point2::new(1.0, 0.0), 3.0, Sense::Forward)];
+    let m = made(
+        &[
+            Section::new(level(0.0), circle(5.0)),
+            Section::new(level(10.0), shifted),
+        ],
+        &Loft::new(),
+    );
+    assert!(matches!(
+        m.body.faces().next().unwrap().surface(),
+        Surface::Nurbs(_)
+    ));
+    let doc = Document::default();
+    let zone = doc.resolution().zone().mm();
+    for z in [2.5, 5.0, 7.5] {
+        let plane = Surface::Plane(scx_surface::Plane::new(level(z)));
+        let cut = scx_boolean::section(&m.body, &plane, &mut PlainCx::new().cx(&doc)).unwrap();
+        assert_valid(&cut.body);
+        assert_eq!(cut.body.faces().len(), 1);
+        let (c, r) = (0.1 * z, 5.0 - 0.2 * z);
+        for e in cut.body.edges() {
+            let scx_brep::EdgeShape::Curve { curve, interval } = e.shape() else {
+                panic!("a collapsed edge");
+            };
+            for k in 0..=16 {
+                let q = curve.point(interval.min() + interval.length() * f64::from(k) / 16.0);
+                let off = ((q.x - c) * (q.x - c) + q.y * q.y).sqrt() - r;
+                assert!(off.abs() <= zone && (q.z - z).abs() <= zone, "{z}: {q:?}");
+            }
+        }
+    }
 }

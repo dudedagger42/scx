@@ -347,6 +347,7 @@ fn every_field_removed_is_refused_unless_the_schema_marks_it_optional() {
         "history",
         "coarse_missing",
         "plane",
+        "law",
         "producer",
         "payload_sha256",
     ];

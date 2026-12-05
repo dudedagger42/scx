@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 scx-algo = { path = "../scx-algo" }
+scx-bodyq = { path = "../scx-bodyq" }
+scx-boolean = { path = "../scx-boolean" }
 scx-brep = { path = "../scx-brep" }
 scx-curve = { path = "../scx-curve" }
 scx-make = { path = "../scx-make" }
@@ -21,7 +23,8 @@ scx-surface = { path = "../scx-surface" }
 
 [dev-dependencies]
 scx-check = { path = "../scx-check" }
-scx-boolean = { path = "../scx-boolean" }
+# Sheets for the beads on sheet bodies: a part's faces taken away.
+scx-local = { path = "../scx-local" }
 scx-mass = { path = "../scx-mass" }
 scx-record = { path = "../scx-record" }
 

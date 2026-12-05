@@ -131,14 +131,8 @@ pub(crate) fn signed_area(segments: &[Segment]) -> (f64, f64) {
             sense,
         } = *seg
         {
-            let u = start - centre;
-            let w = end - centre;
-            let t0 = fmath::atan2(u.x * w.y - u.y * w.x, u.x * w.x + u.y * w.y);
-            let t = match sense {
-                Sense::Forward if t0 <= 0.0 => t0 + TAU,
-                Sense::Reversed if t0 >= 0.0 => t0 - TAU,
-                _ => t0,
-            };
+            let (u, w) = (start - centre, end - centre);
+            let t = arc_sweep(centre, start, end, sense);
             let r2 = 0.5 * (u.length_squared() + w.length_squared());
             let seg_area = 0.5 * r2 * t_minus_sin(t);
             term += seg_area;
@@ -156,6 +150,18 @@ pub(crate) fn signed_area(segments: &[Segment]) -> (f64, f64) {
     // Each term carries a few ulps of its parts; 16 per segment is generous.
     let bound = 16.0 * f64::EPSILON * mag;
     (sum + comp, bound)
+}
+
+/// The signed angle an arc about `centre` from `start` to `end` sweeps in its sense: in
+/// (0, 2 pi] forward, [-2 pi, 0) reversed.
+pub(crate) fn arc_sweep(centre: Point2, start: Point2, end: Point2, sense: Sense) -> f64 {
+    let (u, w) = (start - centre, end - centre);
+    let t0 = fmath::atan2(u.x * w.y - u.y * w.x, u.x * w.x + u.y * w.y);
+    match sense {
+        Sense::Forward if t0 <= 0.0 => t0 + TAU,
+        Sense::Reversed if t0 >= 0.0 => t0 - TAU,
+        _ => t0,
+    }
 }
 
 /// `t - sin t`, by its series where the difference cancels.

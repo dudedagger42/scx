@@ -43,7 +43,11 @@
 //! inside means disjoint: a connected shell that does not meet the other boundary lies
 //! wholly inside or wholly outside its material). With them touching, a vertex or a probe
 //! beside the witness inside both materials proves an overlap, and a plane that the two
-//! boundaries' certified ranges keep apart to within coincidence proves them disjoint;
+//! boundaries' certified ranges keep apart to within coincidence proves them disjoint, as
+//! does a cylinder of a cylindrical face of either body that keeps one body inside it and
+//! the other outside to within coincidence (a peg flush in its bore, the pin's #23563;
+//! `contact/cylinder.rs`). Last, where every face near the overlap is a plane with straight
+//! edges, an exact polygon proof decides either way (the pin's #22050; `contact/planar.rs`);
 //! else the interiors are [`Interiors::Undecided`].
 //!
 //! **Budgets, not caps** (74 R6). One unit per pair split, per cell or piece made, per
@@ -69,6 +73,8 @@ use crate::error::{BodyqDefect, BodyqError, BodyqRefusal};
 use crate::geom::{coincidence, edge_foot, face_foot};
 use crate::reads::outward_normal;
 
+mod cylinder;
+mod planar;
 mod profile;
 
 /// Projections each way from a cell centre in a witness search.
@@ -1284,7 +1290,19 @@ fn interiors(
     if separated(a, b, normals, tol, budget)? {
         return Ok(Interiors::Disjoint);
     }
-    Ok(Interiors::Undecided)
+    // A peg flush in its bore: the bore's cylinder keeps the peg in and the plate out.
+    for cyl in cylinder::candidates(a, b, tol) {
+        stop.check()?;
+        for (x, y) in [(a, b), (b, a)] {
+            if cylinder::inside(x, &cyl, tol, budget)?
+                && cylinder::outside(y, &cyl, tol, budget, stop)?
+            {
+                return Ok(Interiors::Disjoint);
+            }
+        }
+    }
+    // Every face near the overlap a plane with straight edges: the exact polygon proof.
+    planar::interiors(a, b, budget, stop)
 }
 
 /// Whether `p` is in `body`'s material: `Some(true)` inside a solid region, `Some(false)`

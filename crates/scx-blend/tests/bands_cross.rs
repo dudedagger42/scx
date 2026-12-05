@@ -315,6 +315,27 @@ fn the_blends_of_a_boss_foot_and_an_edge_are_refused_where_their_bands_overlap()
     crosses("a law", &b, &with_law(p), &[]);
 }
 
+/// Rounds whose bands meet on the face they share name the radius where the bands touch, in
+/// closed form: `d / 2 - 3` for two hole rims `d` apart, `(d - 3) / 2` for a boss foot `d`
+/// from an edge, to the bisection's last step and never past it (the pin's `bands_meet_at`,
+/// searched to twice the radius: `bug:bands-meet-between-stations`). The radius named
+/// builds.
+#[test]
+fn rounds_whose_bands_meet_name_the_radius_where_they_touch() {
+    for (case, (b, p), exact) in [
+        ("two holes", two_holes(9.5), 1.75),
+        ("boss by an edge", boss_by_edge(6.0), 1.5),
+    ] {
+        let of = both(p, &Ask::Round(2.0));
+        let fits = match run(&b, &of) {
+            Err(InsertError::TooLarge { fits, .. }) => fits,
+            other => panic!("{case}: {:?}", other.map(|b| vol(&b))),
+        };
+        assert!(fits <= exact && fits > exact - 1e-9, "{case}: {fits}");
+        builds(case, &b, &both(p, &Ask::Round(fits)), 1e-7);
+    }
+}
+
 /// A law `[a, m, a]` is the parabola with those Bezier points: `a + 2 (m - a) s (1 - s)`.
 /// The integral of its square over a unit edge.
 fn squared(a: f64, m: f64) -> f64 {
@@ -676,4 +697,48 @@ fn chamfers_wider_than_half_a_land_are_refused() {
     assert!(run(&b, &of(p, 1.0)).is_err(), "hole");
     let (b, p) = holed(1.0, 2.0, 0.5);
     assert!(run(&b, &of(p, 1.0)).is_err(), "hole over the end");
+}
+
+/// Chamfers on a land name the scale where their bands touch on the top face, in closed form
+/// (the pin's `planar_bands` contact): the slot's side leaning `atan(1 / 9)` meets the trench
+/// wall's band on their weighted bisector at `cos / (1 + cos)`, and the size named builds. (A
+/// land as good as parallel is refused first by the walls the chamfers break through.)
+#[test]
+fn chamfers_on_a_skewed_land_name_where_their_bands_touch() {
+    let of = |p, d: f64| both(p, &Ask::Chamfer(d));
+    let (b, p) = land(1.0, 0.0);
+    let cos = 9.0 / f64::sqrt(82.0);
+    let exact = cos / (1.0 + cos);
+    for d in [0.502, 0.9] {
+        match run(&b, &of(p, d)) {
+            Err(InsertError::TooLarge { fits, .. }) => {
+                assert!(
+                    (fits - exact).abs() <= 1e-9 * exact,
+                    "{d}: {fits}, exactly {exact}"
+                );
+                builds(&format!("{d} at the fit"), &b, &of(p, fits), 1e-8);
+            }
+            other => panic!("{d}: {:?}", other.map(|b| vol(&b))),
+        }
+    }
+}
+
+/// Equal chamfers whose bands meet on a face that is not a plane's band pair (a hole rim's
+/// band is bounded by a cylinder) name the size where the bands touch as the rounds of the
+/// same offset do (the pin's `bands_meet_at` on the chamfers' ball): two hole rims 9.5 apart
+/// at 1.75 and a boss foot 6 from an edge at 1.5, to 1e-9, and the size named builds.
+#[test]
+fn chamfers_whose_bands_meet_off_a_plane_name_where_they_touch() {
+    for (case, (b, p), exact) in [
+        ("two holes", two_holes(9.5), 1.75),
+        ("boss by an edge", boss_by_edge(6.0), 1.5),
+    ] {
+        let fits = match run(&b, &both(p, &Ask::Chamfer(2.0))) {
+            Err(InsertError::TooLarge { fits, .. }) => fits,
+            other => panic!("{case}: {:?}", other.map(|b| vol(&b))),
+        };
+        // the radius found is read back through the offset at the measured wedge: a rounding
+        assert!((fits - exact).abs() < 1e-9, "{case}: {fits}");
+        builds(case, &b, &both(p, &Ask::Chamfer(fits)), 1e-7);
+    }
 }

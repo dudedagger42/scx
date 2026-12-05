@@ -65,7 +65,7 @@ pub fn edge_length(
                 within_rounding: false,
             };
             kronrod::integrate(
-                &K7,
+                &[&K7],
                 (a, b),
                 tol,
                 &mut value,

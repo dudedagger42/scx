@@ -1,14 +1,15 @@
 // Written for solidcorex. Apache-2.0.
 //! Geometric validation properties (CAx-IF recommended practice): the volume, surface area and
 //! centroid of a part, written beside its shape so a reader can check what it built, and read
-//! back by [`validation_properties`].
+//! back by [`crate::validation::read`].
 //!
 //! A property is a `PROPERTY_DEFINITION` named `geometric validation property` on the part's
 //! `PRODUCT_DEFINITION_SHAPE`, with a `PROPERTY_DEFINITION_REPRESENTATION` to a
 //! `REPRESENTATION` of one `MEASURE_REPRESENTATION_ITEM` (`volume measure`, `surface area
-//! measure`) or one `CARTESIAN_POINT` (`centre point`). The measures are in SI base units
-//! (cubic and square metres, so no prefix is left to read): the unit says what the number is.
-//! The centroid is in the context's millimetres, like every coordinate.
+//! measure`) or one `CARTESIAN_POINT` (`centre point`). The measures are in cubic and square
+//! millimetres, each a `DERIVED_UNIT` of the context's millimetre (a `VOLUME_UNIT` or
+//! `AREA_UNIT`), as the recommended practice spells them; the centroid is in the context's
+//! millimetres, like every coordinate. [`crate::validation::read`] reads them back.
 //!
 //! The values come from [`scx_mass::mass`] at the accuracy the caller asks for, and are written
 //! only where the integrator's own estimate is within it; otherwise the part is listed in
@@ -20,12 +21,7 @@ use scx_mass::{MassError, MassSpec, RelAccuracy, mass};
 use scx_num::budget::{Budget, Stop};
 use scx_num::vector3d::Point3;
 use scx_p21::exchange::{Instance, Param, Record};
-use scx_p21::{Exchange, P21Error, Writer};
-
-/// Cubic metres per cubic millimetre.
-const M3_PER_MM3: f64 = 1e-9;
-/// Square metres per square millimetre.
-const M2_PER_MM2: f64 = 1e-6;
+use scx_p21::{P21Error, Writer};
 
 /// The validation properties a part's bodies have, in millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -94,6 +90,22 @@ fn r(id: u64) -> Param {
     Param::Ref(id)
 }
 
+/// The millimetre to the power `exponent`, as the `kind` (`VOLUME_UNIT`, `AREA_UNIT`) it is,
+/// shared.
+fn derived(w: &mut Writer, kind: &str, exponent: f64) -> Result<u64, P21Error> {
+    let mm = super::millimetre(w)?;
+    let element = w.add(Instance::simple(
+        "DERIVED_UNIT_ELEMENT",
+        vec![r(mm), Param::Real(exponent)],
+    ))?;
+    let mut records = vec![
+        Record::new("DERIVED_UNIT", vec![Param::List(vec![r(element)])]),
+        Record::new(kind, vec![]),
+    ];
+    records.sort_by(|a, b| a.name.cmp(&b.name));
+    w.add(Instance::complex(records))
+}
+
 /// Writes `v` on the part's `PRODUCT_DEFINITION_SHAPE` `pds`, in the context `ctx`.
 pub(crate) fn write(
     w: &mut Writer,
@@ -122,37 +134,23 @@ pub(crate) fn write(
         .map(|_| ())
     };
     if let Some(volume) = v.volume {
-        let unit = w.add(Instance::complex(vec![
-            Record::new("NAMED_UNIT", vec![Param::Derived]),
-            Record::new(
-                "SI_UNIT",
-                vec![Param::Unset, Param::Enum("CUBIC_METRE".into())],
-            ),
-            Record::new("VOLUME_UNIT", vec![]),
-        ]))?;
+        let unit = derived(w, "VOLUME_UNIT", 3.0)?;
         let item = w.add_distinct(Instance::simple(
             "MEASURE_REPRESENTATION_ITEM",
             vec![
                 s("volume measure"),
-                Param::typed("VOLUME_MEASURE", Param::Real(volume * M3_PER_MM3)),
+                Param::typed("VOLUME_MEASURE", Param::Real(volume)),
                 r(unit),
             ],
         ))?;
         property(w, "volume", "volume", item)?;
     }
-    let unit = w.add(Instance::complex(vec![
-        Record::new("AREA_UNIT", vec![]),
-        Record::new("NAMED_UNIT", vec![Param::Derived]),
-        Record::new(
-            "SI_UNIT",
-            vec![Param::Unset, Param::Enum("SQUARE_METRE".into())],
-        ),
-    ]))?;
+    let unit = derived(w, "AREA_UNIT", 2.0)?;
     let item = w.add_distinct(Instance::simple(
         "MEASURE_REPRESENTATION_ITEM",
         vec![
             s("surface area measure"),
-            Param::typed("AREA_MEASURE", Param::Real(v.area * M2_PER_MM2)),
+            Param::typed("AREA_MEASURE", Param::Real(v.area)),
             r(unit),
         ],
     ))?;
@@ -168,108 +166,4 @@ pub(crate) fn write(
         property(w, "centroid", "centroid", item)?;
     }
     Ok(())
-}
-
-/// The validation properties a file carries on a `PRODUCT_DEFINITION_SHAPE`, in millimetres:
-/// what [`write`](super::write) wrote and any file that states the same entities with an SI
-/// unit without a prefix. A measure whose unit is anything else is not read.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FileValidation {
-    /// The `PRODUCT_DEFINITION_SHAPE` the properties are on.
-    pub definition: u64,
-    /// The volume, mm^3.
-    pub volume: Option<f64>,
-    /// The surface area, mm^2.
-    pub area: Option<f64>,
-    /// The centroid, mm.
-    pub centroid: Option<[f64; 3]>,
-}
-
-/// The factor from the measure's unit to square or cubic millimetres: an SI unit with no
-/// prefix of the base `want`.
-fn si_factor(ex: &Exchange, unit: &Param, want: &str, per_mm: f64) -> Option<f64> {
-    let u = ex.get(unit.as_ref_id()?)?;
-    let si = u.record("SI_UNIT")?;
-    (matches!(si.first(), Some(Param::Unset)) && si.get(1)?.as_enum() == Some(want))
-        .then_some(1.0 / per_mm)
-}
-
-/// Reads the geometric validation properties of `ex`, in entity order of their definitions.
-#[must_use]
-pub fn validation_properties(ex: &Exchange) -> Vec<FileValidation> {
-    let mut out: Vec<FileValidation> = Vec::new();
-    for (_, e) in ex.instances() {
-        let Some(link) = e.record("PROPERTY_DEFINITION_REPRESENTATION") else {
-            continue;
-        };
-        let (Some(pd), Some(rep)) = (
-            link.first()
-                .and_then(Param::as_ref_id)
-                .and_then(|id| ex.get(id)),
-            link.get(1)
-                .and_then(Param::as_ref_id)
-                .and_then(|id| ex.get(id)),
-        ) else {
-            continue;
-        };
-        let Some(pdp) = pd.record("PROPERTY_DEFINITION") else {
-            continue;
-        };
-        if pdp.first().and_then(Param::as_str) != Some("geometric validation property") {
-            continue;
-        }
-        let Some(definition) = pdp.get(2).and_then(Param::as_ref_id) else {
-            continue;
-        };
-        let at = out
-            .iter()
-            .position(|f| f.definition == definition)
-            .unwrap_or_else(|| {
-                out.push(FileValidation {
-                    definition,
-                    ..FileValidation::default()
-                });
-                out.len() - 1
-            });
-        let Some(items) = rep.params().get(1).and_then(Param::as_list) else {
-            continue;
-        };
-        for item in items
-            .iter()
-            .filter_map(Param::as_ref_id)
-            .filter_map(|i| ex.get(i))
-        {
-            let p = item.params();
-            let name = p.first().and_then(Param::as_str);
-            let value = p.get(1).and_then(Param::as_f64);
-            let unit = p.get(2);
-            let Some(slot) = out.get_mut(at) else {
-                continue;
-            };
-            match (item.name(), name) {
-                ("MEASURE_REPRESENTATION_ITEM", Some("volume measure")) => {
-                    slot.volume = value
-                        .zip(unit.and_then(|u| si_factor(ex, u, "CUBIC_METRE", M3_PER_MM3)))
-                        .map(|(x, f)| x * f);
-                }
-                ("MEASURE_REPRESENTATION_ITEM", Some("surface area measure")) => {
-                    slot.area = value
-                        .zip(unit.and_then(|u| si_factor(ex, u, "SQUARE_METRE", M2_PER_MM2)))
-                        .map(|(x, f)| x * f);
-                }
-                ("CARTESIAN_POINT", Some("centre point")) => {
-                    let c: Vec<f64> = p
-                        .get(1)
-                        .and_then(Param::as_list)
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(Param::as_f64)
-                        .collect();
-                    slot.centroid = <[f64; 3]>::try_from(c).ok();
-                }
-                _ => {}
-            }
-        }
-    }
-    out
 }

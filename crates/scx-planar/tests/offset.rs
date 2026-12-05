@@ -2,17 +2,19 @@
 //! Offsets under a draft, judged against closed forms (research 78 §7.1, TA1): a square's
 //! section, a disc's closing height, the incentre apex of a triangle, the hip-roof ridge
 //! of a rectangle, the inscribed apex of a quarter disc, the corner rules, the angle range,
-//! and events between loops.
+//! events between loops, and the regions a section becomes past its first event.
 #![allow(clippy::panic, clippy::indexing_slicing)]
 
 use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI};
 
+use scx_num::budget::{Budget, Stop};
+use scx_num::error::ErrorKind;
 use scx_num::fmath;
 use scx_num::units::Resolution;
 use scx_num::vector2d::Point2;
 use scx_planar::{
-    Corner, Draft, EventKind, LoopId, OffsetError, Region, Segment, SegmentRef, Sense, offset,
-    offset_within,
+    Above, Corner, Draft, EventKind, LoopId, Offset, OffsetError, PastError, Region, Segment,
+    SegmentRef, Sense, offset, offset_within,
 };
 
 fn p(x: f64, y: f64) -> Point2 {
@@ -526,5 +528,304 @@ fn a_far_pair_is_found_past_the_first_window() {
             assert!(close(at.y, 2.5, 1e-9) || close(at.y, 9.5, 1e-9), "{at:?}");
         }
         k => panic!("{k:?}"),
+    }
+}
+
+/// PF1059 (#24053): a horn, two circles touching at its tip (radius 10 about the origin, radius 5
+/// about (5, 0), the tip at (10, 0)). Drafted outward the first circle grows and the second
+/// shrinks, so the continued carriers part at once: `Extend` and `Tangent` have an `Apart` event
+/// at height 0 at the tip; `Round` has none there (its half turn about the tip joins the
+/// pieces), and inward the carriers keep meeting until the radii have moved 5.
+#[test]
+fn a_horn_tip_drafted_outward_parts_at_once() {
+    let horn = region(
+        vec![
+            Segment::arc(p(0.0, 0.0), p(10.0, 0.0), p(0.0, 10.0), Sense::Forward),
+            Segment::line(p(0.0, 10.0), p(5.0, 5.0)),
+            Segment::arc(p(5.0, 0.0), p(5.0, 5.0), p(10.0, 0.0), Sense::Reversed),
+        ],
+        vec![],
+    );
+    let [arc_in, arc_out] = [2, 0].map(|segment| SegmentRef {
+        in_loop: LoopId::Outer,
+        segment,
+    });
+    for corner in [Corner::Extend, Corner::Tangent] {
+        let e = offset(&horn, draft(-1.0), corner)
+            .first_event()
+            .copied()
+            .unwrap_or_else(|| panic!("{corner:?}: no event"));
+        assert_eq!(e.height, 0.0, "{corner:?}");
+        let EventKind::Apart { at, between } = e.kind else {
+            panic!("{corner:?}: {:?}", e.kind)
+        };
+        assert!(near(at, p(10.0, 0.0), 1e-12), "{at:?}");
+        assert_eq!(between, [arc_in, arc_out]);
+    }
+    let round = offset(&horn, draft(-1.0), Corner::Round);
+    assert!(
+        round.first_event().is_none_or(|e| e.height > 0.0),
+        "{:?}",
+        round.first_event()
+    );
+    // Inward the carriers meet until `R1 - R2 = 5 - 2 d` has fallen to the circles' tangency
+    // again at d = 5 (then they part): no event at height 0.
+    let inward = offset(&horn, draft(3.0), Corner::Extend);
+    assert!(inward.first_event().is_none_or(|e| e.height > 0.0));
+}
+
+/// The regions past `o`'s first event.
+fn past(o: &Offset) -> Result<Vec<Above>, PastError> {
+    o.past(&mut Budget::unlimited(), &Stop::new())
+}
+
+/// The profile segment index each segment of `a`'s outer loop lies on, by its sources.
+fn outer_sources(o: &Offset, a: &Above) -> Vec<Vec<usize>> {
+    let plan = o.plan();
+    a.sources[0]
+        .iter()
+        .map(|seg| {
+            seg.iter()
+                .map(|r| plan[r.ring].pieces[r.piece].source.segment)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn past_a_vanished_wall_the_section_goes_on() {
+    // A 10 x 4 rectangle with its top right corner chamfered 0.5: the chamfer's ends close
+    // at d = (0.5 √2) / (2 tan 22.5°), long before the ridge at d = 2; above, the chamfer is
+    // gone and the rectangle's four sides go on.
+    let outer = polygon(&[
+        p(0.0, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 3.5),
+        p(9.5, 4.0),
+        p(0.0, 4.0),
+    ]);
+    let o = offset(&region(outer, vec![]), draft(45.0), Corner::Extend);
+    let d = 0.5 * 2.0_f64.sqrt() / (2.0 * fmath::tan(22.5_f64.to_radians()));
+    let e = o.first_event().unwrap_or_else(|| panic!("no event"));
+    assert!(close(e.height, d, 1e-12), "{}", e.height);
+    assert!(
+        matches!(e.kind, EventKind::WallsMeet { .. }),
+        "{:?}",
+        e.kind
+    );
+    let above = past(&o).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(above.len(), 1);
+    let a = &above[0];
+    assert!(a.region.holes().is_empty());
+    assert_eq!(a.region.outer().segments().len(), 4);
+    assert!(close(
+        a.region.area(),
+        (10.0 - 2.0 * d) * (4.0 - 2.0 * d),
+        1e-9
+    ));
+    let mut src: Vec<Vec<usize>> = outer_sources(&o, a);
+    src.sort();
+    assert_eq!(src, vec![vec![0], vec![1], vec![3], vec![4]]);
+    // The corner the chamfer left.
+    assert!(starts(a.region.outer().segments()).iter().any(|q| near(
+        *q,
+        p(10.0 - d, 4.0 - d),
+        1e-9
+    )));
+}
+
+#[test]
+fn past_a_vertex_reaching_the_far_side_splits_the_region() {
+    // A V notch from the top of a 10 x 4 rectangle, its tip 1 above the base: the tip moves
+    // down at √10 (its sides lean 1 in 3) and the base up at 1, so they meet at
+    // d = 1 / (1 + √10) and the region splits in two, the base cut at the tip.
+    let outer = polygon(&[
+        p(0.0, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 4.0),
+        p(6.0, 4.0),
+        p(5.0, 1.0),
+        p(4.0, 4.0),
+        p(0.0, 4.0),
+    ]);
+    let o = offset(&region(outer, vec![]), draft(45.0), Corner::Extend);
+    let d = 1.0 / (1.0 + 10.0_f64.sqrt());
+    let e = o.first_event().unwrap_or_else(|| panic!("no event"));
+    assert!(close(e.height, d, 1e-12), "{}", e.height);
+    let above = past(&o).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(above.len(), 2);
+    let h = 4.0 - 2.0 * d;
+    let want = h * ((5.0 - d) + (5.0 - (4.0 - 2.0 * d) / 3.0 - d)) / 2.0;
+    for a in &above {
+        assert_eq!(a.region.outer().segments().len(), 4);
+        assert!(close(a.region.area(), want, 1e-9), "{}", a.region.area());
+        assert!(
+            starts(a.region.outer().segments())
+                .iter()
+                .any(|q| near(*q, p(5.0, d), 1e-9))
+        );
+        // Each half keeps a piece of the base.
+        assert!(outer_sources(&o, a).contains(&vec![0]));
+    }
+}
+
+#[test]
+fn past_a_neck_the_coincident_stretch_is_dropped() {
+    // The dumbbell: two 4 x 4 squares joined by a neck 1 wide. At 45° the neck's sides meet
+    // along its length at height 0.5 and are dropped; each square goes on 3 wide, its side
+    // by the neck one segment on both of the profile's sides there.
+    let outer = polygon(&[
+        p(0.0, 0.0),
+        p(4.0, 0.0),
+        p(4.0, 1.5),
+        p(6.0, 1.5),
+        p(6.0, 0.0),
+        p(10.0, 0.0),
+        p(10.0, 4.0),
+        p(6.0, 4.0),
+        p(6.0, 2.5),
+        p(4.0, 2.5),
+        p(4.0, 4.0),
+        p(0.0, 4.0),
+    ]);
+    let o = offset(&region(outer, vec![]), draft(45.0), Corner::Extend);
+    let e = o.first_event().unwrap_or_else(|| panic!("no event"));
+    assert!(close(e.height, 0.5, 1e-12), "{}", e.height);
+    let above = past(&o).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(above.len(), 2);
+    let mut joined = Vec::new();
+    for a in &above {
+        assert_eq!(a.region.outer().segments().len(), 4);
+        assert!(close(a.region.area(), 9.0, 1e-9), "{}", a.region.area());
+        joined.extend(outer_sources(&o, a).into_iter().filter(|s| s.len() == 2));
+    }
+    joined.sort();
+    assert_eq!(joined, vec![vec![1, 9], vec![3, 7]]);
+}
+
+#[test]
+fn past_an_arc_reaching_zero_leaves_a_corner() {
+    // A 10 x 4 rectangle with its top right corner rounded 1: at 45° the arc's radius
+    // reaches 0 at height 1, and the sides it joined meet in a corner above.
+    let outer = vec![
+        Segment::line(p(0.0, 0.0), p(10.0, 0.0)),
+        Segment::line(p(10.0, 0.0), p(10.0, 3.0)),
+        Segment::arc(p(9.0, 3.0), p(10.0, 3.0), p(9.0, 4.0), Sense::Forward),
+        Segment::line(p(9.0, 4.0), p(0.0, 4.0)),
+        Segment::line(p(0.0, 4.0), p(0.0, 0.0)),
+    ];
+    let o = offset(&region(outer, vec![]), draft(45.0), Corner::Extend);
+    let e = o.first_event().unwrap_or_else(|| panic!("no event"));
+    assert!(close(e.height, 1.0, 1e-12), "{}", e.height);
+    let above = past(&o).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(above.len(), 1);
+    let a = &above[0];
+    assert_eq!(a.region.outer().segments().len(), 4);
+    assert!(close(a.region.area(), 16.0, 1e-9));
+    assert!(
+        a.region
+            .outer()
+            .segments()
+            .iter()
+            .all(|s| matches!(s, Segment::Line { .. }))
+    );
+    assert!(
+        starts(a.region.outer().segments())
+            .iter()
+            .any(|q| near(*q, p(9.0, 3.0), 1e-9))
+    );
+}
+
+#[test]
+fn past_simultaneous_events_are_taken_at_once() {
+    // All four corners rounded 1: the four arcs reach 0 together at height 1.
+    let c = |x: f64, y: f64, a: Point2, b: Point2| Segment::arc(p(x, y), a, b, Sense::Forward);
+    let outer = vec![
+        Segment::line(p(1.0, 0.0), p(9.0, 0.0)),
+        c(9.0, 1.0, p(9.0, 0.0), p(10.0, 1.0)),
+        Segment::line(p(10.0, 1.0), p(10.0, 3.0)),
+        c(9.0, 3.0, p(10.0, 3.0), p(9.0, 4.0)),
+        Segment::line(p(9.0, 4.0), p(1.0, 4.0)),
+        c(1.0, 3.0, p(1.0, 4.0), p(0.0, 3.0)),
+        Segment::line(p(0.0, 3.0), p(0.0, 1.0)),
+        c(1.0, 1.0, p(0.0, 1.0), p(1.0, 0.0)),
+    ];
+    let o = offset(&region(outer, vec![]), draft(45.0), Corner::Extend);
+    let e = o.first_event().unwrap_or_else(|| panic!("no event"));
+    assert!(close(e.height, 1.0, 1e-12), "{}", e.height);
+    let above = past(&o).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(above.len(), 1);
+    let a = &above[0];
+    let mut src = outer_sources(&o, a);
+    src.sort();
+    assert_eq!(src, vec![vec![0], vec![2], vec![4], vec![6]]);
+    assert!(close(a.region.area(), 16.0, 1e-9));
+}
+
+#[test]
+fn past_a_hole_opens_into_the_outer_loop() {
+    // A square hole 1 from the left side: at height 0.5 the hole's left side runs along
+    // the outer loop's, both are dropped there, and the hole becomes a notch of one loop.
+    let hole = rect(1.0, 4.0, 3.0, 6.0);
+    let o = offset(
+        &region(rect(0.0, 0.0, 10.0, 10.0), vec![hole]),
+        draft(45.0),
+        Corner::Extend,
+    );
+    let above = past(&o).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(above.len(), 1);
+    let a = &above[0];
+    assert!(a.region.holes().is_empty());
+    assert!(
+        close(a.region.area(), 81.0 - 9.0, 1e-9),
+        "{}",
+        a.region.area()
+    );
+    // Both loops' pieces are on the one loop.
+    let rings: Vec<usize> = a.sources[0].iter().flatten().map(|r| r.ring).collect();
+    assert!(rings.contains(&0) && rings.contains(&1));
+}
+
+#[test]
+fn past_refusals() {
+    let tb = || {
+        past(&offset(
+            &region(rect(0.0, 0.0, 4.0, 4.0), vec![]),
+            draft(45.0),
+            Corner::Extend,
+        ))
+    };
+    assert!(matches!(tb(), Err(PastError::Closes { .. })));
+    let out = past(&offset(
+        &region(rect(0.0, 0.0, 4.0, 4.0), vec![]),
+        draft(-45.0),
+        Corner::Extend,
+    ));
+    assert!(matches!(out, Err(PastError::NoEvent)));
+    let outer = vec![
+        Segment::line(p(0.0, 0.0), p(10.0, 0.0)),
+        Segment::line(p(10.0, 0.0), p(10.0, 10.0)),
+        Segment::line(p(10.0, 10.0), p(0.0, 10.0)),
+        Segment::arc(p(-5.0, 5.0), p(0.0, 10.0), p(0.0, 0.0), Sense::Reversed),
+    ];
+    let apart = past(&offset(
+        &region(outer, vec![]),
+        draft(-30.0),
+        Corner::Extend,
+    ));
+    match apart {
+        Err(e @ PastError::Apart { .. }) => assert_eq!(e.kind(), ErrorKind::Unsupported),
+        r => panic!("{r:?}"),
+    }
+    // A disc hole touching the outer side pinches the loop at a point: no region holds it.
+    let hole = vec![Segment::circle(p(3.0, 5.0), 1.0, Sense::Reversed)];
+    let pinch = past(&offset(
+        &region(rect(0.0, 0.0, 10.0, 10.0), vec![hole]),
+        draft(30.0),
+        Corner::Extend,
+    ));
+    match pinch {
+        Err(e @ PastError::Arrangement(_)) => assert_eq!(e.kind(), ErrorKind::Unsupported),
+        r => panic!("{r:?}"),
     }
 }

@@ -1,8 +1,9 @@
 // Written for solidcorex. Apache-2.0.
 //! The Setback's fill in the body (row `BL14d`'s truth). On the block `[0, 10]³` at the
-//! corner `(10, 10, 10)`, with rounds `rᵢ` set back `sᵢ` along their edges, the blended body
-//! is a solid that passes the check, the fill's sides are proved, and a second run is bit
-//! equal. Its volume is bounded in closed form: each round takes its corner section
+//! corner `(10, 10, 10)`, with rounds `rᵢ` set back `sᵢ` along their edges (the rule's grown
+//! to the least scale whose graph fill is certified, [`g1_scale`]), the blended body is a
+//! solid that passes the check, the fill is the graph fill's six faces with its own springs,
+//! and a second run is bit equal. Its volume is bounded in closed form: each round takes its corner section
 //! `rᵢ² (1 − π/4)` off its straight run `10 − sᵢ`, those runs are disjoint and outside the
 //! setback box `Π [10 − sᵢ, 10]`, and inside the box the fill takes some of the block's
 //! corner and leaves some, so
@@ -22,8 +23,8 @@
 use core::f64::consts::FRAC_PI_4;
 
 use scx_blend::{
-    BlendAsk, BlendOptions, Blended, Chamfer, CornerEvent, FillError, InsertError, SetBack,
-    SetbackWhy, Size, blend_with, plan, setback_hole,
+    BlendAsk, BlendOptions, Blended, Chamfer, CornerEvent, FillError, InsertError, ScaleFound,
+    ScaleGrid, SetBack, SetbackWhy, Size, blend_with, g1_scale, plan, setback_fill, setback_hole,
 };
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape};
@@ -85,6 +86,52 @@ fn ask(edges: Vec<EdgeId>, r: f64) -> BlendAsk {
     }
 }
 
+/// The scale the corner's setbacks grow to for its fill: 1 where it builds at them, else the
+/// least whose graph fill is certified ([`g1_scale`]).
+fn grown(body: &Brep, asks: &[BlendAsk], opts: &BlendOptions) -> f64 {
+    let doc = Document::default();
+    let planned = plan(
+        body,
+        asks,
+        doc.resolution().approx(),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap();
+    let corner = planned
+        .corners()
+        .iter()
+        .find(|c| c.blended().len() == 3)
+        .unwrap();
+    let at_one = setback_fill(
+        body,
+        &planned,
+        asks,
+        corner,
+        opts,
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    );
+    if at_one.is_ok() {
+        return 1.0;
+    }
+    let search = g1_scale(
+        body,
+        &planned,
+        asks,
+        corner,
+        opts,
+        ScaleGrid::THOUSANDTHS,
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap();
+    let ScaleFound::At { scale, .. } = search.found else {
+        panic!("{search:?}")
+    };
+    scale
+}
+
 fn run(body: &Brep, asks: &[BlendAsk], opts: &BlendOptions) -> Result<Blended, InsertError> {
     let doc = Document::default();
     let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
@@ -115,7 +162,7 @@ fn sound(b: &Brep) {
 }
 
 /// Blends the corner with radii `r` along x, y and z under `opts`, and checks it against
-/// the bounds above for setbacks `s`; twice, bit equal.
+/// the bounds above for setbacks `s` grown to the fill's scale ([`grown`]); twice, bit equal.
 fn filled(r: [f64; 3], s: [f64; 3], opts: &BlendOptions) {
     let body = block();
     let [x, y, z] = corner_edges(&body);
@@ -124,6 +171,9 @@ fn filled(r: [f64; 3], s: [f64; 3], opts: &BlendOptions) {
     } else {
         vec![ask(vec![x], r[0]), ask(vec![y], r[1]), ask(vec![z], r[2])]
     };
+    let k = grown(&body, &asks, opts);
+    eprintln!("{r:?}: grown {k}");
+    let s = s.map(|s| s * k);
     let a = run(&body, &asks, opts).unwrap();
     let out = &a.done.body;
     sound(out);
@@ -137,13 +187,8 @@ fn filled(r: [f64; 3], s: [f64; 3], opts: &BlendOptions) {
     for f in fill.faces() {
         assert!(out.face(*f).is_some());
     }
-    assert_eq!(fill.sides().len(), 6);
-    for b in fill.sides() {
-        match b {
-            SpanBound::Bounded(l) => assert!(l.mm() < 1e-9, "{r:?}: {b:?}"),
-            SpanBound::Unbounded => panic!("{r:?}: unbounded"),
-        }
-    }
+    // the graph fill's springs are its own
+    assert!(fill.sides().is_empty());
     let straight: f64 = r
         .iter()
         .zip(s)
@@ -241,8 +286,8 @@ fn what_the_fill_does_not_take_stays_refused_by_name() {
 
 /// Blends the block corner with `asks` (each of one edge, x, y and z in that order) under
 /// the default options, and checks it against the bounds above with each edge's section
-/// area `area` in place of `r² (1 − π/4)` and the hole's setbacks ([`setback_hole`]); every
-/// side's gap proved; twice, bit equal.
+/// area `area` in place of `r² (1 − π/4)` and the hole's setbacks ([`setback_hole`]) grown
+/// ([`grown`]); the n-sided patch's every side's gap proved; twice, bit equal.
 fn corner_filled(asks: &[BlendAsk], area: [f64; 3]) {
     let body = block();
     let edges = corner_edges(&body);
@@ -262,6 +307,7 @@ fn corner_filled(asks: &[BlendAsk], area: [f64; 3]) {
         .find(|c| c.blended().len() == 3)
         .unwrap();
     let hole = setback_hole(&body, &planned, asks, corner, &opts).unwrap();
+    let k = grown(&body, asks, &opts);
     let s = edges.map(|e| {
         hole.setbacks
             .iter()
@@ -269,6 +315,7 @@ fn corner_filled(asks: &[BlendAsk], area: [f64; 3]) {
             .unwrap()
             .chosen
             .mm()
+            * k
     });
     let a = run(&body, asks, &opts).unwrap();
     let out = &a.done.body;
@@ -279,11 +326,14 @@ fn corner_filled(asks: &[BlendAsk], area: [f64; 3]) {
         panic!("{:?}", a.fills);
     };
     assert_eq!(fill.faces().len(), 6);
-    assert_eq!(fill.sides().len(), 6);
-    for b in fill.sides() {
-        match b {
-            SpanBound::Bounded(l) => assert!(l.mm() < 1e-9, "{area:?}: {b:?}"),
-            SpanBound::Unbounded => panic!("{area:?}: unbounded"),
+    // the graph fill's springs are its own; beside a chamfer the n-sided patch's sides proved
+    if !fill.sides().is_empty() {
+        assert_eq!(fill.sides().len(), 6);
+        for b in fill.sides() {
+            match b {
+                SpanBound::Bounded(l) => assert!(l.mm() < 1e-9, "{area:?}: {b:?}"),
+                SpanBound::Unbounded => panic!("{area:?}: unbounded"),
+            }
         }
     }
     let straight: f64 = area.iter().zip(s).map(|(a, s)| a * (10.0 - s)).sum();

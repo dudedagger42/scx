@@ -179,6 +179,17 @@ impl Expansion {
         self.0.last().map_or(0, |t| if t.m < 0.0 { -1 } else { 1 })
     }
 
+    /// The double nearest `self / den`, to a few units in its last place (`den` not zero):
+    /// the quotient of two exact values read once, with no rounding of either first.
+    /// Infinite beyond the doubles' range, and zero for a zero `den`.
+    #[must_use]
+    pub fn quotient(&self, den: &Expansion) -> f64 {
+        if den.sign() == 0 {
+            return 0.0;
+        }
+        self.approx().div(den.approx()).round()
+    }
+
     /// The value as a double-double with an exponent, within a few units of `2^-104` of
     /// it (the terms are nonoverlapping, so the sum does not cancel).
     pub(crate) fn approx(&self) -> Approx {
@@ -330,5 +341,18 @@ mod tests {
         let (u, v) = big.approx().together(d.approx());
         assert!((1.0..2.0).contains(&u));
         assert_eq!(v, 0.0);
+    }
+
+    /// A quotient of exact values: an exact product over its factor gives the other factor,
+    /// values past the doubles' range keep their ratio, and a zero denominator gives zero.
+    #[test]
+    fn a_quotient_rounds_once() {
+        let x = 1.0 + p2(-52);
+        let n = Expansion::of(x).mul(&Expansion::of(x));
+        assert_eq!(n.quotient(&Expansion::of(x)), x);
+        let big = Expansion::of(1.0e300).mul(&Expansion::of(1.0e300));
+        assert_eq!(big.quotient(&Expansion::of(1.0e300)), 1.0e300);
+        assert_eq!(big.quotient(&big.mul(&Expansion::of(2.0))), 0.5);
+        assert_eq!(n.quotient(&Expansion::default()), 0.0);
     }
 }

@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_bodyq::PointClass;
 use scx_boolean::{BooleanError, BooleanOp};
 use scx_brep::op::{Cx, Done, Report};
-use scx_brep::{Brep, EdgeShape, Entity, FaceId, Origin, Origins};
+use scx_brep::{Brep, Changes, EdgeShape, Entity, FaceId, Origin, Origins};
 use scx_curve::Curve;
 use scx_num::fmath;
 use scx_num::frame::Sense;
@@ -357,13 +357,23 @@ pub(crate) fn heal_by_wedge(
         Err(_) => return Ok(None),
     };
     let mut changes = done.changes;
+    tool_faces_as(&mut changes, |g| side_face.get(&g).copied().flatten());
+    Ok(Some(Done::new(
+        done.body,
+        changes,
+        Report::empty(done.report.work),
+    )))
+}
+
+/// A Boolean's changes against a tool (operand 1) read as an edit of the body: a tool face
+/// `map` names is that face of the body (its lineage `Origin::Face`), every other tool entity
+/// is new (`Origin::Free`), and no coincidence with the tool is reported.
+pub(crate) fn tool_faces_as(changes: &mut Changes, map: impl Fn(FaceId) -> Option<FaceId>) {
     let tool = scx_brep::Operand::from_raw(1);
     let map = |o: &Origin| match *o {
-        Origin::Operand(op, Entity::Face(g)) if op == tool => side_face
-            .get(&g)
-            .copied()
-            .flatten()
-            .map_or(Origin::Free, Origin::Face),
+        Origin::Operand(op, Entity::Face(g)) if op == tool => {
+            map(g).map_or(Origin::Free, Origin::Face)
+        }
         Origin::Operand(..) => Origin::Free,
         o => o,
     };
@@ -399,11 +409,6 @@ pub(crate) fn heal_by_wedge(
     changes.faces.coincident.clear();
     changes.edges.coincident.clear();
     changes.vertices.coincident.clear();
-    Ok(Some(Done::new(
-        done.body,
-        changes,
-        Report::empty(done.report.work),
-    )))
 }
 
 #[cfg(test)]

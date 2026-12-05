@@ -22,6 +22,7 @@ scx-surface = { path = "../scx-surface" }
 [dev-dependencies]
 scx-check = { path = "../scx-check" }
 scx-mass = { path = "../scx-mass" }
+scx-record = { path = "../scx-record" }
 
 [lints]
 workspace = true

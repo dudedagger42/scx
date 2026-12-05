@@ -16,6 +16,9 @@
 //! - [`patch_holes`] fills each loop of open edges (RP6): a plane face where the loop is
 //!   certified on one plane, otherwise MK11's patch, joined in place; each join to
 //!   the neighbours is a [`Join`] whose tangency is proved G1 or recorded `Unproven`.
+//! - [`hold_gaps`] gives each edge off its face, or with a use off it, the accuracy that
+//!   covers its certified gap within a caller's limit (the pin's `heal::bad_gaps`): an
+//!   accuracy it measurably has, recorded as [`sew`]'s is; [`heal`] still grows none.
 //! - [`repair`] runs [`Step`]s in order and composes their changes: the app's Repair Part (RP8).
 //! - Items are in order and an [`OnItemFailure`] says what a failing one does (01 §5.2).
 //! - [`rebuild_analytic`] (RP7) puts each NURBS face a certificate proves a plane, cylinder,
@@ -27,6 +30,7 @@
 mod centre;
 mod error;
 mod heal;
+mod hold;
 mod patch;
 mod rebuild;
 mod repair;
@@ -35,10 +39,11 @@ mod sliver;
 
 pub use centre::centre_wide_vertices;
 pub use error::{
-    CentreCause, HealCause, PatchCause, RebuildCause, RepairCause, RepairDefect, RepairError,
-    SewCause,
+    CentreCause, HealCause, HoldCause, PatchCause, RebuildCause, RepairCause, RepairDefect,
+    RepairError, SewCause,
 };
 pub use heal::{Cluster, EmptyPieces, Item, OnItemFailure, heal, items};
+pub use hold::hold_gaps;
 pub use patch::{Continuity, Fill, Hole, Join, Patched, patch_holes, patch_loop};
 pub use rebuild::{FaceRebuild, Outcome, Rebuild, rebuild_analytic, rebuild_items};
 pub use repair::{Step, StepCause, repair};

@@ -213,6 +213,10 @@ pub enum Short {
     PieceLimit,
     /// The piece that keeps the aim open cannot be split finer in floating point.
     Precision,
+    /// No distance proof was attempted: the form is accepted by its own certificates and the
+    /// agreement of its volume with the mesh's ([`crate::crossed`]), as its body has edges
+    /// the proof has no closed form for (the curves where bores meet).
+    Certified,
 }
 
 /// A stated fit: how far a body may lie from a mesh, both ways. A request, at least the

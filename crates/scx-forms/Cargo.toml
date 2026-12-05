@@ -1,0 +1,25 @@
+# Written for solidcorex.
+[package]
+name = "scx-forms"
+description = "solidcorex core: Forms geometry (cages and their subdivision limits, pipes, guide curves, fills, matching, surface replacement, view queries), research 92"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain geometry over numbers, NURBS and surfaces (research 92 §3): no Brep.
+[dependencies]
+# Guide curves take scx's analytic curves and their exact NURBS forms (the pin's
+# `geometry::Curve` and `form::curve`).
+scx-curve = { path = "../scx-curve" }
+scx-num = { path = "../scx-num" }
+scx-nurbs = { path = "../scx-nurbs" }
+scx-nurbs-surface = { path = "../scx-nurbs-surface" }
+# The linkage jet reads any surface kind's partials (`fill::linkage`), rechart::chart takes
+# the certified nearest point (`Surface::invert`), and `surface_replace` qualifies supports
+# of every surface kind.
+scx-surface = { path = "../scx-surface" }
+
+[lints]
+workspace = true

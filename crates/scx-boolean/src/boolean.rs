@@ -14,7 +14,7 @@ use crate::cells::{Labels, Rule};
 use crate::classify::{Classes, classify};
 use crate::contact::{Contact, Span, Touched, interferences};
 use crate::error::{BooleanDefect, BooleanError, BooleanRefusal, BooleanUnsupported};
-use crate::faceface::{FaceFace, face_face};
+use crate::faceface::{FaceFace, face_face_sampled};
 use crate::geom::{Operands, Side};
 use crate::given::{Given, Incidences};
 use crate::imprint::{Imprint, imprint};
@@ -248,7 +248,7 @@ pub(crate) fn meet(
     let given = Given::of(ops, facts)?;
     let mut found = interfere_given(ops, &given, budget, stop)?;
     given.judge_edges(ops, &found, budget, stop)?;
-    let ff = match face_face(ops, &mut found, budget, stop) {
+    let ff = match face_face_sampled(ops, &mut found, budget, stop) {
         Ok(ff) => ff,
         Err(e) => return Err(found.after_feet(e)),
     };

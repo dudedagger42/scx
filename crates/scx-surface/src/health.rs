@@ -396,6 +396,21 @@ fn turns_back(v1: Vec3, v0: Vec3) -> bool {
         .is_ok_and(|a| a.to_degrees() > TURN_BACK_DEG)
 }
 
+/// Whether the control-line step `step`, after the step `before`, turns back on it by more
+/// than test 5's [`TURN_BACK_DEG`]: the turn at which [`nurbs_health`] reads a fold. A
+/// reader that takes such a turn out of a file's net judges it by this same test.
+#[must_use]
+pub fn step_turns_back(before: Vec3, step: Vec3) -> bool {
+    turns_back(step, before)
+}
+
+/// Whether the step from `p` to `q`, two Euclidean control points, has a direction: it is
+/// longer than its rounding ([`step_within_rounding`]), as test 5 takes a step.
+#[must_use]
+pub fn step_has_direction(p: Point3, q: Point3) -> bool {
+    (q - p).length() > step_within_rounding(p, q)
+}
+
 /// Whether the polyline `line` turns back (`closed`: also across its closing step, from its
 /// last step to its first). A step within the rounding of its two points carries no
 /// direction and is passed over; the last step that had one is compared with the next.
@@ -404,10 +419,7 @@ fn line_folds(line: &[Point3], closed: bool) -> bool {
     if n < 2 {
         return false;
     }
-    let step = |(&p, &q): (&Point3, &Point3)| {
-        let v = q - p;
-        (v.length() > step_within_rounding(p, q)).then_some(v)
-    };
+    let step = |(&p, &q): (&Point3, &Point3)| step_has_direction(p, q).then(|| q - p);
     let mut steps: Vec<Vec3> = Vec::with_capacity(n);
     if closed {
         steps.extend(line.last().zip(line.first()).and_then(step));
@@ -560,4 +572,5 @@ mod procedural;
 #[path = "health/tests.rs"]
 mod tests;
 
+pub use base::flat_corners;
 pub use procedural::procedural_health;

@@ -236,7 +236,7 @@ fn regions_overlap_only_where_they_share_area() {
 }
 
 #[test]
-fn an_ellipse_is_refused_by_name() {
+fn an_ellipse_is_read_off_chords() {
     let major = Vec2::new(2.0, 0.0);
     let e = region(
         vec![
@@ -257,10 +257,9 @@ fn an_ellipse_is_refused_by_name() {
         ],
         vec![],
     );
-    assert_eq!(
-        overlap(&e, &rect(p(0.0, 0.0), p(1.0, 1.0))),
-        Err(RegionBooleanError::GeneralCurve)
-    );
+    // no longer refused (PF1037): the ellipse's chords decide the overlap
+    assert_eq!(overlap(&e, &rect(p(0.0, 0.0), p(1.0, 1.0))), Ok(true));
+    assert_eq!(overlap(&e, &rect(p(5.0, 5.0), p(6.0, 6.0))), Ok(false));
 }
 
 /// The pin's `regions_overlap_decides_pieces_inside_the_box_of_a_slanted_edge`: past, under

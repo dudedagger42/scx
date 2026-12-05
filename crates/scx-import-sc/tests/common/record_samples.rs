@@ -11,6 +11,7 @@
 
 use scx_import_sc::Value;
 use scx_import_sc::record::blend::*;
+use scx_import_sc::record::sweep::*;
 use scx_import_sc::record::{
     Brep, Change, Curve, Curve2, Edge, EdgeHistory, EdgeOrigin, EdgeUseRef, Face, FaceHistory,
     FaceOrigin, FacePaint, FaceSource, Frame, History, Loop, Metadata, OrientedEdge, OrientedFace,
@@ -77,6 +78,50 @@ pub fn support(kind: SupportKindRecord, rev: bool) -> SupportRecord {
             radius: 2.0,
             semi_angle_deg: 15.0,
         }),
+        plane: None,
+    }
+}
+
+/// A plane support with the placement it was built from (pin #24772).
+pub fn plane_support() -> SupportRecord {
+    SupportRecord::Nurbs {
+        kind: SupportKindRecord::Plane,
+        form: nurbs_surface(),
+        revolution: None,
+        plane: Some(PlaneSupportRecord {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+            uv_scale: [1.0, 2.0],
+        }),
+    }
+}
+
+/// A screw sweep with a radial law (pin `brep::sweep`).
+pub fn sweep() -> SweepDefinition {
+    SweepDefinition {
+        profile: Curve::Spline {
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![[1.0, 0.0, 0.0], [2.0, 0.0, 1.0]],
+        },
+        motion: SweepMotion::Screw {
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            pitch: 2.0,
+            law: Some(RadialLaw {
+                direction: [1.0, 0.0, 0.0],
+                angles: vec![0.0, 1.0],
+                offsets: vec![0.0, 0.1],
+            }),
+        },
+        stations: vec![0.0, 0.5, 1.0],
+        half_angles: vec![0.25, 0.25],
+        map: SweepMap {
+            a: [0.0, 0.0],
+            b: [1.0, 1.0],
+            swapped: false,
+        },
+        bound: 1e-6,
     }
 }
 
@@ -224,6 +269,34 @@ pub fn surfaces() -> Vec<Surface> {
                 ExactClassRecord::Chord,
                 ExactNetKindRecord::BallPatch,
             )))),
+        },
+        Surface::Blend {
+            definition: Box::new(BlendDefinition::Offset(Box::new(OffsetDefinitionRecord {
+                base: nurbs_surface(),
+                distance: -0.24,
+                bound: 8.387_423_378_927_433e-6,
+                map: ParameterMapRecord {
+                    a: [0.5, -0.25],
+                    b: [2.0, -1.0],
+                    swapped: true,
+                },
+            }))),
+        },
+        Surface::Blend {
+            definition: Box::new(BlendDefinition::BlendOffset(Box::new(BlendOffsetRecord {
+                blend: ProceduralBlendRecord {
+                    definition: BlendDefinitionRecord {
+                        supports: [plane_support(), support(SupportKindRecord::Free, false)],
+                        ..definition(None)
+                    },
+                    net: net.clone(),
+                },
+                distance: 0.5,
+                net_bound: 1e-6,
+            }))),
+        },
+        Surface::Sweep {
+            definition: Box::new(sweep()),
         },
     ]
 }

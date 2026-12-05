@@ -129,6 +129,11 @@ impl BeadRun {
         self.ends
     }
 
+    /// Whether spans were named (not the whole edge).
+    pub(crate) fn named_spans(&self) -> bool {
+        !self.spans.is_empty()
+    }
+
     /// Whether it is the whole edge, square at both ends: the bead with no span named.
     #[must_use]
     pub fn is_whole(&self) -> bool {
@@ -202,6 +207,18 @@ impl Ramp {
                 }
             })
             .collect()
+    }
+
+    /// The edge's parameter at which the share is `q` (taken in `[0, 1]`): the inverse of
+    /// [`Self::share`] (the pin's `FootRamp::at_share`).
+    pub fn at_share(&self, q: f64) -> f64 {
+        let q = q.clamp(0.0, 1.0);
+        let x = match self.shape {
+            BeadEnd::Square => 0.0,
+            BeadEnd::Taper => q,
+            BeadEnd::Round => 1.0 - (1.0 - q * q).max(0.0).sqrt(),
+        };
+        self.tip + (self.full - self.tip) * x
     }
 
     /// The zone, low end first.

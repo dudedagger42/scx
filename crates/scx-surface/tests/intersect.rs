@@ -1139,3 +1139,30 @@ fn open_conics_overlap_their_plane_and_touch_at_the_vertex() {
     }
     assert_eq!(touched, 20);
 }
+
+/// A line meeting a plane at a shallow angle, its end within the resolution of the plane,
+/// is hit where it crosses, not at that end: `g` is linear along it, so its one root is
+/// the crossing (PF942; a box edge turned 6e-6 rad, case `near-coincident-boxes-c645`).
+#[test]
+fn a_line_at_a_shallow_angle_crosses_a_plane_at_its_root_not_its_end() {
+    let s = plane(Frame::WORLD);
+    let se = full(&s.s);
+    let (slope, drop) = (6e-6, 7e-6);
+    let l = Line::new(Point3::new(0.0, 0.0, -drop), Vec3::new(1.0, 0.0, slope)).unwrap();
+    let hits = intersect_curve(
+        &l.into(),
+        &Extent1d::new(0.0, 7.6).unwrap(),
+        &s.s,
+        &se,
+        zone(1e-5),
+        &mut Budget::unlimited(),
+        &Stop::new(),
+    )
+    .unwrap();
+    let want = drop / slope;
+    assert!(
+        matches!(hits[..], [CurveSurfaceHit::Point { point, .. }]
+            if (point.x - want).abs() < 1e-6 && point.z.abs() < 1e-12),
+        "{hits:?}"
+    );
+}

@@ -1,0 +1,819 @@
+// Written for solidcorex. Apache-2.0.
+// After solidcore at 08ddd4cd09: `solidcore-kernel/src/sweep/skin_ends.rs` (`Leave`,
+// `leaves_of`, `skin_leaving`, `leave_regular`, `turned_field`, `AngleFrame`, `plane_of`,
+// `winding`, `span_swept`, `unit_tangent`, `smooth`) and
+// `solidcore-kernel/src/primitive/primitive_creation/p3/construct.rs` (where the loft's skin
+// takes them).
+// Upstream record (verbatim from the first): Not upstream: a skin that leaves an end section
+// along a given direction, each point as far as its own way to the next section asks.
+// Changes: the fields go to CN4's skin as edge conditions (derivative polygons on polynomial
+// sections, homogeneous derivatives on rational ones) instead of P5's columns; the regularity
+// proof is `scx-nurbs-surface`'s (the pin's at distance 0). Errors are typed.
+
+//! A loft's end turned and stretched ([`Leave`]): the skin through the sections conditioned
+//! at both ends against the skin with no condition there (today's skin), task `PF123`.
+//!
+//! An end's field is today's homogeneous derivative across the section, one per control point
+//! of it (the difference of the first or last two control rows of today's skin over its knot
+//! step), turned and scaled. With `L` a control point's Euclidean leaving derivative (into the
+//! loft, `(l_xyz − P l_w) / w`), `n` the section plane's normal towards the loft, `T` the
+//! section's unit tangent at the control point's Greville parameter and `N` its outward normal
+//! in the plane (from the winding for a closed section, `T × n` for an open one), the turned
+//! derivative is `(L·T) T + (α cos a + H sin a) N + (H cos a − α sin a) n` for `α = L·N`,
+//! `H = L·n`. At a corner (two pieces meeting there with tangents [`smooth`] does not join) it
+//! is `h n + q`, `h` the mean of the two pieces' turned heights `h_i = H cos a − α_i sin a` and
+//! `q` in the plane with `q·N_i = h (α_i cos a + H sin a) / h_i`: both walls' tangent planes
+//! there turn by exactly `a`. The homogeneous derivative is `w L' + P l_w` with `l_w` kept,
+//! then scaled by the strength.
+//!
+//! The skin is cubic across the sections, at today's parameters. At angle 0 and strength 1 on
+//! both ends it is today's skin to rounding (today's skin lies in the space of the conditioned
+//! one and meets the same conditions); with every leave the default the loft never takes this
+//! path, so it is today's bit for bit. A conditioned skin whose normal is not proved to vanish
+//! nowhere ([`NurbsSurface::certify_regular`]) is refused ([`LoftRefusal::LeaveFolds`]).
+
+use scx_num::fmath;
+use scx_num::math::EFF_ZERO_RAD;
+use scx_num::vector3d::{UnitVec3, Vec3};
+use scx_nurbs::fit::End as Held;
+use scx_nurbs::{Approach, CompatibleCurves, NurbsCurve};
+use scx_nurbs_surface::fit::Edge;
+use scx_nurbs_surface::skin::{Skin, Skinned, skin};
+use scx_nurbs_surface::{NurbsSurface, ParamAxis, Regularity};
+
+use super::build::LoftEnd;
+use super::error::{End, LoftDefect, LoftError, LoftRefusal};
+
+/// The largest angle a [`Leave`] turns by either way: 85 degrees, in radians.
+pub const LEAVE_MOST_ANGLE: f64 = 85.0 * core::f64::consts::PI / 180.0;
+/// A [`Leave`]'s strength is below this (and above 0): at 3 on both ends of a two-section
+/// skin the derivative across it vanishes half way, past 3 the skin folds back.
+pub const LEAVE_STRENGTH_BELOW: f64 = 3.0;
+
+/// How far a section's control points may lie from its plane for an angle (the pin's
+/// `MODEL_TOL`).
+const PLANE_TOL: f64 = 1.0e-7;
+
+/// The sine of the angle between two pieces' outward normals at a corner below which they
+/// turn back on each other and no plane meets both: the pin's literal in `turned_field`
+/// (`skin_ends.rs:864`), kept for parity. It is below [`smooth`]'s angle `EFF_ZERO_RAD`
+/// (asserted), so the two cannot read one corner two ways: pieces running on the same way
+/// within that angle are joined by [`smooth`] before this is asked, and what is left under it
+/// runs back.
+const TURNED_BACK: f64 = 1e-9;
+const _: () = assert!(TURNED_BACK < EFF_ZERO_RAD);
+
+/// The skin's degree across the sections with a leave.
+const DEGREE: usize = 3;
+
+/// How a loft leaves an end section, measured against the loft with no condition there: its
+/// derivative across the section turned by `angle` about the section's tangent and scaled by
+/// `strength` ([module](self)). `(0, 1)`, the default, is the loft with no condition.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Leave {
+    /// The angle (radians, within [`LEAVE_MOST_ANGLE`] either way) the leaving direction turns
+    /// by about the section's tangent: positive from the section plane's normal towards the
+    /// section's outward normal in its plane. Not 0 only on a section that lies in a plane.
+    pub angle: f64,
+    /// The derivative's length over the free loft's (above 0, below [`LEAVE_STRENGTH_BELOW`]).
+    pub strength: f64,
+}
+
+impl Default for Leave {
+    fn default() -> Self {
+        Self {
+            angle: 0.0,
+            strength: 1.0,
+        }
+    }
+}
+
+impl Leave {
+    /// Whether it leaves as the free loft does: angle 0 and strength 1.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.angle == 0.0 && self.strength == 1.0
+    }
+
+    /// Refused where the strength is not a number above 0 and below
+    /// [`LEAVE_STRENGTH_BELOW`], or the angle not a number within [`LEAVE_MOST_ANGLE`].
+    pub(super) fn check(self, end: End) -> Result<(), LoftError> {
+        if !(self.strength > 0.0 && self.strength < LEAVE_STRENGTH_BELOW) {
+            return Err(LoftError::Refused(LoftRefusal::LeaveStrength {
+                end,
+                value: self.strength,
+            }));
+        }
+        if self.angle.is_nan() || self.angle.abs() > LEAVE_MOST_ANGLE {
+            return Err(LoftError::Refused(LoftRefusal::LeaveAngle {
+                end,
+                value: self.angle,
+            }));
+        }
+        Ok(())
+    }
+}
+
+/// The leaves `ends` ask for, when any is not the default (a free end then leaves as the
+/// default); `None` when the skin is not conditioned. Each leave is checked.
+///
+/// # Errors
+///
+/// [`LoftRefusal::LeaveBesideSquare`] for a leave beside a square end; those of the checks.
+pub(super) fn leaves_of(ends: [LoftEnd; 2]) -> Result<Option<[Leave; 2]>, LoftError> {
+    for (end, e) in [End::Start, End::End].into_iter().zip(ends) {
+        if let LoftEnd::Leave(l) = e {
+            l.check(end)?;
+        }
+    }
+    let asked = ends
+        .iter()
+        .any(|e| matches!(e, LoftEnd::Leave(l) if !l.is_default()));
+    if !asked {
+        return Ok(None);
+    }
+    let mut out = [Leave::default(); 2];
+    for (slot, end) in out.iter_mut().zip(ends) {
+        match end {
+            LoftEnd::Leave(l) => *slot = l,
+            LoftEnd::Free => {}
+            LoftEnd::Square { .. } => {
+                return Err(LoftError::Refused(LoftRefusal::LeaveBesideSquare));
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Whether `ends` ask for nothing a plain loft alone takes: no leave but the default.
+pub(super) fn plain_only(ends: [LoftEnd; 2]) -> Result<(), LoftError> {
+    if ends
+        .iter()
+        .any(|e| matches!(e, LoftEnd::Leave(l) if !l.is_default()))
+    {
+        return Err(LoftError::Refused(LoftRefusal::LeaveNotPlain));
+    }
+    Ok(())
+}
+
+/// The skin through `wires` at `v` that leaves the first and reaches the last as `leaves` say,
+/// measured against `today`, the skin through them at `v` with no end condition; proved
+/// regular.
+///
+/// # Errors
+///
+/// [`LoftRefusal::LeaveOffPlane`], [`LoftRefusal::LeaveTurnedFlat`] for an angle the section
+/// cannot take, [`LoftRefusal::LeaveFolds`] for a skin not proved regular; those of the skin.
+pub(super) fn left(
+    wires: &CompatibleCurves<3>,
+    v: &[f64],
+    today: &NurbsSurface<3>,
+    leaves: [Leave; 2],
+) -> Result<Skinned<3>, LoftError> {
+    let defect = || LoftError::Defect(LoftDefect::Matching);
+    let count = wires.count();
+    let last = count
+        .checked_sub(1)
+        .filter(|k| *k >= 1)
+        .ok_or_else(defect)?;
+    let rational = wires.is_rational();
+    let [start, end] = [(End::Start, 0, leaves[0]), (End::End, last, leaves[1])].map(
+        |(which, row, leave)| -> Result<Edge<3>, LoftError> {
+            let section = wires.curve(row).ok_or_else(defect)?;
+            let field = across(today, which).ok_or_else(defect)?;
+            if field.len() != section.knot_vector().point_count() {
+                return Err(defect());
+            }
+            // Into the loft at both ends: the last section's derivative points out of it.
+            let sign = if which == End::Start { 1.0 } else { -1.0 };
+            let into: Vec<Homogeneous> = field.iter().map(|d| d.scale(sign)).collect();
+            let turned = if leave.angle == 0.0 {
+                into
+            } else {
+                turned_field(&section, &into, leave.angle, which)?
+            };
+            let out = turned.iter().map(|d| d.scale(leave.strength * sign));
+            Ok(if rational {
+                let (points, weights) = out
+                    .map(|d| (Held::Tangent { d1: d.xyz }, Held::Tangent { d1: [d.w] }))
+                    .unzip();
+                Edge::Homogeneous { points, weights }
+            } else {
+                Edge::Held(out.map(|d| Held::Tangent { d1: d.xyz }).collect())
+            })
+        },
+    );
+    let (start, end) = (start?, end?);
+    let made = skin(wires, v, DEGREE, &Skin::Open { start, end })?;
+    if made.surface.certify_regular()? == Regularity::Regular {
+        return Ok(made);
+    }
+    let [first, last] = leaves.map(|l| !l.is_default());
+    Err(LoftError::Refused(LoftRefusal::LeaveFolds { first, last }))
+}
+
+/// A homogeneous derivative across a section at one control point: `(w P)'` and `w'` (0 on a
+/// polynomial skin).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Homogeneous {
+    xyz: [f64; 3],
+    w: f64,
+}
+
+impl Homogeneous {
+    pub(super) fn scale(self, s: f64) -> Self {
+        Self {
+            xyz: self.xyz.map(|x| x * s),
+            w: self.w * s,
+        }
+    }
+}
+
+/// The homogeneous derivative across `today` along `v` at the end `which`, one per control
+/// point of its rows (along increasing `v`).
+pub(super) fn across(today: &NurbsSurface<3>, which: End) -> Option<Vec<Homogeneous>> {
+    let kv = today.knot_vector(ParamAxis::V);
+    let (q, t) = (kv.degree(), kv.knots());
+    let net = today.weighted_points().unwrap_or_else(|| today.points());
+    let weights = today.weights();
+    let n = net.ncols().checked_sub(1).filter(|n| *n >= 1)?;
+    // The columns differenced and the knot step: Q_0 = q / (t[q+1] − t[1]) (P_1 − P_0),
+    // Q_(n−1) = q / (t[n+q] − t[n]) (P_n − P_(n−1)).
+    let (a, b, step) = match which {
+        End::Start => (0, 1, t.get(q + 1)? - t.get(1)?),
+        End::End => (n - 1, n, t.get(n + q)? - t.get(n)?),
+    };
+    #[allow(clippy::cast_precision_loss)] // a degree, at most 3
+    let k = q as f64 / step;
+    if !(k.is_finite() && k > 0.0) {
+        return None;
+    }
+    (0..net.nrows())
+        .map(|i| {
+            let (pa, pb) = (net.get(i, a)?, net.get(i, b)?);
+            let w = match weights {
+                Some(ws) => k * (ws.get(i, b)? - ws.get(i, a)?),
+                None => 0.0,
+            };
+            Some(Homogeneous {
+                xyz: core::array::from_fn(|c| {
+                    k * (pb.get(c).copied().unwrap_or(f64::NAN)
+                        - pa.get(c).copied().unwrap_or(f64::NAN))
+                }),
+                w,
+            })
+        })
+        .collect()
+}
+
+/// Whether two derivatives meet without a corner: both of some length, turning by no more
+/// than the angular zero.
+fn smooth(arrives: Vec3, leaves: Vec3) -> bool {
+    let (la, ll) = (arrives.length(), leaves.length());
+    if !(la > 0.0 && ll > 0.0) {
+        return false;
+    }
+    let cos = arrives.dot(leaves) / (la * ll);
+    let sin = arrives.cross(leaves).length() / (la * ll);
+    cos > 0.0 && sin <= EFF_ZERO_RAD
+}
+
+/// The unit tangent of `c` at `u`, from the span `side` says.
+fn unit_tangent(c: &NurbsCurve<3>, u: f64, side: Approach) -> Option<Vec3> {
+    let [_, d] = c.derivs::<2>(u, side).ok()?;
+    let t = Vec3::from_array(d).normalized()?.as_vec();
+    t.is_finite().then_some(t)
+}
+
+/// The eight-point Gauss-Legendre rule on `[-1, 1]`.
+const GAUSS_8: [(f64, f64); 8] = [
+    (-0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+    (-0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
+    (-0.525_532_409_916_329, 0.313_706_645_877_887_3),
+    (-0.183_434_642_495_649_8, 0.362_683_783_378_362),
+    (0.183_434_642_495_649_8, 0.362_683_783_378_362),
+    (0.525_532_409_916_329, 0.313_706_645_877_887_3),
+    (0.796_666_477_413_626_7, 0.222_381_034_453_374_47),
+    (0.960_289_856_497_536_3, 0.101_228_536_290_376_26),
+];
+
+/// Twice the area the closed curve `c` sweeps about `n` (positive counter-clockwise), span by
+/// span ([`span_swept`]) over its knot spans.
+fn winding(c: &NurbsCurve<3>, n: Vec3) -> Option<f64> {
+    let origin = Vec3::from_array(*c.points().first()?);
+    let knots = c.knot_vector().knots();
+    let mut area = 0.0;
+    for pair in knots.windows(2) {
+        let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) else {
+            continue;
+        };
+        if a.is_nan() || b.is_nan() || b <= a {
+            continue;
+        }
+        area += span_swept(origin, n, a, b, |t| {
+            let [p, d] = c.derivs::<2>(t, Approach::Above).ok()?;
+            Some((Vec3::from_array(p), Vec3::from_array(d)))
+        })?;
+    }
+    area.is_finite().then_some(area)
+}
+
+/// Twice the area a curve sweeps about `n`, seen from `origin`, over its span from `a` to `b`
+/// (`∫ (p − origin) × p' · n`), from `at`, the curve's point and first derivative at a
+/// parameter: the triangle from `origin` over the span's chord, exact, plus the span's bulge
+/// from its chord by the eight-point Gauss rule (0 on a straight span however its parameter
+/// runs).
+fn span_swept(
+    origin: Vec3,
+    n: Vec3,
+    a: f64,
+    b: f64,
+    at: impl Fn(f64) -> Option<(Vec3, Vec3)>,
+) -> Option<f64> {
+    let (start, _) = at(a)?;
+    let (end, _) = at(b)?;
+    let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+    let mut bulge = 0.0;
+    for (x, w) in GAUSS_8 {
+        let (p, dp) = at(mid + half * x)?;
+        bulge += w * half * (p - start).cross(dp).dot(n);
+    }
+    Some((start - origin).cross(end - start).dot(n) + bulge)
+}
+
+/// The plane through `points` (a unit normal, either way round) when they all lie within
+/// [`PLANE_TOL`] of it: through their mean, spanned by the farthest point from it and the
+/// point that turns farthest from that.
+fn plane_of(points: &[Vec3]) -> Option<Vec3> {
+    let n = points.len();
+    if n < 3 {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)] // a count of control points
+    let mean = points.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / n as f64);
+    let far = points
+        .iter()
+        .map(|p| *p - mean)
+        .max_by(|a, b| a.length().total_cmp(&b.length()))?;
+    let normal = points
+        .iter()
+        .map(|p| far.cross(*p - mean))
+        .max_by(|a, b| a.length().total_cmp(&b.length()))?
+        .normalized()?
+        .as_vec();
+    points
+        .iter()
+        .all(|p| (*p - mean).dot(normal).abs() <= PLANE_TOL)
+        .then_some(normal)
+}
+
+/// Why an end section has no frame for an angle ([`AngleFrame::of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FrameFailure {
+    /// Its control points do not lie in one plane, or a closed section sweeps no area about
+    /// its normal.
+    OffPlane,
+    /// The free loft leaves along the plane, on the whole: no side towards the loft.
+    Flat,
+}
+
+/// The frame an end's angle turns in: the section plane's unit normal towards the loft and
+/// the section's winding about it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AngleFrame {
+    /// The plane's unit normal on the side the free loft leaves to.
+    pub(super) n: Vec3,
+    /// Whether the section winds counter-clockwise about `n` (an open section counts as one).
+    pub(super) counter: bool,
+}
+
+impl AngleFrame {
+    /// The frame of an end section from its control points `points`, the free loft's leaving
+    /// derivative at each into the loft (`leaves`, summed for the side), whether it closes,
+    /// and `winding`, twice the area it sweeps about a normal.
+    pub(super) fn of(
+        points: &[Vec3],
+        leaves: &[Vec3],
+        closed: bool,
+        winding: impl Fn(Vec3) -> Option<f64>,
+    ) -> Result<Self, FrameFailure> {
+        let plane = plane_of(points).ok_or(FrameFailure::OffPlane)?;
+        let height: f64 = leaves.iter().map(|l| l.dot(plane)).sum();
+        let n = if height > 0.0 {
+            plane
+        } else if height < 0.0 {
+            -plane
+        } else {
+            return Err(FrameFailure::Flat);
+        };
+        let counter = if closed {
+            winding(n)
+                .filter(|a| *a != 0.0)
+                .ok_or(FrameFailure::OffPlane)?
+                > 0.0
+        } else {
+            true
+        };
+        Ok(Self { n, counter })
+    }
+
+    /// The frame of the end section `section` that today's homogeneous derivatives `field`
+    /// (one per control point, into the loft) leave, and whether the section closes (its
+    /// first and last control points within the plane tolerance).
+    pub(super) fn of_end(
+        section: &NurbsCurve<3>,
+        field: &[Homogeneous],
+    ) -> Result<(Self, bool), FrameFailure> {
+        let points: Vec<Vec3> = section
+            .points()
+            .iter()
+            .map(|p| Vec3::from_array(*p))
+            .collect();
+        let leaves: Vec<Vec3> = field
+            .iter()
+            .zip(&points)
+            .enumerate()
+            .map(|(j, (l, p))| euclid(section, l, j, *p))
+            .collect();
+        let closed = match (points.first(), points.last()) {
+            (Some(a), Some(b)) => (*a - *b).length() < PLANE_TOL,
+            _ => false,
+        };
+        let frame = Self::of(&points, &leaves, closed, |n| winding(section, n))?;
+        Ok((frame, closed))
+    }
+
+    /// The section's outward normal in its plane at the unit tangent `t`: `t × n`
+    /// counter-clockwise (and for an open section), `n × t` otherwise.
+    pub(super) fn outward(&self, t: Vec3) -> Vec3 {
+        if self.counter {
+            t.cross(self.n)
+        } else {
+            self.n.cross(t)
+        }
+    }
+}
+
+/// The weight of `section`'s control point `j` (1 on a polynomial curve).
+fn weight_of(section: &NurbsCurve<3>, j: usize) -> f64 {
+    section
+        .weights()
+        .and_then(|w| w.get(j))
+        .copied()
+        .unwrap_or(1.0)
+}
+
+/// The Euclidean leaving derivative at `section`'s control point `j` (at `at`) of the
+/// homogeneous one `l`: `(l_xyz − at l_w) / w`.
+fn euclid(section: &NurbsCurve<3>, l: &Homogeneous, j: usize, at: Vec3) -> Vec3 {
+    (Vec3::from_array(l.xyz) - at * l.w) * (1.0 / weight_of(section, j))
+}
+
+/// The leaving derivatives `field` (one per control point of `section`, into the loft) turned
+/// by `angle` about the section's tangent ([module](self)), for the end `end`.
+fn turned_field(
+    section: &NurbsCurve<3>,
+    field: &[Homogeneous],
+    angle: f64,
+    end: End,
+) -> Result<Vec<Homogeneous>, LoftError> {
+    let off = || LoftError::Refused(LoftRefusal::LeaveOffPlane { end });
+    let flat = || LoftError::Refused(LoftRefusal::LeaveTurnedFlat { end });
+    let cpts = section.points();
+    if cpts.len() != field.len() {
+        return Err(LoftError::Defect(LoftDefect::Matching));
+    }
+    let weight = |j: usize| weight_of(section, j);
+    let euclid = |l: &Homogeneous, j: usize, at: Vec3| euclid(section, l, j, at);
+    let points: Vec<Vec3> = cpts.iter().map(|p| Vec3::from_array(*p)).collect();
+    let (frame, closed) = AngleFrame::of_end(section, field).map_err(|e| match e {
+        FrameFailure::OffPlane => off(),
+        FrameFailure::Flat => flat(),
+    })?;
+    let n = frame.n;
+    let outward = |t: Vec3| frame.outward(t);
+    let in_plane = |t: Vec3| (t - n * t.dot(n)).normalized().map(UnitVec3::as_vec);
+    let (sin, cos) = fmath::sin_cos(angle);
+    let inside = |l: Vec3, t: Vec3| {
+        let nn = outward(t);
+        let (al, h) = (l.dot(nn), l.dot(n));
+        t * l.dot(t) + nn * (al * cos + h * sin) + n * (h * cos - al * sin)
+    };
+    let p = section.degree();
+    let knots = section.knot_vector().knots();
+    let (Some(&u_min), Some(&u_max)) = (knots.first(), knots.last()) else {
+        return Err(off());
+    };
+    let last = cpts.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(field.len());
+    for (j, (l, at)) in field.iter().zip(&points).enumerate() {
+        let window = knots.get(j + 1..=j + p).ok_or_else(off)?;
+        #[allow(clippy::cast_precision_loss)] // a degree, at most 3
+        let greville = window.iter().sum::<f64>() / p.max(1) as f64;
+        // A control point the curve passes through (its knot repeated the degree times) can
+        // be a corner between two pieces.
+        let through = window.first() == window.last();
+        let (before, after) = if through {
+            let before = if j == 0 {
+                closed
+                    .then(|| unit_tangent(section, u_max, Approach::Below))
+                    .flatten()
+            } else {
+                unit_tangent(section, greville, Approach::Below)
+            };
+            let after = if j == last {
+                closed
+                    .then(|| unit_tangent(section, u_min, Approach::Above))
+                    .flatten()
+            } else {
+                unit_tangent(section, greville, Approach::Above)
+            };
+            (before.and_then(in_plane), after.and_then(in_plane))
+        } else {
+            let t = unit_tangent(section, greville, Approach::Above).and_then(in_plane);
+            (t, t)
+        };
+        let ll = euclid(l, j, *at);
+        let turned = match (before, after) {
+            (Some(a), Some(b)) if !smooth(a, b) => {
+                let (n1, n2) = (outward(a), outward(b));
+                let m = n.cross(n1);
+                let across = m.dot(n2);
+                if across.abs() < TURNED_BACK {
+                    // Pieces that turn back on each other: no plane meets both.
+                    inside(ll, b)
+                } else {
+                    let h = ll.dot(n);
+                    let (a1, a2) = (ll.dot(n1), ll.dot(n2));
+                    let (h1, h2) = (h * cos - a1 * sin, h * cos - a2 * sin);
+                    let same_side = h1 * h2;
+                    if same_side.is_nan() || same_side <= 0.0 {
+                        return Err(flat());
+                    }
+                    let mean = 0.5 * (h1 + h2);
+                    let (r1, r2) = (
+                        mean * (a1 * cos + h * sin) / h1,
+                        mean * (a2 * cos + h * sin) / h2,
+                    );
+                    let beta = (r2 - r1 * n1.dot(n2)) / across;
+                    n * mean + n1 * r1 + m * beta
+                }
+            }
+            (a, b) => inside(ll, b.or(a).ok_or_else(off)?),
+        };
+        // One rule for every point: the turned direction leaves into the loft.
+        let height = turned.dot(n);
+        if height.is_nan() || height <= 0.0 {
+            return Err(flat());
+        }
+        let xyz = turned * weight(j) + *at * l.w;
+        let back = Homogeneous {
+            xyz: xyz.to_array(),
+            w: l.w,
+        };
+        if !(back.xyz.iter().all(|c| c.is_finite()) && back.w.is_finite()) {
+            return Err(flat());
+        }
+        out.push(back);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scx_nurbs::KnotVector;
+
+    const UP: Vec3 = Vec3::new(0.0, 0.0, 1.0);
+
+    /// The skin through `curves` at `v` with no end condition, of degree `count − 1` up to 3.
+    fn free(wires: &CompatibleCurves<3>, v: &[f64]) -> NurbsSurface<3> {
+        let degree = (wires.count() - 1).min(DEGREE);
+        let open = Skin::Open {
+            start: Edge::Point,
+            end: Edge::Point,
+        };
+        skin(wires, v, degree, &open).unwrap().surface
+    }
+
+    /// `S_v` at `(u, v)`, from the spans `side` picks.
+    fn across(s: &NurbsSurface<3>, u: f64, v: f64, side: [Approach; 2]) -> Vec3 {
+        Vec3::from_array(s.jet::<1>([u, v], side).unwrap().get(0, 1).unwrap())
+    }
+
+    /// The 100 x 100 square in z = `z`, a closed polyline from (50, −50) counter-clockwise.
+    fn square(z: f64) -> NurbsCurve<3> {
+        let p = [
+            (50.0, -50.0),
+            (50.0, 50.0),
+            (-50.0, 50.0),
+            (-50.0, -50.0),
+            (50.0, -50.0),
+        ];
+        let knots = KnotVector::new(1, vec![0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0]).unwrap();
+        NurbsCurve::new(knots, p.iter().map(|&(x, y)| [x, y, z]).collect(), None).unwrap()
+    }
+
+    /// The circle of radius 30 in z = `z`, four rational quarters from −45 degrees: each
+    /// quarter's middle control point at `r √2` on its middle direction, of weight `cos 45`.
+    fn circle(z: f64) -> NurbsCurve<3> {
+        let (r, c) = (30.0, core::f64::consts::FRAC_1_SQRT_2);
+        let rim = |x: f64, y: f64| ([r * x, r * y, z], 1.0);
+        let apex = |x: f64, y: f64| ([r * x / c, r * y / c, z], c);
+        let all = [
+            rim(c, -c),
+            apex(1.0, 0.0),
+            rim(c, c),
+            apex(0.0, 1.0),
+            rim(-c, c),
+            apex(-1.0, 0.0),
+            rim(-c, -c),
+            apex(0.0, -1.0),
+            rim(c, -c),
+        ];
+        let knots = KnotVector::new(
+            2,
+            vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+        )
+        .unwrap();
+        NurbsCurve::new(
+            knots,
+            all.iter().map(|&(p, _)| p).collect(),
+            Some(all.iter().map(|&(_, w)| w).collect()),
+        )
+        .unwrap()
+    }
+
+    /// The pin's turned field creases a circle's walls at its double knots
+    /// (`bug:loft-leave-creases-circles`, PF980): the fields of a quarter's middle point, its
+    /// end and the next middle are turned about each point's own tangent, so they leave the
+    /// line the circle's points keep. Two circles 75 apart, both ends at -20 degrees and strength 1.2: the walls
+    /// meet at u = 0.25 at no angle on the sections and at about 10 degrees half way. Kept as
+    /// the pin builds it (parity); this test turns when the field is mended.
+    #[test]
+    fn a_leave_creases_a_circle_at_its_knots_as_the_pin_does() {
+        let wires = CompatibleCurves::from_curves(&[circle(0.0), circle(75.0)]).unwrap();
+        let v = [0.0, 1.0];
+        let today = free(&wires, &v);
+        let l = Leave {
+            angle: -20f64.to_radians(),
+            strength: 1.2,
+        };
+        let s = left(&wires, &v, &today, [l; 2]).unwrap().surface;
+        let crease = |at: f64| {
+            let n = |side| {
+                let j = s.jet::<1>([0.25, at], [side, Approach::Above]).unwrap();
+                let a = Vec3::from_array(j.get(1, 0).unwrap());
+                let n = a.cross(Vec3::from_array(j.get(0, 1).unwrap()));
+                n / n.length()
+            };
+            n(Approach::Below).cross(n(Approach::Above)).length()
+        };
+        assert!(crease(0.0) < 1e-12);
+        assert!(crease(0.5) > 0.15, "{}", crease(0.5));
+    }
+
+    /// At angle 0 and strength 1 on both ends the conditioned skin is the free one to rounding,
+    /// through two, three and five quarter circles (the pin's
+    /// `default_leaves_give_todays_skin`).
+    #[test]
+    fn default_leaves_give_the_free_skin() {
+        let all = [(0.0, 2.0), (3.0, 2.5), (5.0, 1.5), (9.0, 3.0), (10.0, 2.0)];
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = |(z, r): (f64, f64)| {
+            let knots = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            NurbsCurve::new(
+                knots,
+                vec![[r, 0.0, z], [r, r, z], [0.0, r, z]],
+                Some(vec![1.0, c, 1.0]),
+            )
+            .unwrap()
+        };
+        for count in [2, 3, 5] {
+            let curves: Vec<_> = all[..count].iter().map(|&s| quarter(s)).collect();
+            let wires = CompatibleCurves::from_curves(&curves).unwrap();
+            let v: Vec<f64> = all[..count]
+                .iter()
+                .map(|&(z, _)| z / all[count - 1].0)
+                .collect();
+            let today = free(&wires, &v);
+            let s = left(&wires, &v, &today, [Leave::default(); 2])
+                .unwrap()
+                .surface;
+            assert_eq!(s.degree(ParamAxis::V), 3);
+            for i in 0..=10 {
+                for j in 0..=10 {
+                    let uv = [f64::from(i) / 10.0, f64::from(j) / 10.0];
+                    let side = [Approach::Above; 2];
+                    let p = Vec3::from_array(s.point(uv, side).unwrap());
+                    let q = Vec3::from_array(today.point(uv, side).unwrap());
+                    assert!((p - q).length() < 1e-9, "{count} sections at {uv:?}");
+                }
+            }
+        }
+    }
+
+    /// The square (z = 0) lofted to the circle (z = 80), the square end at 30 degrees. At the
+    /// middle of a side the skin leaves turned by exactly 30 degrees about the side from the
+    /// free ruled skin, outward; at a corner the two walls share one derivative across the
+    /// section, and each wall's tangent plane is turned by 30 degrees about its own side (the
+    /// pin's `an_angle_turns_a_square_end_about_its_sides`).
+    #[test]
+    fn an_angle_turns_a_square_end_about_its_sides() {
+        let wires = CompatibleCurves::from_curves(&[square(0.0), circle(80.0)]).unwrap();
+        let v = [0.0, 1.0];
+        let today = free(&wires, &v);
+        let turn = 30f64.to_radians();
+        let leaves = [
+            Leave {
+                angle: turn,
+                strength: 1.0,
+            },
+            Leave::default(),
+        ];
+        let s = left(&wires, &v, &today, leaves).unwrap().surface;
+        let tilt = |d: Vec3, out: Vec3| fmath::atan2(d.dot(out), d.dot(UP));
+        let (east, north) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let above = [Approach::Above; 2];
+        let (now, was) = (
+            across(&s, 0.125, 0.0, above),
+            across(&today, 0.125, 0.0, above),
+        );
+        assert!(
+            (tilt(now, east) - tilt(was, east) - turn).abs() < 1e-9,
+            "{now:?} {was:?}"
+        );
+        let below = [Approach::Below, Approach::Above];
+        let (l, r) = (across(&s, 0.25, 0.0, below), across(&s, 0.25, 0.0, above));
+        assert!((l - r).length() < 1e-9 * l.length(), "{l:?} {r:?}");
+        let was = across(&today, 0.25, 0.0, below);
+        for out in [east, north] {
+            assert!(
+                (tilt(l, out) - tilt(was, out) - turn).abs() < 1e-9,
+                "{out:?}: {l:?} {was:?}"
+            );
+        }
+    }
+
+    /// The mirror at the last section: the circle (z = 0) lofted to the square (z = 80), the
+    /// square end at 30 degrees and strength 1.5. At the middle of the side x = 50 the skin
+    /// leaves the square into the loft turned by exactly 30 degrees outward from the free
+    /// skin's, and its part square to the side is 1.5 times the free one's (the pin's
+    /// `a_leave_at_the_last_section_acts_as_at_the_first`).
+    #[test]
+    fn a_leave_at_the_last_section_acts_as_at_the_first() {
+        let wires = CompatibleCurves::from_curves(&[circle(0.0), square(80.0)]).unwrap();
+        let v = [0.0, 1.0];
+        let today = free(&wires, &v);
+        let turn = 30f64.to_radians();
+        let leaves = [
+            Leave::default(),
+            Leave {
+                angle: turn,
+                strength: 1.5,
+            },
+        ];
+        let s = left(&wires, &v, &today, leaves).unwrap().surface;
+        let side = [Approach::Above, Approach::Below];
+        let into = |surface: &NurbsSurface<3>| -across(surface, 0.125, 1.0, side);
+        let (now, was) = (into(&s), into(&today));
+        let (down, east) = (-UP, Vec3::new(1.0, 0.0, 0.0));
+        let tilt = |d: Vec3| fmath::atan2(d.dot(east), d.dot(down));
+        assert!(
+            (tilt(now) - tilt(was) - turn).abs() < 1e-9,
+            "{now:?} {was:?}"
+        );
+        let square_to = |d: Vec3| Vec3::new(d.x, 0.0, d.z).length();
+        assert!(
+            (square_to(now) - 1.5 * square_to(was)).abs() < 1e-9 * square_to(was),
+            "{now:?} {was:?}"
+        );
+    }
+
+    /// The winding an end's outward normal is taken from depends on the section, not on how
+    /// its parameter runs: a straight-sided loop through (0, 0), (4, 0), (4, 4), (2, 1),
+    /// (0, 4) sweeps twice the area 20 about +z whether its control points weigh 1 each or
+    /// 0.002, 50, 0.002, 0.002, 50, 0.002 (the pin's
+    /// `the_winding_of_a_section_does_not_follow_its_weights`).
+    #[test]
+    fn the_winding_of_a_section_does_not_follow_its_weights() {
+        use scx_nurbs::KnotVector;
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [4.0, 4.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [0.0, 4.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ];
+        let knots = KnotVector::new(1, vec![0.0, 0.0, 0.2, 0.4, 0.6, 0.8, 1.0, 1.0]).unwrap();
+        for weights in [[1.0; 6], [0.002, 50.0, 0.002, 0.002, 50.0, 0.002]] {
+            let c =
+                NurbsCurve::new(knots.clone(), corners.to_vec(), Some(weights.to_vec())).unwrap();
+            let area = winding(&c, Vec3::new(0.0, 0.0, 1.0)).unwrap();
+            assert!((area - 20.0).abs() < 1e-9, "{weights:?}: {area}");
+        }
+    }
+}

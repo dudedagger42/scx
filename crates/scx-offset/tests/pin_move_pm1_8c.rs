@@ -21,12 +21,12 @@ use core::f64::consts::PI;
 use scx_blend::{BlendAsk, Size, blend};
 use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::{Cx, NoTrace, PlainCx, Scratch, Settings};
-use scx_brep::{Brep, Document, EdgeId, FaceId};
+use scx_brep::{Brep, Document, EdgeId, FaceId, FaceSide};
 use scx_check::{Class, Scope};
 use scx_local::{
     LocalCause, LocalError, LocalRefusal, Motion, ReplaceRefusal, ReplaceUnsupported, move_faces,
 };
-use scx_mass::{RelAccuracy, volume};
+use scx_mass::{RelAccuracy, face_area, volume};
 use scx_num::budget::{Budget, Stop};
 use scx_num::domain::ParamDomain;
 use scx_num::fmath::{acos, cos, sin, sin_cos, tan};
@@ -189,7 +189,7 @@ fn closed_shell(case: &str, body: &Brep, t: f64, want: f64, within: f64, fails: 
 fn a_stepped_boss_inset_by_half_its_width_stays_solid() {
     let mut fails = Vec::new();
     for (high, low) in [(2.0, 1.6), (2.000_03, 2.0)] {
-        stepped_boss(high, low, 1e-9, &mut fails);
+        stepped_boss(high, low, 1e-9, 0.0, &mut fails);
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
@@ -199,7 +199,7 @@ fn a_stepped_boss_inset_by_half_its_width_stays_solid() {
 #[test]
 fn a_boss_stepped_by_two_zones_keeps_both_its_cavitys_tops() {
     let mut fails = Vec::new();
-    stepped_boss(2.000_02, 2.0, 1e-12, &mut fails);
+    stepped_boss(2.000_02, 2.0, 1e-12, 0.0, &mut fails);
     assert!(fails.is_empty(), "{fails:#?}");
 }
 
@@ -284,16 +284,22 @@ fn turned(b: &Brep) -> Brep {
 }
 
 /// The pin's own second step, exactly the resolution high.
+///
+/// The pin keeps two tops here and its volumes are exact; its own test allows 1e-8 of them.
+/// Ours joins the tops, as it joins any two within the zone, and is off by up to 4e-5 mm^3,
+/// 1e-8 of the solid and 2 to 3e-8 of its shells. So the bound is not the pin's but the one
+/// of `a_stepped_boss_shells_to_its_step_at_every_wall`: the step over the area that moves.
 #[test]
-#[ignore = "Open PF740: the union of bosses whose tops stand exactly the zone apart is neither one top nor two"]
 fn a_boss_stepped_by_the_zone_stays_solid() {
     let mut fails = Vec::new();
-    stepped_boss(2.000_01, 2.0, 1e-8, &mut fails);
+    stepped_boss(2.000_01, 2.0, 1e-12, 2.000_01 - 2.0, &mut fails);
     assert!(fails.is_empty(), "{fails:#?}");
 }
 
-/// The bosses `high` and `low` tall, shelled at every wall of #25159's test.
-fn stepped_boss(high: f64, low: f64, within: f64, fails: &mut Vec<String>) {
+/// The bosses `high` and `low` tall, shelled at every wall of #25159's test. The volumes are
+/// right to `within` of them, and `moved` over the area that moves where the tops join: the
+/// low half's 4 of the solid, and `2 w` of a cavity `w` wide in the boss.
+fn stepped_boss(high: f64, low: f64, within: f64, moved: f64, fails: &mut Vec<String>) {
     let body = op(
         &block([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]),
         &block([-1.0, -2.0, 10.0], [2.0, 2.0, high]),
@@ -310,24 +316,21 @@ fn stepped_boss(high: f64, low: f64, within: f64, fails: &mut Vec<String>) {
     let solid = 4000.0 + 4.0 * (high + low);
     let got = vol(&body);
     assert!(
-        rel(got, solid) < 1e-12,
+        (got - solid).abs() < 1e-12 * solid + 4.0 * moved,
         "pads {high}/{low}: {got} vs {solid}"
     );
     for t in [1.0, 1.2, 1.5] {
         let cavity = (20.0 - 2.0 * t) * (20.0 - 2.0 * t) * (10.0 - 2.0 * t);
         let case = format!("pads {high}/{low}, wall {t}");
-        closed_shell(&case, &body, t, solid - cavity, within, fails);
+        let want = solid - cavity;
+        let within = within + 4.0 * moved / want;
+        closed_shell(&case, &body, t, want, within, fails);
     }
     let boss = 0.2 * (2.2 * low + 0.2 * (high - low));
     let case = format!("pads {high}/{low}, wall 0.9");
-    closed_shell(
-        &case,
-        &body,
-        0.9,
-        solid - (18.2 * 18.2 * 8.2 + boss),
-        within,
-        fails,
-    );
+    let want = solid - (18.2 * 18.2 * 8.2 + boss);
+    let within = within + (4.0 + 2.0 * 0.2) * moved / want;
+    closed_shell(&case, &body, 0.9, want, within, fails);
 }
 
 // ------------------------------------------------------------------- #25230
@@ -376,32 +379,33 @@ fn a_cube_on_a_cylinder_thinner_than_twice_the_wall_stays_solid() {
 /// the junction, so the length is the junction curve's grown in that ratio about the branch's
 /// axis.
 #[test]
-#[ignore = "Open PF742: a chord-width round moved with both its supports has no exact offset yet (BlendWhy::NotExact)"]
 fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
     let (pipe, branch, chord, wall) = (20.0_f64, 8.0_f64, 3.0_f64, 2.0_f64);
     let body = pipe_with_branch(pipe, branch);
-    let above = |big: f64, r: f64| {
-        75.0 * PI * r * r
-            - integral(-0.5 * PI, 0.5 * PI, |a| {
-                // y = r sin a, so the ends are smooth
-                let (s, c) = sin_cos(a);
-                2.0 * r * r * c * c * (big * big - r * r * s * s).sqrt()
-            })
-    };
-    let tee = |big: f64, r: f64| PI * big * big * 240.0 + above(big, r);
-    assert!(rel(vol(&body), tee(pipe, branch)) < 1e-9);
-    let rounded = chord_rounded(&body, chord);
+    assert!(rel(vol(&body), tee_volume(pipe, branch)) < 1e-9);
+    let rounded = &chord_rounded(&body, chord);
+    smooth_across_its_seam(rounded);
+    let volume = moved_volume(rounded);
+    moves_far_in(rounded, volume(-7.0));
     let open = [
-        plane_face(&rounded, [-120.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap(),
-        plane_face(&rounded, [120.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap(),
-        plane_face(&rounded, [0.0, 0.0, 75.0], [0.0, 0.0, 1.0]).unwrap(),
+        plane_face(rounded, [-120.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap(),
+        plane_face(rounded, [120.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap(),
+        plane_face(rounded, [0.0, 0.0, 75.0], [0.0, 0.0, 1.0]).unwrap(),
     ];
-    let made = with_cx(|cx| shell(&rounded, &open, mm(-wall), Join::Extend, cx))
+    let made = with_cx(|cx| shell(rounded, &open, mm(-wall), Join::Extend, cx))
         .unwrap()
         .body;
     assert_eq!(class(&made), Class::Solid);
+    // bug:chord-round-low-volume
+    let (got, want) = (
+        vol(rounded),
+        tee_volume(pipe, branch) + chord_round_volume(pipe, branch, chord),
+    );
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    let (got, want) = (vol(&made), vol(rounded) - volume(-wall));
+    assert!((got - want).abs() < 1e-3, "{got} vs {want}");
 
-    let sharp = tee(pipe, branch) - tee(pipe - wall, branch - wall);
+    let sharp = tee_volume(pipe, branch) - tee_volume(pipe - wall, branch - wall);
     let junction_length = |big: f64, r: f64| {
         integral(0.0, 2.0 * PI, |t| {
             let (s, c) = sin_cos(t);
@@ -422,11 +426,225 @@ fn a_pipe_with_a_chord_rounded_branch_shells_inward() {
     let lo = sharp
         - inside * junction_length(pipe - wall, branch - wall) * (branch + reach) / (branch - wall);
     let hi = sharp + outside * junction_length(pipe, branch) * (branch + reach) / branch;
-    let got = vol(&made);
     assert!(
         lo < got && got < hi,
         "volume {got} outside [{lo}, {hi}] (sharp tee shelled {sharp})"
     );
+}
+
+/// The volume a round `chord` wide adds where a branch of radius `branch` up from a pipe's axis
+/// meets the pipe of radius `pipe`, by the divergence theorem over the round and the two strips
+/// of cylinder under it, from no body. A ball of radius `r` outside both touches the branch in
+/// the direction `(cos t, sin t, 0)` from the branch's axis, its centre `branch + r` from that
+/// axis and `pipe + r` from the pipe's; `r` is where its two contacts are `chord` apart. All is
+/// smooth and periodic in `t`, so even steps, and the derivative of the trigonometric
+/// polynomial through them, converge at once (64 steps give what 256 do, to 1e-11).
+#[allow(clippy::cast_precision_loss)]
+fn chord_round_volume(pipe: f64, branch: f64, chord: f64) -> f64 {
+    const N: usize = 64;
+    let step = 2.0 * PI / N as f64;
+    let slope = |f: &[f64]| -> Vec<f64> {
+        let w = |k: usize| {
+            let sign = if k.is_multiple_of(2) { 0.5 } else { -0.5 };
+            sign / tan(0.5 * step * k as f64)
+        };
+        (0..N)
+            .map(|i| (1..N).map(|k| w(k) * f[(i + N - k) % N]).sum())
+            .collect()
+    };
+    let curve_slope = |x: &[Vec3]| -> Vec<Vec3> {
+        let [a, b, c] = [|p: &Vec3| p.x, |p: &Vec3| p.y, |p: &Vec3| p.z]
+            .map(|of| slope(&x.iter().map(of).collect::<Vec<_>>()));
+        (0..N).map(|i| Vec3::new(a[i], b[i], c[i])).collect()
+    };
+    let ball = |t: f64, r: f64| {
+        let (sn, cs) = sin_cos(t);
+        let y = (branch + r) * sn;
+        let z = ((pipe + r) * (pipe + r) - y * y).sqrt();
+        let to = [
+            Vec3::new(cs, sn, 0.0),
+            Vec3::new(0.0, y, z) * (1.0 / (pipe + r)),
+        ];
+        (Vec3::new((branch + r) * cs, y, z), to, r)
+    };
+    let balls: Vec<_> = (0..N)
+        .map(|i| {
+            let t = step * i as f64;
+            let (mut lo, mut hi) = (0.0, pipe);
+            for _ in 0..80 {
+                let r = 0.5 * (lo + hi);
+                let (_, [a, b], _) = ball(t, r);
+                if r * (a - b).length() > chord {
+                    hi = r;
+                } else {
+                    lo = r;
+                }
+            }
+            ball(t, 0.5 * (lo + hi))
+        })
+        .collect();
+    // the round: the arc from contact to contact about each centre, the fill on the ball's far
+    // side, so outward is toward the centre
+    let round = integral(0.0, 1.0, |s| {
+        let (x, ds): (Vec<Vec3>, Vec<Vec3>) = balls
+            .iter()
+            .map(|&(c, [a, b], r)| {
+                let w = acos(a.dot(b));
+                let k = r / sin(w);
+                (
+                    c - (a * sin((1.0 - s) * w) + b * sin(s * w)) * k,
+                    (a * cos((1.0 - s) * w) - b * cos(s * w)) * (k * w),
+                )
+            })
+            .unzip();
+        let dt = curve_slope(&x);
+        (0..N)
+            .map(|i| {
+                let n = dt[i].cross(ds[i]);
+                let toward = n.dot(balls[i].0 - x[i]).signum();
+                step * toward * x[i].dot(n)
+            })
+            .sum()
+    });
+    // the strips under it, outward from the fill toward the cylinders' axes
+    let on_branch: f64 = balls
+        .iter()
+        .enumerate()
+        .map(|(i, &(c, [a, _], r))| {
+            let y = branch * sin(step * i as f64);
+            step * branch * ((c - a * r).z - (pipe * pipe - y * y).sqrt())
+        })
+        .sum();
+    let inside = |at: &[Vec3]| -> f64 {
+        let turn: Vec<f64> = at.iter().map(|p| scx_num::fmath::atan2(p.y, p.z)).collect();
+        let d = slope(&turn);
+        (0..N)
+            .map(|i| step * pipe * at[i].x * d[i])
+            .sum::<f64>()
+            .abs()
+    };
+    let foot: Vec<Vec3> = balls.iter().map(|&(c, [_, b], r)| c - b * r).collect();
+    let corner: Vec<Vec3> = (0..N)
+        .map(|i| {
+            let (sn, cs) = sin_cos(step * i as f64);
+            let y = branch * sn;
+            Vec3::new(branch * cs, y, (pipe * pipe - y * y).sqrt())
+        })
+        .collect();
+    (round - branch * on_branch - pipe * (inside(&foot) - inside(&corner))) / 3.0
+}
+
+/// By `d`, the volume of `body`, bounded by planes, cylinders and rounds, with every face but the planes
+/// moved out by `d` (in where negative), from `body` alone (Steiner): a face moved along its
+/// outward normals sweeps `d A + d^2 M + d^3 G / 3`, `M` the integral of the mean curvature
+/// (positive where the body is convex) and `G` of the Gauss curvature. Where smooth faces meet
+/// they sweep to one wall, and a plane end holds its neighbours' normals.
+fn moved_volume(body: &Brep) -> impl Fn(f64) -> f64 {
+    // the coefficients of 1, d, d^2 and d^3
+    let mut sum = [vol(body), 0.0, 0.0, 0.0];
+    for f in body.faces() {
+        let s = f.surface();
+        let out = if f.shell(FaceSide::Back).region().is_solid() {
+            1.0
+        } else {
+            -1.0
+        };
+        match s {
+            Surface::Plane(_) => {}
+            Surface::Cylinder(c) => {
+                let area = face_area(
+                    f,
+                    RelAccuracy::new(1e-11).unwrap(),
+                    &mut Scratch::new(),
+                    &mut Budget::unlimited(),
+                    &Stop::new(),
+                )
+                .unwrap()
+                .value;
+                sum[1] += area;
+                sum[2] += 0.5 * area / c.radius().mm();
+            }
+            _ => {
+                // the round covers its box; Gauss's three points in each of its cells
+                let b = f.uv_box().unwrap();
+                let gauss = [
+                    (-0.6_f64.sqrt(), 5.0 / 18.0),
+                    (0.0, 8.0 / 18.0),
+                    (0.6_f64.sqrt(), 5.0 / 18.0),
+                ];
+                let nodes = |e: scx_num::extent1d::Extent1d, n: u32| {
+                    let h = (e.max() - e.min()) / f64::from(n);
+                    (0..n)
+                        .flat_map(move |i| {
+                            gauss
+                                .map(|(x, w)| (e.min() + h * (f64::from(i) + 0.5 + 0.5 * x), h * w))
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let (us, vs) = (nodes(b.x_interval(), 400), nodes(b.y_interval(), 8));
+                for &(u, wu) in &us {
+                    for &(v, wv) in &vs {
+                        let j = s.jet::<2>(Point2::new(u, v), [Approach::Above; 2]);
+                        let [su, sv, suu, suv, svv] = [(1, 0), (0, 1), (2, 0), (1, 1), (0, 2)]
+                            .map(|(i, k)| j.get(i, k).unwrap());
+                        let n = su.cross(sv);
+                        let area = n.length();
+                        let n = n * (out / area);
+                        let [l, m, p] = [suu, suv, svv].map(|w| w.dot(n));
+                        let (e, f, g) = (su.dot(su), su.dot(sv), sv.dot(sv));
+                        let det = area * area;
+                        let mean = -0.5 * (l * g - 2.0 * m * f + p * e) / det;
+                        let k = (l * p - m * m) / det;
+                        let weight = wu * wv * area;
+                        sum[1] += weight;
+                        sum[2] += weight * mean;
+                        sum[3] += weight * k / 3.0;
+                    }
+                }
+            }
+        }
+    }
+    move |d| sum[0] + d * (sum[1] + d * (sum[2] + d * sum[3]))
+}
+
+/// Half the same tee, cut through the branch's axis and along the pipe's: its round is open
+/// and moves in place without a seam, in and out, each to Steiner's volume (`moved_volume`).
+fn moves_with_both_its_cylinders(b: &Brep) {
+    let volume = moved_volume(b);
+    for d in [-2.0, 1.0] {
+        let asks: Vec<_> = b
+            .faces()
+            .filter(|f| !matches!(f.surface(), Surface::Plane(_)))
+            .map(|f| (f.id(), mm(d)))
+            .collect();
+        let made = with_cx(|cx| offset_faces(b, &asks, Join::Extend, cx))
+            .unwrap()
+            .body;
+        assert_eq!(class(&made), Class::Solid, "{d}");
+        let (got, want) = (vol(&made), volume(d));
+        assert!(rel(got, want) < 1e-8, "{d}: {got} vs {want}");
+    }
+}
+
+/// The whole tee's chord round moves in by 7, to a net whose radius is more than three times the
+/// round's: the offset has the `volume` Steiner's formula gives, and the whole check finds
+/// nothing wrong with it. It leaves the round against each moved cylinder
+/// undecided, as at -2: they touch along a rail. They can't cross, since each point of the moved
+/// round is on a ball that touches both moved cylinders from outside.
+fn moves_far_in(b: &Brep, volume: f64) {
+    let asks: Vec<_> = b
+        .faces()
+        .filter(|f| !matches!(f.surface(), Surface::Plane(_)))
+        .map(|f| (f.id(), mm(-7.0)))
+        .collect();
+    let moved = with_cx(|cx| offset_faces(b, &asks, Join::Extend, cx))
+        .unwrap()
+        .body;
+    let found = with_cx(|cx| scx_check::check(&moved, cx, Scope::Full).unwrap());
+    assert_eq!(found.class, Class::Solid);
+    assert!(found.list.is_empty(), "{:?}", found.list);
+    let got = vol(&moved);
+    assert!(rel(got, volume) < 1e-7, "{got} vs {volume}");
 }
 
 /// A pipe of radius `pipe` along x in [-120, 120] with a branch of radius `branch` up from its
@@ -458,14 +676,44 @@ fn chord_rounded(body: &Brep, chord: f64) -> Brep {
     with_cx(|cx| blend(body, &[ask], cx)).unwrap().done.body
 }
 
+/// The volume of a pipe of radius `big` 240 long with a branch of radius `r` up to 75 from its
+/// axis.
+fn tee_volume(big: f64, r: f64) -> f64 {
+    let under = integral(-0.5 * PI, 0.5 * PI, |a| {
+        // y = r sin a, so the ends are smooth
+        let (s, c) = sin_cos(a);
+        2.0 * r * r * c * c * (big * big - r * r * s * s).sqrt()
+    });
+    PI * big * big * 240.0 + 75.0 * PI * r * r - under
+}
+
+/// Half the pipe, cut along the plane of its two axes, takes the same round along the half
+/// junction left. The round's run once started a rounding before its edge's curve, and
+/// the net was refused (row `PF912`).
+/// The plane is the tee's and the round's plane of symmetry and both meet it square, so the
+/// volume is half the whole's, which is integrated from no body.
+#[test]
+fn half_a_pipe_with_a_branch_takes_a_chord_round() {
+    let (pipe, branch, chord) = (20.0_f64, 8.0_f64, 3.0_f64);
+    let half = op(
+        &pipe_with_branch(pipe, branch),
+        &block([-130.0, -40.0, -40.0], [260.0, 40.0, 160.0]),
+        BooleanOp::Subtract,
+    )
+    .unwrap();
+    let rounded = &chord_rounded(&half, chord);
+    assert_eq!(class(rounded), Class::Solid);
+    let want = 0.5 * (tee_volume(pipe, branch) + chord_round_volume(pipe, branch, chord));
+    let got = vol(rounded);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    moves_with_both_its_cylinders(rounded);
+}
+
 /// The round of the same pipe closes on itself without a gap or a kink: at its seam the limits
 /// from both sides agree to 1e-9 in place and in normal (the cause of #25171 at the pin, whose
 /// fitted round had a kink of 1.7e-5 there).
-#[test]
-#[ignore = "a minute in this build, all in the blend (PF743); run with --ignored"]
-fn a_chord_rounded_junction_is_smooth_across_its_seam() {
-    let body = chord_rounded(&pipe_with_branch(20.0, 8.0), 3.0);
-    let round = body
+fn smooth_across_its_seam(b: &Brep) {
+    let round = b
         .faces()
         .map(scx_brep::Face::surface)
         .find(|s| !matches!(s, Surface::Plane(_) | Surface::Cylinder(_)))

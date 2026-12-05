@@ -424,6 +424,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "scx-forms"
+version = "0.1.0"
+dependencies = [
+ "scx-curve",
+ "scx-num",
+ "scx-nurbs",
+ "scx-nurbs-surface",
+ "scx-surface",
+]
+
+[[package]]
 name = "scx-frames"
 version = "0.1.0"
 dependencies = [
@@ -511,6 +522,7 @@ dependencies = [
 name = "scx-local"
 version = "0.1.0"
 dependencies = [
+ "scx-algo",
  "scx-bodyq",
  "scx-boolean",
  "scx-brep",
@@ -656,6 +668,7 @@ dependencies = [
  "scx-num",
  "scx-nurbs",
  "scx-planar",
+ "scx-stitch",
  "scx-surface",
  "scx-testkit",
 ]
@@ -853,6 +866,7 @@ dependencies = [
  "scx-nurbs",
  "scx-nurbs-surface",
  "scx-planar",
+ "scx-record",
  "scx-ssi",
  "scx-surface",
 ]
@@ -910,10 +924,12 @@ name = "scx-weld"
 version = "0.1.0"
 dependencies = [
  "scx-algo",
+ "scx-bodyq",
  "scx-boolean",
  "scx-brep",
  "scx-check",
  "scx-curve",
+ "scx-local",
  "scx-make",
  "scx-mass",
  "scx-num",

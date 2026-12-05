@@ -438,14 +438,8 @@ fn every_corner_gets_a_route() {
                 CornerKind::End(_) => {
                     CornerRoute::Built(CornerEvent::End(scx_blend::EndKind::OnEndFace))
                 }
-                CornerKind::Turn if asks.len() == 1 => {
-                    CornerRoute::Built(CornerEvent::Turn(TurnKind::Mitre))
-                }
-                CornerKind::Turn => CornerRoute::ViaSetback {
-                    event: CornerEvent::Turn(TurnKind::Mitre),
-                    why: SetbackWhy::UnequalSizes,
-                    fallback: None,
-                },
+                // equal or not, a turn is mitred (row `PF933`)
+                CornerKind::Turn => CornerRoute::Built(CornerEvent::Turn(TurnKind::Mitre)),
                 // equal rounds meet on a sphere; x and y at 1 with z at 2 are a suitcase
                 // corner on a horn torus (row BL13)
                 CornerKind::Meet { .. } => CornerRoute::Built(CornerEvent::Ball),
@@ -500,7 +494,7 @@ fn twice(body: &Brep, asks: &[BlendAsk]) -> Blended {
 }
 
 #[test]
-fn a_three_two_mixed_corner_is_one_plane_through_the_unblended_edge() {
+fn a_three_two_mixed_corner_is_the_pin_s_three_sided_patch() {
     // the 3x2 (the L notch, row PT11e): the concave inside edge and one convex top edge
     // meet at (5, 5, h), the third edge (the top edge along y at x = 5) convex and not asked
     let h = 4.0;
@@ -530,10 +524,14 @@ fn a_three_two_mixed_corner_is_one_plane_through_the_unblended_edge() {
     for r in [0.5, 1.0, 2.0] {
         let got = twice(&body, &[ask(vec![inside, top], r)]);
         let b = &got.done.body;
+        sound(b);
         // the fillet adds its section along the full height and the round takes its
-        // section off past x = 5 + r; the plane x + z = 5 + h then cuts the round's wedge
-        // before x = 5 + r and the fillet's above its top: their moments sum to r · section
-        close(vol(b), before + section(r) * (h - 5.0));
+        // section off past x = 5 + r; the plane x + z = 5 + h would cut the round's wedge
+        // before x = 5 + r and the fillet's above its top (their moments sum to r · section).
+        // The pin's patch (PF1104) bulges past that plane by the same share of r · section
+        // at every radius (the corner scales with r)
+        let plane = before + section(r) * (h - 5.0);
+        close(vol(b), plane + 1.349_417_008_15e-2 * section(r) * r);
         // the fillet's rail on the wall x = 5 meets the unblended edge (fv0), the rails
         // cross on the wall y = 5 (fv1), the round's top rail meets the edge's line past
         // the vertex (fv2); the round's far end stays
@@ -547,20 +545,12 @@ fn a_three_two_mixed_corner_is_one_plane_through_the_unblended_edge() {
             assert!(vertex_at(b, q), "r {r}: no vertex at {q:?}");
         }
         assert!(!vertex_at(b, p(5.0, 5.0, h)), "r {r}: the vertex stays");
-        // one corner face, the plane x + z = 5 + h
-        let corners = b
+        // one corner face, the pin's patch: a NURBS surface
+        let patches: Vec<_> = b
             .faces()
-            .filter(|f| match f.surface() {
-                Surface::Plane(pl) => {
-                    let fr = pl.frame();
-                    let n = Vec3::from(fr.z());
-                    n.cross(Vec3::new(1.0, 0.0, 1.0)).length() < 1e-9
-                        && (fr.origin().x + fr.origin().z - (5.0 + h)).abs() < 1e-9
-                }
-                _ => false,
-            })
-            .count();
-        assert_eq!(corners, 1, "r {r}");
+            .filter(|f| matches!(f.surface(), Surface::Nurbs(_)))
+            .collect();
+        assert_eq!(patches.len(), 1, "r {r}");
         // one face per asked edge, named by the asked plan's chain and ask
         assert_eq!(got.made.len(), 2);
         assert!(got.made.iter().all(|m| m.ask() == 0));

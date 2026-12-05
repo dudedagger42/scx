@@ -12,6 +12,7 @@ use crate::curve::{
     Elevation, Insertion, MISSING_POINT, check_finite, check_weights, split_weights,
 };
 use crate::point::{Control, Weighted};
+use crate::removal::Removal;
 use crate::{Approach, KnotVector, MAX_DEGREE, NurbsCurve, NurbsError, Result};
 
 /// `count` NURBS curves on one [`KnotVector`] (compatible curves): with
@@ -239,6 +240,33 @@ impl<const D: usize> CompatibleCurves<D> {
         }
     }
 
+    /// Every curve with one copy of the interior knot `u` removed by the equations of
+    /// insertion read backwards (A5.8, as [`NurbsCurve::remove_knot`] removes each copy),
+    /// rational curves on their homogeneous points. Uncertified: a curve the knot is not
+    /// smooth enough at for the removal moves, and the caller bounds how far (a surface's
+    /// removal certifies its lines together).
+    ///
+    /// # Errors
+    ///
+    /// As [`KnotVector::removed`] for `u` not strictly inside the domain or not a knot; the
+    /// checks of [`CompatibleCurves::new`] and [`CompatibleCurves::from_homogeneous`] for a
+    /// point that is not finite or a weight that is not positive.
+    pub fn without_knot(&self, u: f64) -> Result<Self> {
+        let (knots, plan) = Removal::of(&self.knots, u)?;
+        let n = self.knots.point_count();
+        match &self.rational {
+            None => {
+                let points = remove_each(&plan, &self.points, n)?;
+                Self::new(knots, self.count, points, None)
+            }
+            Some((weights, weighted)) => {
+                let points = remove_each(&plan, &homogeneous(weighted, weights), n)?;
+                let (weighted, weights) = split_weights(points);
+                Self::from_homogeneous(knots, self.count, weighted, weights)
+            }
+        }
+    }
+
     /// The pieces of every curve below and above `u`: [`NurbsCurve::split`] of each, with
     /// the same conditions and errors.
     pub fn split(&self, u: f64) -> Result<(Self, Self)> {
@@ -389,6 +417,15 @@ fn insert_each<P: Control>(plan: &Insertion<'_>, polygons: &[P], n: usize) -> Re
     for (polygon, edited) in lines(polygons, n).zip(out.chunks_exact_mut(m)) {
         plan.points_into(polygon, edited, &mut scratch)
             .ok_or(MISSING_POINT)?;
+    }
+    Ok(out)
+}
+
+/// The removal from each curve's polygon, the results one after another.
+fn remove_each<P: Control>(plan: &Removal<'_>, polygons: &[P], n: usize) -> Result<Vec<P>> {
+    let mut out = Vec::with_capacity(polygons.len().saturating_sub(polygons.len() / n.max(1)));
+    for polygon in lines(polygons, n) {
+        out.extend(plan.points(polygon)?);
     }
     Ok(out)
 }

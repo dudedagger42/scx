@@ -14,10 +14,12 @@
 //!   two surfaces has its loops written exact on the survivor's.
 //! - **Vertices.** An edge no kept face bounds goes, and a vertex no edge ends at; a
 //!   vertex left between two edges on one curve, bounding the same faces, goes too: the
-//!   edges are one. Two circles that are one circle in two frames are one curve.
+//!   edges are one, whichever way each is stored (lines and circles; PF904). Two circles that
+//!   are one circle in two frames are one curve.
 //! - **Shells.** Each set of kept faces connected across edges two faces bound bounds one
 //!   solid region, with a shell on each side: the shells of its lowest face of `a` where it
-//!   has one, else new ones. An edge more than two bound (the result touching itself or
+//!   has one, else new ones; the void one starts in the outside, whatever it bounded in `a`.
+//!   An edge more than two bound (the result touching itself or
 //!   another lump along a line) has its fins put in radial order, and the shells meeting
 //!   across each of its sectors are one ([`pinch`]). With more than one set, each shell
 //!   then goes to its region by its volume's sign and the shells holding it: a cavity's
@@ -27,13 +29,14 @@
 //!   keep a piece there, each such piece gets a point loop at the touch's vertex
 //!   ([`cells::touches`]).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use scx_brep::pcurve::moved_by_periods;
 use scx_brep::{
     Brep, Changes, Document, EdgeId, EdgeShape, EdgeUse, Entity, FaceId, FaceRecord, FaceSide,
     KeptUses, LoopRecord, Origin, PcurveWriteError, RegionId, ShellId, ShellRecord, UseGeom,
-    UvSide, VertexId,
+    UvSide, VertexId, turns_past_check,
 };
 use scx_curve::Curve;
 use scx_mass::Sign;
@@ -538,14 +541,27 @@ fn merge(
         if (f0.sense == f1.sense) != turned {
             continue;
         }
-        if (k0.side, k0.of) == (k1.side, k1.of) {
-            set.join(f0.face, f1.face);
-            continue;
-        }
         let (Some(v0), Some(v1)) = (m.draft.face(f0.face), m.draft.face(f1.face)) else {
             continue;
         };
         let (s0, s1) = (v0.surface(), v1.surface());
+        // Faces that meet only across their surface's seam are apart in uv: one face of them
+        // would be two regions. Where they meet along other edges too, those join them.
+        let seam = || {
+            let place = |f: scx_brep::Face<'_, _>| {
+                let u = f.uses().find(|u| u.record().edge == e)?;
+                use_mid(u.geom())
+            };
+            place(v0)
+                .zip(place(v1))
+                .is_some_and(|(p, q)| on_seam(s0, p, q))
+        };
+        if (k0.side, k0.of) == (k1.side, k1.of) {
+            if !seam() {
+                set.join(f0.face, f1.face);
+            }
+            continue;
+        }
         // On one surface, the material lies on one side where the natural normals agree and
         // the faces are turned alike, or they are opposite and the faces turned against each
         // other (a subtraction's turned piece beside a face of `a`, §14.35).
@@ -566,7 +582,7 @@ fn merge(
             // Faces of two operand faces on one procedural surface (a screw wall's pieces)
             // stay as the operand had them: their joined loops would need pcurves no
             // closed form writes and the fitter has no chart for (BO32).
-            _ if s0 == s1 => !turned && !matches!(s0, Surface::Procedural(_)),
+            _ if s0 == s1 => !turned && !matches!(s0, Surface::Procedural(_)) && !seam(),
             // A flat NURBS face beside a plane of the other operand it lies in (PF687). An
             // operand's own such edge stays, as the pin keeps every edge with no mate in the
             // other operand. The net's test comes first: it ends at the first control point
@@ -704,6 +720,21 @@ fn use_mid(g: &UseGeom) -> Option<Point2> {
     }
 }
 
+/// Whether an edge whose two uses on `s` are at `p` and `q` at one parameter is a seam no period
+/// takes away: the surface comes back to the edge's line from its other side, at another place
+/// in a direction in which it records no period (a closed net, `BO23c`, `PF872b`). An analytic
+/// surface comes back to a line only by a period.
+fn on_seam(s: &Surface, p: Point2, q: Point2) -> bool {
+    if !matches!(s, Surface::Nurbs(_) | Surface::Procedural(_)) {
+        return false;
+    }
+    let d = s.domain();
+    let apart = |x: &scx_num::domain::ParamDomain, a: f64, b: f64| {
+        x.period().is_none() && (a - b).abs() > SAME_UV
+    };
+    apart(&d.u, p.x, q.x) || apart(&d.v, p.y, q.y)
+}
+
 /// A use, by (face, loop, position).
 type At = (FaceId, usize, usize);
 
@@ -820,12 +851,16 @@ fn spliced(
             .face(at.0)
             .and_then(|v| v.record().loops.get(at.1)?.uses.get(at.2).cloned())
     };
-    // A surface with no period (a NURBS face whose `u` is bounded, BO23c): twins at two
-    // places are a seam's two sides, which no period moves together, so the seam stays.
-    let periodic = m.draft.face(survivor).is_some_and(|v| {
-        let d = v.surface().domain();
-        d.u.period().is_some() || d.v.period().is_some()
-    });
+    let surface = m.draft.face(survivor).ok_or_else(defect)?.surface().clone();
+    // Faces of one surface, turned alike, share their uv: a kept seam's two uses stay at their
+    // places, which no writer could tell apart from the edge alone.
+    let one_net = one_face
+        || matches!(surface, Surface::Nurbs(_))
+            && faces.iter().all(|&f| {
+                kept.get(&f).map(|k| k.back) == kept.get(&survivor).map(|k| k.back)
+                    && m.draft.face(f).is_some_and(|v| *v.surface() == surface)
+            });
+    let mut seam_kept = false;
     // The edges inside: both uses in the group, on two faces, at one place.
     let mut twin: BTreeMap<At, At> = BTreeMap::new();
     // A twin a period apart: the pieces meet across the face's seam, so the
@@ -859,7 +894,7 @@ fn spliced(
             poles.insert(p);
             poles.insert(q);
             shifted = true;
-        } else if one_face {
+        } else if one_net {
             let (Some(rp), Some(rq)) = (record(p), record(q)) else {
                 return Err(defect());
             };
@@ -867,7 +902,11 @@ fn spliced(
                 continue;
             };
             if mp.distance(mq) > SAME_UV {
-                if seams || !periodic {
+                if on_seam(&surface, mp, mq) {
+                    seam_kept = true;
+                    continue;
+                }
+                if seams && one_face {
                     continue;
                 }
                 shifted = true;
@@ -925,7 +964,7 @@ fn spliced(
             cycles.push(cycle);
         }
     }
-    if one_face && !shifted && slits.is_empty() {
+    if (one_face || seam_kept) && !shifted && slits.is_empty() {
         let mut loops = cycles
             .into_iter()
             .map(|c| {
@@ -943,7 +982,6 @@ fn spliced(
         }
         // The outer loop first: a loop proved counter-clockwise in uv before the others,
         // which keep the walk's order (EC2: a sampled polygon's area turns on a thin loop).
-        let surface = m.draft.face(survivor).ok_or_else(defect)?.surface().clone();
         let mut keyed: Vec<(bool, LoopRecord)> = loops
             .into_iter()
             .map(|lp| (lp.is_outer(&surface) == Some(true), lp))
@@ -967,7 +1005,6 @@ fn spliced(
                 .collect::<Result<Vec<_>, _>>()
         })
         .collect::<Result<_, _>>()?;
-    let surface = m.draft.face(survivor).ok_or_else(defect)?.surface().clone();
     // A plane has no pole: a collapsed edge a NURBS face merged into it brought (a side of its
     // net that is one point) goes. A lone vertex's loop is its one collapsed use, and stays.
     if matches!(surface, Surface::Plane(_)) {
@@ -997,7 +1034,10 @@ fn spliced(
         Err(PcurveWriteError::NeedsFit { .. })
             if !one_face
                 || match surface {
-                    Surface::Nurbs(_) => periodic,
+                    Surface::Nurbs(_) => {
+                        let d = surface.domain();
+                        d.u.period().is_some() || d.v.period().is_some()
+                    }
                     Surface::Procedural(_) => false,
                     _ => true,
                 } =>
@@ -1250,11 +1290,13 @@ fn vertices(m: &mut Imprint) {
 }
 
 /// Joins two edges that meet at a vertex no other edge ends at, run on along one curve and
-/// bound the same faces the same way: the vertex goes.
+/// bound the same faces the same way, whichever way each line is stored: the vertex goes.
 ///
-/// Each join rewrites its faces' pcurves; the uses it did not change are kept from the
-/// face's last write ([`KeptUses`], PF34), so a face of `n` joins resolves each use about
-/// once rather than `n` times (a helix wall's joins made the union quadratic in the turns).
+/// Each join rewrites its faces' loops, resolving only the joined edge's uses: the others
+/// keep the pcurves and bounds the face holds ([`KeptUses`]). A face of `n` joins so writes
+/// each use about once rather than `n` times (PF34: a helix wall's joins made the union
+/// quadratic in the turns), and a joined top, with edges up to a zone off it and so without
+/// an exact pcurve, still loses the vertices on its straight runs (PF605).
 fn join_edges(ops: Operands<'_>, m: &mut Imprint, doc: Document) -> Result<(), BooleanError> {
     let mut kept = BTreeSet::new();
     let mut uses: BTreeMap<FaceId, KeptUses> = BTreeMap::new();
@@ -1366,27 +1408,108 @@ struct Join {
     faces: Vec<FaceId>,
 }
 
-fn join_plan(ops: Operands<'_>, m: &Imprint, v: VertexId, e0: EdgeId, e1: EdgeId) -> Option<Join> {
-    let (g0, g1) = (m.draft.edge(e0)?, m.draft.edge(e1)?);
-    // `first` runs into `v`, `second` out of it.
-    let (first, second) = if g0.ends()[1] == v && g1.ends()[0] == v {
-        (g0, g1)
-    } else if g1.ends()[1] == v && g0.ends()[0] == v {
-        (g1, g0)
-    } else {
-        return None;
-    };
-    if first.ends()[0] == v || second.ends()[1] == v {
+/// The one line two pieces of line lie on, `a` running into their vertex and `b` out of it,
+/// and its interval from `a`'s start to `b`'s end: `a`'s line if `keep_a`, else `b`'s. Both
+/// must run the same way, and every end of both lie within `reach` of that line.
+pub(crate) fn lines_run_on(
+    (l0, i0): (&scx_curve::Line, Extent1d),
+    (l1, i1): (&scx_curve::Line, Extent1d),
+    keep_a: bool,
+    reach: f64,
+) -> Option<(scx_curve::Line, Extent1d)> {
+    if l0.direction().dot(l1.direction()) <= 0.0 {
         return None;
     }
-    let key = |f: scx_brep::Fin| (f.face, f.sense == Sense::Forward);
-    let mut fa: Vec<_> = first.fins().map(key).collect();
-    let mut fb: Vec<_> = second.fins().map(key).collect();
+    let line = if keep_a { l0 } else { l1 };
+    let ends = [
+        l0.point(i0.min()),
+        l0.point(i0.max()),
+        l1.point(i1.min()),
+        l1.point(i1.max()),
+    ];
+    let off = |p: scx_num::vector3d::Point3| {
+        (p - line.origin()).cross(line.direction()).length() / line.direction().length()
+    };
+    if ends.into_iter().any(|p| off(p) > reach) {
+        return None;
+    }
+    // On the kept line: its parameter at the far end of the other.
+    let t = |p: scx_num::vector3d::Point3| {
+        (p - line.origin()).dot(line.direction()) / line.direction().length_squared()
+    };
+    let (s, e) = (t(l0.point(i0.min())), t(l1.point(i1.max())));
+    Some((*line, Extent1d::new(s, e)?))
+}
+
+/// The edge run the other way, `C'(t) = C(-t)`, its interval negated: exact for a line and a
+/// circle (the same points to the bit). `None` for every other curve.
+pub(crate) fn backwards(curve: &Curve, i: Extent1d) -> Option<(Curve, Extent1d)> {
+    let back = match curve {
+        Curve::Line(l) => Curve::Line(l.reversed()),
+        Curve::Circle(c) => Curve::Circle(c.reversed()),
+        _ => return None,
+    };
+    Some((back, Extent1d::new(-i.max(), -i.min())?))
+}
+
+/// How `e0` and `e1` become one at `v`, if they run on there.
+///
+/// Which way an edge is stored says nothing about the solid: a section line runs along the
+/// cross product of its planes' normals, which a mirror turns over against the operands' own
+/// edges. So where both run into `v`, or both out of it, the edge that goes is read
+/// [`backwards`] (PF904), its ends swapped and its fins' senses turned, and then tested as
+/// any other; the edge kept is never turned, so its uses' senses stand. Two pieces that fold
+/// back on each other have opposite directions once one is turned, and stay apart.
+fn join_plan(ops: Operands<'_>, m: &Imprint, v: VertexId, e0: EdgeId, e1: EdgeId) -> Option<Join> {
+    let (keep, gone) = (m.draft.edge(e0.min(e1))?, m.draft.edge(e0.max(e1))?);
+    let closed = |e: [VertexId; 2]| e[0] == e[1];
+    if closed(keep.ends()) || closed(gone.ends()) {
+        return None;
+    }
+    let runs_in = keep.ends()[1] == v;
+    let turned = runs_in == (gone.ends()[1] == v);
+    let (
+        Some(EdgeShape::Curve {
+            curve: ck,
+            interval: ik,
+        }),
+        Some(EdgeShape::Curve {
+            curve: cg,
+            interval: ig,
+        }),
+    ) = (keep.shape(), gone.shape())
+    else {
+        return None;
+    };
+    let (back, gone_ends);
+    let (cg, ig) = if turned {
+        back = backwards(cg, *ig)?;
+        gone_ends = [gone.ends()[1], gone.ends()[0]];
+        (&back.0, &back.1)
+    } else {
+        gone_ends = gone.ends();
+        (cg, ig)
+    };
+    let mut fa: Vec<_> = keep
+        .fins()
+        .map(|f| (f.face, f.sense == Sense::Forward))
+        .collect();
+    let mut fb: Vec<_> = gone
+        .fins()
+        .map(|f| (f.face, (f.sense == Sense::Forward) != turned))
+        .collect();
     fa.sort();
     fb.sort();
     if fa != fb || fa.is_empty() {
         return None;
     }
+    // `first` runs into `v`, `second` out of it.
+    let (first, second) = if runs_in { (keep, gone) } else { (gone, keep) };
+    let ((c0, i0), (c1, i1), ends) = if runs_in {
+        ((ck, ik), (cg, ig), [keep.ends()[0], gone_ends[1]])
+    } else {
+        ((cg, ig), (ck, ik), [gone_ends[0], keep.ends()[1]])
+    };
     // A vertex in a pole zone of a face the edges bound stays (BO33b): it is the end a use
     // passing that near the pole needs, the joined edge would pass the pole without one.
     let at = m.draft.vertex(v)?.point();
@@ -1400,21 +1523,6 @@ fn join_plan(ops: Operands<'_>, m: &Imprint, v: VertexId, e0: EdgeId, e1: EdgeId
     if beside {
         return None;
     }
-    let (
-        Some(EdgeShape::Curve {
-            curve: c0,
-            interval: i0,
-        }),
-        Some(EdgeShape::Curve {
-            curve: c1,
-            interval: i1,
-        }),
-    ) = (first.shape(), second.shape())
-    else {
-        return None;
-    };
-    let keep = first.id().min(second.id());
-    let gone = first.id().max(second.id());
     let (curve, interval) = if c0 == c1 {
         (c0.clone(), run_on(c0, *i0, *i1, 0.0)?)
     } else if let (Curve::Circle(k0), Curve::Circle(k1)) = (c0, c1) {
@@ -1435,48 +1543,28 @@ fn join_plan(ops: Operands<'_>, m: &Imprint, v: VertexId, e0: EdgeId, e1: EdgeId
         if first.accuracy() != second.accuracy() {
             return None;
         }
-        let d0 = l0.direction();
-        let d1 = l1.direction();
-        if d0.dot(d1) <= 0.0 {
-            return None;
-        }
-        let line = if keep == first.id() { l0 } else { l1 };
         let reach = ops.coincidence(recorded(first.accuracy()), recorded(second.accuracy()));
-        let ends = [
-            l0.point(i0.min()),
-            l0.point(i0.max()),
-            l1.point(i1.min()),
-            l1.point(i1.max()),
-        ];
-        let off = |p: scx_num::vector3d::Point3| {
-            (p - line.origin()).cross(line.direction()).length() / line.direction().length()
-        };
-        if ends.into_iter().any(|p| off(p) > reach) {
-            return None;
-        }
-        // On the kept line: its parameter at the far end of the other.
-        let t = |p: scx_num::vector3d::Point3| {
-            (p - line.origin()).dot(line.direction()) / line.direction().length_squared()
-        };
-        let (s, e) = (t(l0.point(i0.min())), t(l1.point(i1.max())));
-        (Curve::Line(*line), Extent1d::new(s, e)?)
+        let (line, i) = lines_run_on((l0, *i0), (l1, *i1), runs_in, reach)?;
+        (Curve::Line(line), i)
     } else {
         return None;
     };
     Some(Join {
-        keep,
-        gone,
+        keep: keep.id(),
+        gone: gone.id(),
         curve,
         interval,
-        ends: [first.ends()[0], second.ends()[1]],
+        ends,
         faces: fa.into_iter().map(|f| f.0).collect(),
     })
 }
 
 /// Joins `j` at `v`, or leaves both edges (`false`) when a face has no exact pcurve for
 /// the joined curve (BO24: two pieces of a traced section, each with its own pcurve, can
-/// join into a curve whose angle on a periodic face spans half a period or more, which
-/// neither the closed forms nor the fitter take). The pieces keep their pcurves then.
+/// join into a curve neither the closed forms nor the fitter take). It leaves them too, before
+/// touching either, when the joined curve turns round a face's surface further than a
+/// body's edge may ([`turns_past_check`]: a thread's crest, cut by the rod's seam once a
+/// turn, would run on across it). The pieces keep their pcurves then.
 fn apply_join(
     m: &mut Imprint,
     v: VertexId,
@@ -1484,6 +1572,20 @@ fn apply_join(
     doc: Document,
     uses: &mut BTreeMap<FaceId, KeptUses>,
 ) -> Result<bool, BooleanError> {
+    let mut faces = j.faces.clone();
+    faces.dedup();
+    for &f in &faces {
+        let view = m.draft.face(f).ok_or_else(defect)?;
+        if turns_past_check(view.surface(), &j.curve, j.interval, doc.resolution()) {
+            return Ok(false);
+        }
+    }
+    // Seeded from the faces as they stand, before the kept edge takes the joined curve.
+    for &f in &faces {
+        if let Entry::Vacant(e) = uses.entry(f) {
+            e.insert(m.draft.kept_uses(f, &doc).ok_or_else(defect)?);
+        }
+    }
     let (shape, ends) = {
         let g = m.draft.edge_mut(j.keep).ok_or_else(defect)?;
         let old = (g.shape.clone(), g.ends);
@@ -1494,9 +1596,8 @@ fn apply_join(
         g.ends = j.ends;
         old
     };
-    let mut faces = j.faces.clone();
-    faces.dedup();
     let mut written = Vec::with_capacity(faces.len());
+    let mut taken = Vec::with_capacity(faces.len());
     for &f in &faces {
         let view = m.draft.face(f).ok_or_else(defect)?;
         let loops: Vec<Vec<(EdgeId, Sense)>> = view
@@ -1511,18 +1612,19 @@ fn apply_join(
                     .collect()
             })
             .collect();
-        let kept = uses.entry(f).or_default();
-        kept.forget(j.keep);
+        let kept = uses.get_mut(&f).ok_or_else(defect)?;
+        taken.push((f, kept.take(j.keep)));
         match m.draft.exact_loops_kept(view.surface(), &loops, &doc, kept) {
             Ok(w) => written.push(w),
             Err(e) if e.kind() == ErrorKind::Unsupported => {
                 let g = m.draft.edge_mut(j.keep).ok_or_else(defect)?;
                 g.shape = shape;
                 g.ends = ends;
-                // What was kept of the joined edge's uses was the joined curve's.
-                for f in &faces {
-                    if let Some(k) = uses.get_mut(f) {
-                        k.forget(j.keep);
+                // The edge's uses are the piece's again: a joined top's may have no exact
+                // pcurve to resolve them from.
+                for (f, was) in taken {
+                    if let Some(k) = uses.get_mut(&f) {
+                        k.put_back(was);
                     }
                 }
                 return Ok(false);
@@ -1625,6 +1727,16 @@ fn shells(
             if m.draft.face(f).is_some_and(|v| v.record().sides != want) {
                 m.draft.face_mut(f).ok_or_else(defect)?.sides = want;
             }
+        }
+    }
+    // Every void starts in the outside, and [`pinch::nest`] finds which of several is a cavity's.
+    // A shell reused from `a` may have been a cavity's while the set it now bounds is a lump's: a
+    // piece cut out of `a` beside its cavity keeps faces of the cavity and none of `a`'s outside
+    // (PF940).
+    for &(_, void) in &pairs {
+        let record = m.draft.shell(void).ok_or_else(defect)?.record();
+        if record.region != RegionId::OUTSIDE {
+            m.draft.shell_mut(void).ok_or_else(defect)?.region = RegionId::OUTSIDE;
         }
     }
     let moved = pinch::link(&mut m.draft, &mut claimed)?;

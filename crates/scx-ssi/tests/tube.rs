@@ -1,6 +1,6 @@
 // Written for solidcorex. Apache-2.0.
 //! Row `BL15s` (research 80): a ring torus and a cylinder on parallel axes, against the
-//! closed form `w = +- sqrt(r^2 - (rho(t) - R)^2)`: every branch's vertices lie within its
+//! closed form `w = +- sqrt(r^2 - (rho(t) - R)^2)`: every branch's points lie within its
 //! claim of both surfaces, every closed-form point inside the extents lies within the branch's claim, a
 //! tangent node splits the branches, a single touch is a touch, and the coaxial tangent
 //! circle stays the closed forms' circle.
@@ -162,12 +162,22 @@ fn check(name: &str, a: &Side, b: &Side, cx: f64, cy: f64, rk: f64, tol: f64) ->
         .map(|br| {
             let claim = br.certificate.curve.to_surfaces().mm();
             assert!(claim <= tol, "{name}: claim {claim}");
-            let pts: Vec<Point3> = br
-                .curve
-                .points()
-                .iter()
-                .map(|q| p(q[0], q[1], q[2]))
-                .collect();
+            // The curve itself, 128 points a span (a cubic's control points are no
+            // points of it).
+            let mut ks = br.curve.knots().to_vec();
+            ks.dedup();
+            let mut pts: Vec<Point3> = Vec::new();
+            for w in ks.windows(2) {
+                for i in 0..128 {
+                    let t = w[0] + (w[1] - w[0]) * f64::from(i) / 128.0;
+                    let q = br.curve.point(t, scx_nurbs::Approach::Above).unwrap();
+                    pts.push(p(q[0], q[1], q[2]));
+                }
+            }
+            if let Some(&t) = ks.last() {
+                let q = br.curve.point(t, scx_nurbs::Approach::Below).unwrap();
+                pts.push(p(q[0], q[1], q[2]));
+            }
             for q in &pts {
                 assert!(
                     on_torus(*q) <= claim.max(1e-9),

@@ -333,7 +333,7 @@ fn on_net(body: &Brep, f: FaceId) -> bool {
 
 /// The control points of `s` over the box `uv` cut into `pieces` by `pieces` boxes, or
 /// `None` when a piece cannot be cut out.
-fn net_hull(
+pub(crate) fn net_hull(
     s: &scx_nurbs_surface::NurbsSurface<3>,
     uv: scx_num::extent2d::Extent2d,
     pieces: u32,
@@ -424,7 +424,7 @@ fn holds_inside(face: Face<'_>, s: &scx_surface::Sphere) -> bool {
 
 /// A face's plane with its unit normal pointing away from the material, or `None` for a
 /// face not on a plane or with material on neither or both sides.
-fn outward_plane(face: Face<'_>) -> Option<(Point3, Vec3)> {
+pub(crate) fn outward_plane(face: Face<'_>) -> Option<(Point3, Vec3)> {
     let Surface::Plane(pl) = face.surface() else {
         return None;
     };

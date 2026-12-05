@@ -966,3 +966,59 @@ fn the_cut_balls_rim_is_cut_where_it_touches_the_outline() {
     );
     assert!(worst < CUT_ERROR, "{worst}");
 }
+
+// ---- the shadow of an outline not known ---------------------------------------------------------
+
+/// The pin's shadow cuts (`shadow_cuts`, `in_shadow`): a box's edge behind the T-pipe, whose
+/// edges are NURBS curves with no exact image, waits on that outline only where it runs inside
+/// the T-pipe's image box, and not where a known face hides it; outside the box it is decided.
+#[test]
+fn an_edge_waits_on_an_unknown_outline_only_inside_its_box() {
+    use scx_num::vector3d::Axis;
+    let pipe = common::booleans()
+        .into_iter()
+        .find(|n| n.name == "tpipe")
+        .unwrap();
+    let body = &pipe.bodies[0].0;
+    let b = body.bounding_box().unwrap();
+    let (x0, x1) = (b.min_at(Axis::X), b.max_at(Axis::X));
+    let (y1, z) = (
+        b.max_at(Axis::Y),
+        0.5 * (b.min_at(Axis::Z) + b.max_at(Axis::Z)),
+    );
+    let (back, fb) = cuboid(
+        [x0 - 10.0, y1 + 10.0, z - 0.05],
+        [x1 + 10.0, y1 + 12.0, z + 0.05],
+    );
+    let bodies = [(body, Frame::WORLD), (&back, fb)];
+    let d = draw(&bodies, &view(v(0.0, 1.0, 0.0)));
+    assert_eq!(d.exhausted, None);
+    let (mut outside, mut inside) = (0, 0);
+    for l in d.lines.iter().filter(|l| l.body == 1) {
+        // the box's edges on its near face (the far ones lie behind its own faces)
+        if (point(&bodies, l, l.spans[0].t.mid()).y - (y1 + 10.0)).abs() > 1e-9 {
+            continue;
+        }
+        for s in &l.spans {
+            let x = point(&bodies, l, s.t.mid()).x;
+            if x < x0 - 1e-3 || x > x1 + 1e-3 {
+                outside += 1;
+                assert_eq!(s.visibility, Visibility::Visible, "x {x}: {s:?}");
+            } else {
+                // inside the box a span is hidden by a known face (an outline can only hide
+                // more) or waits on the outline: never left visible unchecked
+                assert!(
+                    matches!(
+                        s.visibility,
+                        Visibility::Hidden { .. }
+                            | Visibility::Pending(scx_hlr::Pending::Outline { .. })
+                    ),
+                    "x {x}: {s:?}"
+                );
+                inside += 1;
+            }
+        }
+    }
+    assert!(outside > 0, "spans outside the box are decided");
+    assert!(inside > 0, "spans inside the box are hidden or wait");
+}

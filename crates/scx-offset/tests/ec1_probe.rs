@@ -300,30 +300,39 @@ fn equal_bore_cross(offset: f64) -> Result<Brep, String> {
     run(&bore, &cyl_on(&f, 3.0, 22.0), BooleanOp::Subtract)
 }
 
+/// The volume two bores of radius 3 at right angles share, their axes `d` apart: the slice at
+/// `y` is a rectangle of sides `2 sqrt(9 - y^2)` and `2 sqrt(9 - (y - d)^2)`, over
+/// `y = m - h cos t` between `d - 3` and `3`, by Simpson's rule.
+fn crossed_bores(d: f64) -> f64 {
+    let (m, h) = (0.5 * d, 3.0 - 0.5 * d);
+    let f = |t: f64| {
+        let y = m - h * t.cos();
+        let p = (9.0 - y * y).max(0.0) * (9.0 - (y - d) * (y - d)).max(0.0);
+        4.0 * p.sqrt() * h * t.sin()
+    };
+    let n = 65536;
+    let dt = PI / f64::from(n);
+    let inner: f64 = (1..n)
+        .map(|k| if k % 2 == 1 { 4.0 } else { 2.0 } * f(dt * f64::from(k)))
+        .sum();
+    (f(0.0) + f(PI) + inner) * dt / 3.0
+}
+
 /// A bore crossed by an equal-radius cylinder whose axis misses the bore's by 1e-5: the Steinmetz
 /// solid of the two bores, to within the miss. At the tolerance itself the axes are no longer
-/// snapped to meet (the snap must now clear the tolerance by the rounding), and the general
-/// path refuses the near-meeting pair by name.
+/// snapped to meet (the snap must now clear the tolerance by the rounding); the general path
+/// stalls at the near-meeting points and the tangent curve pass answers them as nodes.
 #[test]
-fn equal_bore_crossed_by_a_cylinder_missing_by_a_hair_is_refused_by_name() {
+fn equal_bore_crossed_by_a_cylinder_missing_by_a_hair_builds() {
     let want = 8000.0 - 2.0 * PI * 9.0 * 20.0 + 16.0 * 27.0 / 3.0;
-    refused(&equal_bore_cross(1e-5), "Unresolved");
-    // At 1e-3 a section piece's chart band on a bore spans half a period or more: the pcurve
-    // fitter's limit, a typed refusal (`BO40a`), no longer `Defect(Loops)`.
-    refused(&equal_bore_cross(1e-3), "Unsupported(Pcurve");
+    truth(&equal_bore_cross(1e-5), want, 1e-9);
+    // At 1e-3 a section piece's angle on a bore swings by half a turn or more and back; its
+    // pcurve is fitted on one copy of the angle, and the crossing builds.
+    let apart = 8000.0 - 2.0 * PI * 9.0 * 20.0 + crossed_bores(1e-3);
+    truth(&equal_bore_cross(1e-3), apart, 1e-9);
     // exactly crossing, and a miss far inside the tolerance, both build
     truth(&equal_bore_cross(0.0), want, 1e-9);
     truth(&equal_bore_cross(1e-7), want, 1e-9);
-}
-
-#[test]
-#[ignore = "EC1: refused (SsiPair Unresolved) on a valid bore crossing, equal radii with axes 1e-5 apart"]
-fn equal_bore_crossed_by_a_cylinder_missing_by_a_hair_builds() {
-    truth(
-        &equal_bore_cross(1e-5),
-        8000.0 - 2.0 * PI * 9.0 * 20.0 + 16.0 * 27.0 / 3.0,
-        1e-4,
-    );
 }
 
 /// Two equal cylinders overlapping by the document's tolerance.
@@ -688,7 +697,9 @@ fn sealed_pocket_edges_round() {
 }
 
 /// A post whose foot circle touches the disk's rim circle at a point, chamfered at the rim, the
-/// foot, or both: refused by name at the touching vertex.
+/// foot, or both: refused by name at the touching vertex. Alone, the rim or the foot leaves
+/// the top face no width between it and the other edge there (`FaceClosesToPoint`, the pin's
+/// `narrowed`); both make the mixed corner, a cliff join.
 #[test]
 fn chamfer_where_a_posts_foot_touches_the_rim() {
     let both = union(&cyl([0.0; 3], 10.0, 3.0), &cyl([6.0, 0.0, 3.0], 4.0, 5.0));
@@ -704,8 +715,8 @@ fn chamfer_where_a_posts_foot_touches_the_rim() {
     let mut all = rim.clone();
     all.extend(foot.iter().copied());
     refused(&chamfer(&both, all, 0.5), "Cliff");
-    refused(&chamfer(&both, rim, 0.5), "Cliff");
-    refused(&chamfer(&both, foot, 0.5), "Cliff");
+    refused(&chamfer(&both, rim, 0.5), "FaceClosesToPoint");
+    refused(&chamfer(&both, foot, 0.5), "FaceClosesToPoint");
 }
 
 /// A turned profile whose quarter arc is given as two eighth arcs, then its top rim rounded.
@@ -890,11 +901,22 @@ fn screw_of_a_profile_beside_and_across_the_axis() {
 /// circle, and three where the end meets the face: the end cap's lower half circle, the cap's
 /// trace on the face (a radial segment), and the tube's trace on it.
 #[test]
-fn coiled_wire_cut_from_a_shaft_end() {
+fn coiled_wire_cut_from_a_shaft_end_starting_at_minus_9_5() {
+    coiled_wire_cut_from_a_shaft_end(-9.5);
+}
+
+#[test]
+fn coiled_wire_cut_from_a_shaft_end_starting_at_minus_9() {
+    coiled_wire_cut_from_a_shaft_end(-9.0);
+}
+
+/// The test above for the wire circle's start `yc0` (a test each since TB7, one test for both
+/// before).
+fn coiled_wire_cut_from_a_shaft_end(yc0: f64) {
     let shaft = cyl([0.0, 0.0, -10.0], 4.0, 10.0);
     let f = frame([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
     let want = 6.0 * 2.0 * PI * 3.0 * PI * 0.25;
-    for yc0 in [-9.5, -9.0] {
+    {
         let reg = Region::new(
             vec![Segment::circle(p(3.0, yc0), 0.5, Sense::Forward)],
             vec![],

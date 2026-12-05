@@ -260,8 +260,8 @@ fn valid_bodies_have_no_crossings() {
 }
 
 /// Pairs of faces on one surface, and planes that meet, are settled by the short-cut in uv
-/// (CF3b): on these valid bodies the Full scope costs less than three times the Import
-/// scope (the search in space alone cost up to a thousand times as much).
+/// (CF3b): on these valid bodies the search costs less than twice the Import scope (the
+/// search in space alone cost up to a thousand times as much).
 #[test]
 fn one_surface_pairs_are_settled_in_uv() {
     for kind in [
@@ -274,12 +274,15 @@ fn one_surface_pairs_are_settled_in_uv() {
     ] {
         let b = finish(generate(kind, 1, 3).unwrap().draft);
         let import = found(&b, Scope::Import).spent.work;
-        let full = found(&b, Scope::Full);
-        assert!(full.is_clean(), "{kind:?}");
+        let doc = Document::with_resolution(b.resolution());
+        let (settings, mut scratch, stop) = (Settings::new(), Scratch::default(), Stop::new());
+        let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
+        let cross = scx_check::faces_cross(&b, &mut cx).unwrap();
+        assert!(cross.is_clean(), "{kind:?}");
         assert!(
-            full.spent.work < 3 * import,
-            "{kind:?}: {import} -> {}",
-            full.spent.work
+            cross.spent.work < 2 * import,
+            "{kind:?}: {import}, {}",
+            cross.spent.work
         );
     }
 }

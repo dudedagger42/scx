@@ -40,6 +40,11 @@
 //! in the region's hull and cover the rest of the turn, so a gap always lies over the two
 //! arcs. A seam that ends on any other broken rim is refused ([`SeamError::SeamShape`]), and
 //! so is one that would have to leave its two arcs (that, or [`SeamError::Crossing`]).
+//!
+//! **A closed B-spline** (#19691). No rotation is the identity on a B-spline's point set,
+//! so [`seam_frame`] has none for it; [`seam_room`] and [`turn_seam`] place and move its seam
+//! in the parameter instead, the gap read in turns of the period from its loops' pcurves and
+//! the net cut and joined again at the new place (the `spline` module).
 
 // `!(x > bound)` is the test that refutes a NaN too.
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
@@ -60,13 +65,17 @@ use scx_surface::{Cone, Cylinder, Definition, Sphere, Surface, SurfaceError, Tor
 
 use crate::brep::Brep;
 use crate::document::Document;
-use crate::draft::{Draft, EdgeJoin};
+use crate::draft::{Draft, EdgeJoin, Refusal, SplitError};
 use crate::id::{EdgeId, FaceId, VertexId};
 use crate::pcurve::PcurveWriteError;
 use crate::record::{EdgeShape, FaceRecord};
 
+mod across;
 mod chain;
 mod lift;
+mod spline;
+
+pub use lift::LiftGone;
 
 /// How many times a piece of a curve is halved before its hull is taken as the whole turn.
 pub const SPLIT_DEPTH: u32 = 12;
@@ -84,8 +93,9 @@ pub enum Region {
     Loops,
     /// [`Region::Loops`], and where the seam ends between two arcs of one rim broken by
     /// other edges (a notch), those other edges: the seam's end slides along its two arcs.
-    /// A cylinder's or cone's seam that ends on those other edges themselves (the dip a
-    /// notch's wall cuts) moves off them onto the rim's arc at its new place (#24728).
+    /// A cylinder's, cone's or sphere's seam that ends on those other edges themselves (the
+    /// dip a notch's wall cuts) moves off them onto the rim's arc at its new place (#24728;
+    /// the sphere's meridian, row `PF39`).
     Features,
     /// The convex hull of these points (another body's box corners, say).
     Footprint(Vec<Point3>),
@@ -168,7 +178,8 @@ pub enum SeamError {
         /// The face.
         face: FaceId,
     },
-    /// A closed NURBS face: no rotation is the identity on its point set.
+    /// A closed NURBS face asked for what only a rotation gives: its [`seam_frame`], or
+    /// room clear of a footprint or band ([`Region::Footprint`], [`Region::Band`]).
     ClosedBSpline {
         /// The face.
         face: FaceId,
@@ -231,6 +242,30 @@ pub enum SeamError {
         /// The writer's cause.
         cause: PcurveWriteError,
     },
+    /// A closed B-spline's net could not be moved to the new seam, or read along it
+    /// ([`scx_nurbs_surface::NurbsSurface::seam_moved`], its iso lines).
+    Spline {
+        /// The face.
+        face: FaceId,
+        /// The net's cause.
+        cause: scx_nurbs_surface::NurbsSurfaceError,
+    },
+    /// A seam end carried back off the rim's arc left the arc's two pieces at the vertex it
+    /// landed on, and the join refused them ([`Draft::join_edges_at_anew`]).
+    Join {
+        /// The face.
+        face: FaceId,
+        /// The join's refusal.
+        cause: Refusal,
+    },
+    /// A split seam put back across the face's holes found no id left for a piece
+    /// ([`Draft::split_edge`]; the cuts are decided strictly inside their edges).
+    Split {
+        /// The face.
+        face: FaceId,
+        /// The split's refusal.
+        cause: SplitError,
+    },
 }
 
 impl SeamError {
@@ -248,10 +283,13 @@ impl SeamError {
             | Self::PoleInBand { .. }
             | Self::ApexInRegion { .. }
             | Self::Crossing { .. }
-            | Self::SeamShape { .. } => ErrorKind::Unsupported,
+            | Self::SeamShape { .. }
+            | Self::Join { .. } => ErrorKind::Unsupported,
             Self::Surface { cause, .. } => cause.kind(),
             Self::Curve { cause, .. } => cause.kind(),
             Self::Pcurves { cause, .. } => cause.kind(),
+            Self::Spline { cause, .. } => cause.kind(),
+            Self::Split { cause, .. } => cause.kind(),
         }
     }
 }
@@ -281,6 +319,11 @@ impl fmt::Display for SeamError {
             Self::Surface { cause, .. } => write!(f, "seam: the face: {cause}"),
             Self::Curve { cause, .. } => write!(f, "seam: the edge: {cause}"),
             Self::Pcurves { cause, .. } => write!(f, "seam: the face: {cause}"),
+            Self::Spline { cause, .. } => write!(f, "seam: the face's net: {cause}"),
+            Self::Join { cause, .. } => {
+                write!(f, "seam: the rim's arc at the face's seam end: {cause}")
+            }
+            Self::Split { cause, .. } => write!(f, "seam: putting the seam back: {cause}"),
         }
     }
 }
@@ -555,6 +598,15 @@ impl Hull {
     #[must_use]
     pub const fn axis_reach(&self) -> f64 {
         self.axis_reach
+    }
+
+    /// Adds what `other`, on the same frame, holds. Its widening is in its arcs already: a
+    /// margin, not a tolerance a gap is measured by.
+    fn join(&mut self, other: &Self) {
+        self.arcs.extend_from_slice(&other.arcs);
+        self.whole |= other.whole;
+        self.on_axis |= other.on_axis;
+        self.axis_reach = self.axis_reach.max(other.axis_reach);
     }
 
     fn push(&mut self, (w, axis): (Wedge, Option<f64>)) -> bool {
@@ -1205,18 +1257,51 @@ fn axis_refusal(surface: &Surface, face: FaceId) -> SeamError {
 }
 
 /// Where `face`'s seam can go so that it clears `region`: [`SeamRoom::Clear`] where it
-/// already sits in the middle third of the widest gap, else the dyadic turn into it.
+/// already sits in the middle third of the widest gap, else the dyadic turn into it. A
+/// closed B-spline's turn is in turns of its period, read from its pcurves (module docs).
 ///
 /// # Errors
 ///
-/// [`SeamError`]: an absent face or edge; a face with no seam or none a rotation can turn
-/// (`NotClosed`, `ClosedBSpline`, `NoAxis`); a region whose hull is the whole turn, or whose
+/// [`SeamError`]: an absent face or edge; a face with no seam or none a turn can move
+/// (`NotClosed`, `NoAxis`; `ClosedBSpline` for a closed B-spline asked to clear a footprint
+/// or band); a region whose hull is the whole turn, or whose
 /// widest gap is under three tolerance angles (`NoGap`); a footprint or band that reaches
 /// a pole (`PoleInBand`) or a cone's apex (`ApexInRegion`); for [`Region::Loops`] and
 /// [`Region::Features`], a face whose seam the turn cannot carry (`SeamShape`), refused
 /// before its hull is built.
 pub fn seam_room(body: &Brep, face: FaceId, region: &Region) -> Result<SeamRoom, SeamError> {
+    room_beside(body, face, region, &Hull::new())
+}
+
+/// [`seam_room`] of [`Region::Features`], clear as well of `band`, a hull built on the face's
+/// [`seam_frame`]. The gap is the widest that is clear of both.
+///
+/// # Errors
+///
+/// As [`seam_room`].
+pub fn seam_room_beside(body: &Brep, face: FaceId, band: &Hull) -> Result<SeamRoom, SeamError> {
+    room_beside(body, face, &Region::Features, band)
+}
+
+/// [`seam_room`]; `band` ([`seam_room_beside`]) is read for a region of the face's own only.
+fn room_beside(
+    body: &Brep,
+    face: FaceId,
+    region: &Region,
+    band: &Hull,
+) -> Result<SeamRoom, SeamError> {
     let read = read_body(body, face)?;
+    if let Some(c) = spline::closed(&read.surface) {
+        // A band is built on a seam frame, which a B-spline has none of.
+        if band.is_whole() || !band.arcs().is_empty() {
+            return Err(SeamError::ClosedBSpline { face });
+        }
+        let rec = body.face(face).ok_or_else(|| SeamError::Absent {
+            entity: face.into(),
+        })?;
+        let edges = body.edges().map(|e| (e.id(), e.ends()));
+        return spline::room(&read, rec.record(), &c, face, region, edges);
+    }
     let frame = seam_frame(&read.surface, face)?;
     let zone = body.resolution().zone().mm();
     let hull = match region {
@@ -1245,7 +1330,8 @@ pub fn seam_room(body: &Brep, face: FaceId, region: &Region) -> Result<SeamRoom,
                     return Err(e);
                 }
             }
-            let hull = hull_of(&read, &frame, &lay.rest, 0.0);
+            let mut hull = hull_of(&read, &frame, &lay.rest, 0.0);
+            hull.join(band);
             let room = place(&hull, face)?;
             let at = match room {
                 SeamRoom::Clear { .. } => 0.0,
@@ -1337,6 +1423,8 @@ pub struct Turned {
     joins: Vec<EdgeJoin>,
     carried_whole: bool,
     slid: bool,
+    lifted: Option<(lift::Lifted, EdgeShape)>,
+    spline: Option<spline::Back>,
 }
 
 impl Turned {
@@ -1379,8 +1467,9 @@ impl Turned {
         &self.joins
     }
 
-    /// Whether the face's loops were rebuilt, its split seam carried as one edge or its
-    /// seam's end moved off a feature: [`turn_back`] keeps the turned seam.
+    /// Whether the face's loops were rebuilt or its split seam carried as one edge:
+    /// [`turn_back`] puts a cylinder's back across the holes it crossed, and keeps any
+    /// other's turned seam.
     #[must_use]
     pub const fn carried_whole(&self) -> bool {
         self.carried_whole
@@ -1391,6 +1480,21 @@ impl Turned {
     #[must_use]
     pub const fn slid(&self) -> bool {
         self.slid
+    }
+
+    /// Whether an end of the seam moved off a feature onto an arc of the rim
+    /// ([`Region::Features`]); [`turn_back`] carries it back and joins the arc again.
+    #[must_use]
+    pub const fn lifted(&self) -> bool {
+        self.lifted.is_some()
+    }
+
+    /// Where an end of the seam moved off a feature: the rim's arc it split, and the new
+    /// edge from the landed vertex on to the arc's old end (row `PF39`: an asked arc's ask
+    /// takes both).
+    #[must_use]
+    pub fn split_arc(&self) -> Option<[EdgeId; 2]> {
+        self.lifted.as_ref().map(|(l, _)| l.split())
     }
 }
 
@@ -1471,12 +1575,13 @@ fn write_all(
 /// end between grown and shrunk to meet there), with the pcurves of every face using those
 /// written again. The face's id and every other id are kept: [`Draft::finish`] reports the
 /// face (and a wrapping face's moved edges, vertices and neighbours) as modified. A
-/// [`SeamRoom::Clear`] writes nothing.
+/// [`SeamRoom::Clear`] writes nothing. A closed B-spline face's seam moves in the parameter
+/// instead (module docs), its other pcurves moved by whole periods.
 ///
 /// # Errors
 ///
 /// [`SeamError`], the draft unchanged: an absent face or pending edge; a face no rotation
-/// turns; a wrapping face whose turned seam would cross one of its edges (`Crossing`) or
+/// turns; a closed B-spline whose net does not move (`Spline`); a wrapping face whose turned seam would cross one of its edges (`Crossing`) or
 /// whose seam meets an edge the turn cannot carry (`SeamShape`); the exact writer's refusal
 /// (`Pcurves`).
 pub fn turn_seam(
@@ -1487,7 +1592,13 @@ pub fn turn_seam(
 ) -> Result<Turned, SeamError> {
     let zone = doc.resolution().zone().mm();
     let read = read_draft(draft, face, zone)?;
-    let frame = seam_frame(&read.surface, face)?;
+    let spline = spline::closed(&read.surface);
+    if let (Some(c), SeamRoom::Turn { by, .. }) = (&spline, room) {
+        return spline::turn(draft, face, read, c, *by, *doc);
+    }
+    if spline.is_none() {
+        seam_frame(&read.surface, face)?;
+    }
     let SeamRoom::Turn { by, .. } = *room else {
         return Ok(Turned {
             face,
@@ -1499,9 +1610,12 @@ pub fn turn_seam(
             neighbours: Vec::new(),
             joins: Vec::new(),
             carried_whole: false,
+            lifted: None,
+            spline: None,
             slid: false,
         });
     };
+    let frame = seam_frame(&read.surface, face)?;
     let now = turned_surface(&read.surface, &frame, by, face)?;
     let lay = layout(&read, &frame);
     let rot = Rotation::new(frame, by);
@@ -1562,6 +1676,8 @@ pub fn turn_seam(
         neighbours,
         joins: Vec::new(),
         carried_whole: false,
+        lifted: None,
+        spline: None,
         slid,
     })
 }
@@ -1640,6 +1756,8 @@ fn turn_split(
         joins,
         carried_whole: true,
         slid: false,
+        lifted: None,
+        spline: None,
     })
 }
 
@@ -1677,11 +1795,15 @@ fn turn_lifted(
         return Err(refusal);
     };
     let (edges, vertices, neighbours) = moves(draft, &grown, frame, &lift.lay, rot, by, face)?;
+    // The seam's shape before the turn, for the turn back: `edges` holds it grown.
+    let Some(input) = read.edges.get(lift.seam_index()).map(|e| e.shape.clone()) else {
+        return Err(refusal);
+    };
     let backup = draft.clone();
     let write = |draft: &mut Draft| {
-        if !lift.carry(draft, face, onto) {
+        let Some(lifted) = lift.carry(draft, face, onto) else {
             return Err(refusal);
-        }
+        };
         let shapes: Vec<_> = edges.iter().map(|(id, _, to)| (*id, to.clone())).collect();
         let points: Vec<_> = vertices.iter().map(|&(id, _, to)| (id, to)).collect();
         write_all(
@@ -1692,11 +1814,15 @@ fn turn_lifted(
             &shapes,
             &points,
         )
+        .map(|()| lifted)
     };
-    if let Err(e) = write(draft) {
-        *draft = backup;
-        return Err(e);
-    }
+    let lifted = match write(draft) {
+        Ok(l) => l,
+        Err(e) => {
+            *draft = backup;
+            return Err(e);
+        }
+    };
     let joins = chain::join_inner(draft, &[lift.left], doc);
     Ok(Turned {
         face,
@@ -1707,8 +1833,10 @@ fn turn_lifted(
         vertices,
         neighbours,
         joins,
-        carried_whole: true,
+        carried_whole: false,
         slid: true,
+        lifted: Some((lifted, input)),
+        spline: None,
     })
 }
 
@@ -1850,99 +1978,303 @@ fn moves(
     Ok((edges, vertices, neighbours))
 }
 
-/// Turns each face of `turned` back to its input seam, where it can be: the face still
-/// holds the surface the turn gave it, and, for a face that wrapped, its moved edges and
-/// vertices are as the turn left them and its input seam crosses none of its other edges
-/// now. A face that does not wrap has no seam edge in scx, so nothing blocks its turn back.
-/// Returns the faces turned back, in `turned`'s order; the others keep the turned seam.
-/// On an untouched face the turn back restores every record bit for bit (the exact writer
-/// writes the same pcurves again), so a turn and its turn back leave no change. A face
-/// whose split seam was carried whole ([`Turned::carried_whole`]) keeps the turned seam.
+/// Why [`turn_back`] keeps a face's turned seam, decided before anything is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Kept {
+    /// The face's split seam was carried whole past its loops ([`Turned::carried_whole`]),
+    /// and its put-back across them is not decided: a face other than a cylinder, a
+    /// crossing of the input ruling the count does not prove single, at an edge's end, or
+    /// on an edge of the seam's own loop, or a hole crossed other than twice.
+    CarriedWhole,
+    /// The face is gone, or no longer holds the surface the turn gave it.
+    Replaced,
+    /// An edge or vertex the turn moved has changed since.
+    Moved,
+    /// A face that did not wrap about its axis wraps now: it has a seam edge the turn did
+    /// not make.
+    Wraps,
+    /// The input seam would cross this edge of the face now.
+    Crossing {
+        /// The edge.
+        edge: EdgeId,
+    },
+    /// The input seam would not clear the face's pieces on its axis.
+    OnAxis,
+    /// A seam end moved off a feature ([`Turned::lifted`]) cannot be carried back.
+    Lift(LiftGone),
+}
+
+/// What [`turn_back`] did: the faces turned back, and those that keep the turned seam, each
+/// with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnedBack {
+    /// The faces turned back, in the order given.
+    pub back: Vec<FaceId>,
+    /// The turned faces that keep the turned seam, in the order given. A face the turn left
+    /// where it was ([`SeamRoom::Clear`]) is in neither list.
+    pub kept: Vec<(FaceId, Kept)>,
+}
+
+/// How one face is turned back, decided from the draft alone.
+enum Plan {
+    /// A face whose seam ends were not lifted: its records as they were.
+    Plain,
+    /// A face whose seam end is carried back off the rim's arc first.
+    Lifted(lift::Back),
+    /// A closed B-spline face whose seam was moved in the parameter ([`spline`]).
+    Spline,
+    /// A face whose split seam was carried whole: the input ruling put back across the
+    /// holes it crosses ([`across`]).
+    Across(across::Across),
+}
+
+/// The put-back of `t`'s seam across the face's holes ([`across`]): its seam the moved edge
+/// the face uses twice.
+fn across_of(draft: &Draft, t: &Turned, zone: f64) -> Option<across::Across> {
+    let f = draft.face(t.face)?;
+    let twice = |id: EdgeId| {
+        f.record()
+            .loops
+            .iter()
+            .flat_map(|l| &l.uses)
+            .filter(|u| u.edge == id)
+            .count()
+            == 2
+    };
+    let skip: Vec<EdgeId> = t.edges.iter().map(|(id, _, _)| *id).collect();
+    let (id, before, _) = t.edges.iter().find(|(id, _, _)| twice(*id))?;
+    across::plan(draft, t.face, &t.was, (*id, before), &skip, zone)
+}
+
+/// Whether `t`'s face can be turned back now, and how (see [`turn_back`]).
+fn plan_back(draft: &Draft, t: &Turned, zone: f64) -> Result<Result<Plan, Kept>, SeamError> {
+    let Some(f) = draft.face(t.face) else {
+        return Ok(Err(Kept::Replaced));
+    };
+    if *f.surface() != t.now {
+        return Ok(Err(Kept::Replaced));
+    }
+    let untouched = t
+        .edges
+        .iter()
+        .all(|(id, _, after)| draft.edge(*id).and_then(super::view::Edge::shape) == Some(after))
+        && t.vertices
+            .iter()
+            .all(|&(id, _, after)| draft.vertex(id).is_some_and(|v| v.record().point == after));
+    if !untouched {
+        return Ok(Err(Kept::Moved));
+    }
+    if t.carried_whole {
+        let plan = across_of(draft, t, zone);
+        return Ok(plan.map(Plan::Across).ok_or(Kept::CarriedWhole));
+    }
+    if let Some(back) = &t.spline {
+        // A lifted end is read first: the join at the vertex it left moves the loop's uses.
+        if let Some((l, _)) = &t.lifted
+            && let Err(gone) = lift::plan_back(draft, t.face, l)
+        {
+            return Ok(Err(Kept::Lift(gone)));
+        }
+        return Ok(spline::plan_back(draft, t.face, back).map(|()| Plan::Spline));
+    }
+    let read = read_draft(draft, t.face, zone)?;
+    let frame = seam_frame(&read.surface, t.face)?;
+    let lay = layout(&read, &frame);
+    if t.edges.is_empty() {
+        if !lay.seams.is_empty() {
+            return Ok(Err(Kept::Wraps));
+        }
+    } else {
+        let input = (-t.by).rem_euclid(1.0);
+        // A lifted seam's input ruling ends on the features at the vertex it left.
+        let rest: Vec<usize> = lay
+            .rest
+            .iter()
+            .copied()
+            .filter(|&i| {
+                t.lifted.as_ref().is_none_or(|(l, _)| {
+                    read.edges
+                        .get(i)
+                        .is_none_or(|e| !e.ends.contains(&l.left()))
+                })
+            })
+            .collect();
+        if let Some(e) = rest
+            .iter()
+            .find(|&&i| hull_of(&read, &frame, &[i], 0.0).holds(input))
+            .and_then(|&i| read.edges.get(i))
+        {
+            // A hole the round left across the input ruling: cut it there, as the pin does.
+            if t.lifted.is_none()
+                && let Some(a) = across_of(draft, t, zone)
+            {
+                return Ok(Ok(Plan::Across(a)));
+            }
+            return Ok(Err(Kept::Crossing { edge: e.id }));
+        }
+        // The seam back at its input place must clear the pieces on the axis too.
+        let tolerance = |v: VertexId| {
+            draft.vertex(v).map(|v| {
+                (
+                    v.point(),
+                    v.accuracy().map_or(zone, |a| a.acc.length().mm().max(zone)),
+                )
+            })
+        };
+        if !axis_clear(
+            &read,
+            &frame,
+            &hull_of(&read, &frame, &rest, 0.0),
+            input,
+            tolerance,
+        ) {
+            return Ok(Err(Kept::OnAxis));
+        }
+    }
+    Ok(match &t.lifted {
+        Some((l, _)) => lift::plan_back(draft, t.face, l)
+            .map(Plan::Lifted)
+            .map_err(Kept::Lift),
+        None => Ok(Plan::Plain),
+    })
+}
+
+/// Turns each face of `turned` back to its input seam, where it can be, deciding each face
+/// from the draft before writing anything ([`Kept`] says why a face keeps the turned seam):
+/// the face still holds the surface the turn gave it, and, for a face that wrapped, its
+/// moved edges and vertices are as the turn left them and its input seam crosses none of
+/// its other edges now. A face that does not wrap has no seam edge in scx, so nothing blocks
+/// its turn back. On an untouched face the turn back restores every record bit for bit (the
+/// exact writer writes the same pcurves again), so a turn and its turn back leave no change.
+/// A cylinder whose split seam was carried whole ([`Turned::carried_whole`]) gets its input
+/// ruling back across the holes it crosses, cut there again and each hole's loop merged into
+/// the seam's loop ([`across`]: the pin's `turn_seam` back, decided from certified crossings
+/// before anything is written); any other such face keeps the turned seam. A seam whose end moved off a feature ([`Turned::lifted`]) is carried back to the
+/// vertex it left and the rim's arc joined again where it landed, as the pin's `seams_back`
+/// turns every seam back to its input ruling and joins at the turned seam's ends; the
+/// features at the vertex it left do not block it, and a face where that vertex is gone, or
+/// the landed vertex holds other edges, keeps the turned seam ([`Kept::Lift`]).
 ///
 /// # Errors
 ///
 /// [`SeamError::Pcurves`] where the exact writer refuses the face again (the operation gave
-/// it an edge with no exact pcurve on the input surface); faces turned back before it stay
-/// turned back, the refused one is unchanged.
+/// it an edge with no exact pcurve on the input surface), and [`SeamError::Join`] where the
+/// rim's arc a lifted seam end is carried back from does not join again; faces turned back
+/// before it stay turned back, the refused one is unchanged.
 pub fn turn_back(
     draft: &mut Draft,
     turned: &[Turned],
     doc: &Document,
-) -> Result<Vec<FaceId>, SeamError> {
+) -> Result<TurnedBack, SeamError> {
     let zone = doc.resolution().zone().mm();
-    let mut back = Vec::new();
+    let mut out = TurnedBack::default();
     for t in turned {
-        if t.by == 0.0 || t.carried_whole {
+        if t.by == 0.0 {
             continue;
         }
-        let Some(f) = draft.face(t.face) else {
-            continue;
+        let plan = match plan_back(draft, t, zone)? {
+            Ok(plan) => plan,
+            Err(kept) => {
+                out.kept.push((t.face, kept));
+                continue;
+            }
         };
-        if *f.surface() != t.now {
-            continue;
-        }
-        let untouched = t.edges.iter().all(|(id, _, after)| {
-            draft.edge(*id).and_then(super::view::Edge::shape) == Some(after)
-        }) && t
+        let shapes: Vec<_> = t
+            .edges
+            .iter()
+            .map(|(id, before, _)| match &t.lifted {
+                Some((l, input)) if *id == l.seam() => (*id, input.clone()),
+                _ => (*id, before.clone()),
+            })
+            .collect();
+        let points: Vec<_> = t
             .vertices
             .iter()
-            .all(|&(id, _, after)| draft.vertex(id).is_some_and(|v| v.record().point == after));
-        if !untouched {
-            continue;
+            .map(|&(id, before, _)| (id, before))
+            .collect();
+        let write = |draft: &mut Draft| {
+            write_all(
+                draft,
+                *doc,
+                (t.face, t.was.clone()),
+                &t.neighbours,
+                &shapes,
+                &points,
+            )
+        };
+        match plan {
+            Plan::Spline => {
+                if let Some(back) = &t.spline {
+                    // the face is left unchanged on a refusal
+                    let before = draft.clone();
+                    let done = spline::write_back(draft, t, back, *doc).and_then(|()| {
+                        // A lifted end goes back to the vertex it left, read from the
+                        // records as they were, and the rim's arc is joined again.
+                        let Some((l, _)) = &t.lifted else {
+                            return Ok(());
+                        };
+                        let joint = lift::plan_back(draft, t.face, l)
+                            .map_err(|_| SeamError::SeamShape {
+                                face: t.face,
+                                edge: l.seam(),
+                            })?
+                            .carry(draft, t.face);
+                        joint
+                            .join_running_on(draft)
+                            .map(|_| ())
+                            .map_err(|cause| SeamError::Join {
+                                face: t.face,
+                                cause,
+                            })
+                    });
+                    if let Err(e) = done {
+                        *draft = before;
+                        return Err(e);
+                    }
+                }
+            }
+            Plan::Plain => write(draft)?,
+            Plan::Across(across) => {
+                // Written on a copy, kept once the exact writer takes every face.
+                let mut next = draft.clone();
+                next.edit_face(t.face, |r| r.surface = t.was.clone());
+                for (id, shape) in &shapes {
+                    if let Some(g) = next.edge_mut(*id) {
+                        g.shape = shape.clone();
+                    }
+                }
+                for &(id, p) in &points {
+                    if let Some(v) = next.vertex_mut(id) {
+                        v.point = p;
+                    }
+                }
+                across::write(&mut next, t.face, &across)?;
+                for &f in core::iter::once(&t.face).chain(&t.neighbours) {
+                    next.write_pcurves(f, doc)
+                        .map_err(|cause| SeamError::Pcurves { face: f, cause })?;
+                }
+                *draft = next;
+            }
+            Plan::Lifted(back) => {
+                // the face is left unchanged on a refusal
+                let before = draft.clone();
+                let joint = back.carry(draft, t.face);
+                let done = write(draft).and_then(|()| {
+                    joint.join(draft, *doc).map_err(|cause| SeamError::Join {
+                        face: t.face,
+                        cause,
+                    })
+                });
+                if let Err(e) = done {
+                    *draft = before;
+                    return Err(e);
+                }
+            }
         }
-        let read = read_draft(draft, t.face, zone)?;
-        let frame = seam_frame(&read.surface, t.face)?;
-        let lay = layout(&read, &frame);
-        if t.edges.is_empty() {
-            // A face that did not wrap: one that wraps now keeps the turned seam.
-            if !lay.seams.is_empty() {
-                continue;
-            }
-        } else {
-            let input = (-t.by).rem_euclid(1.0);
-            if lay
-                .rest
-                .iter()
-                .any(|&i| hull_of(&read, &frame, &[i], 0.0).holds(input))
-            {
-                continue;
-            }
-            // The seam back at its input place must clear the pieces on the axis too.
-            let tolerance = |v: VertexId| {
-                draft.vertex(v).map(|v| {
-                    (
-                        v.point(),
-                        v.accuracy().map_or(zone, |a| a.acc.length().mm().max(zone)),
-                    )
-                })
-            };
-            if !axis_clear(
-                &read,
-                &frame,
-                &hull_of(&read, &frame, &lay.rest, 0.0),
-                input,
-                tolerance,
-            ) {
-                continue;
-            }
-        }
-        write_all(
-            draft,
-            *doc,
-            (t.face, t.was.clone()),
-            &t.neighbours,
-            &t.edges
-                .iter()
-                .map(|(id, before, _)| (*id, before.clone()))
-                .collect::<Vec<_>>(),
-            &t.vertices
-                .iter()
-                .map(|&(id, before, _)| (id, before))
-                .collect::<Vec<_>>(),
-        )?;
-        back.push(t.face);
+        out.back.push(t.face);
     }
-    Ok(back)
+    Ok(out)
 }
 
 #[cfg(test)]

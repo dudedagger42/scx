@@ -22,11 +22,13 @@
 //!    pin's drop grid ([`Surface::covers`], `cover_coincident_surface_inner`) each way: the
 //!    middle, the corners and a 6 x 6 grid of the face's uv box dropped onto the other's
 //!    surface, every foot within `Resolution::approx`, inside the surface's domain, and the
-//!    normals agreeing in sense at the middle. It is [`Basis::Sampled`], owed
+//!    normals agreeing in sense at the middle; the surface is grown past its domain where its
+//!    kind allows and the drops need it ([`Surface::covers_grown`], the pin's domain growth),
+//!    a continuation that folds refused ([`NotOneSurface::Folds`]). It is [`Basis::Sampled`], owed
 //!    [`Owed::SurfaceCover`](scx_num::cert::Owed::SurfaceCover): the samples are proved, the
 //!    surface between them is not. A pair whose middle already misses (a crease) is not
-//!    reported, as for planes. A face whose drops land outside the other's domain is left
-//!    ([`NotOneSurface::Outside`]): growing that surface to cover it is Open.
+//!    reported, as for planes. A face whose drops land past the other's reach is left
+//!    ([`NotOneSurface::Outside`]).
 //! 3. **Groups.** Pairs that pass are joined in a union-find, and the lowest face of each
 //!    group is its root. Each member is then proved against the root alone, so a chain of
 //!    small differences never adds up. A member that passes gets the root's surface and
@@ -35,7 +37,11 @@
 //!    with no plane takes its first analytic surface, else its first face's, by face id,
 //!    and a member moved onto it has its pcurves projected
 //!    ([`Draft::write_pcurves_projecting`], each gap certified) and is reported
-//!    [`MergeReport::covered`].
+//!    [`MergeReport::covered`]. That surface is first grown over the feet of every member
+//!    proved ([`Surface::grown_over`], the pin's `adjust_step_uv_domain` to the union), and
+//!    the faces on it as it was take the grown one with their pcurves as they are; where the
+//!    growth over them all folds, the members that needed it are left
+//!    ([`NotOneSurface::Folds`]).
 //! 4. **Merge.** The draft merges every pair of `==` faces whose edges are not protected;
 //!    an edge with a fin on a face that was not asked for is protected, so such a face is
 //!    never touched.
@@ -62,10 +68,11 @@ use scx_curve::Curve;
 use scx_num::budget::{Budget, Stop};
 use scx_num::cert::Basis;
 use scx_num::extent1d::Extent1d;
+use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
 use scx_num::units::Length;
 use scx_num::vector3d::Point3;
-use scx_surface::{NotNear, Plane, Surface, plane_bound};
+use scx_surface::{Growth, NotNear, Plane, Surface, plane_bound};
 
 use crate::error::{StitchDefect, StitchError, StitchRefusal};
 use crate::report::NoItems;
@@ -172,9 +179,11 @@ pub enum NotOneSurface {
     NoBox,
     /// The face's pcurves could not be written on the other's surface.
     Pcurves(PcurveWriteError),
-    /// A drop from the face lands outside the other surface's domain: that surface would
-    /// have to grow to cover it (Open, the pin's domain growth and fold rule).
+    /// A drop from the face lands outside the other surface's domain grown to its reach.
     Outside,
+    /// The other surface grown over the domain the face needs folds past its own domain, or
+    /// that is not proved (the pin's fold rule).
+    Folds,
     /// The nearest-point search of a drop failed inside.
     Undecided,
 }
@@ -512,14 +521,15 @@ fn cover_pair(
         (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
     };
     let ab = match cover_against(body, a, &sb, approx, budget, stop)? {
-        Ok(d) => d,
+        Ok((d, _)) => d,
         Err(e) => return Ok(Err(e)),
     };
-    Ok(cover_against(body, b, &sa, approx, budget, stop)?.map(|d| d.max(ab)))
+    Ok(cover_against(body, b, &sa, approx, budget, stop)?.map(|(d, _)| d.max(ab)))
 }
 
-/// Whether face `f`'s uv box lies on `onto` within `approx` by the drop grid
-/// ([`scx_bodyq::face_covers`]): the largest distance found.
+/// Whether face `f`'s uv box lies on `onto` within `approx` by the drop grid, `onto` grown
+/// past its domain where its kind allows ([`scx_bodyq::face_covers_grown`]): the largest
+/// distance found and the box of the feet on `onto`.
 fn cover_against(
     body: &Brep,
     f: FaceId,
@@ -527,9 +537,9 @@ fn cover_against(
     approx: f64,
     budget: &mut Budget,
     stop: &Stop,
-) -> Result<Result<f64, NotOneSurface>, StitchError> {
+) -> Result<Result<(f64, Extent2d), NotOneSurface>, StitchError> {
     use scx_bodyq::NotOneSurface as Not;
-    match scx_bodyq::face_covers(body, f, onto, approx, budget, stop) {
+    match scx_bodyq::face_covers_grown(body, f, onto, approx, budget, stop) {
         Ok(Ok(d)) => Ok(Ok(d)),
         Ok(Err(why)) => Ok(Err(match why {
             Not::Kind | Not::Crease => NotOneSurface::Kind,
@@ -537,6 +547,7 @@ fn cover_against(
             Not::Apart(l) => NotOneSurface::Apart(l),
             Not::NoBox => NotOneSurface::NoBox,
             Not::Outside => NotOneSurface::Outside,
+            Not::Folds => NotOneSurface::Folds,
             _ => NotOneSurface::Undecided,
         })),
         Err(BodyqError::Exhausted { limit }) => Err(StitchError::Exhausted { limit }),
@@ -575,24 +586,53 @@ fn cover_group(
     let Some(rep_surface) = surface(rep_id) else {
         return Ok(());
     };
+    // Each member proved against the group's surface, grown where it must be; the feet of
+    // every member that passes, the domain the surface takes.
+    let mut proved: Vec<(FaceId, EdgeId, f64, Extent2d)> = Vec::new();
+    let mut feet: Option<Extent2d> = None;
     for &m in members {
         budget.charge(UNIT)?;
         if m == rep_id || surface(m).as_ref() == Some(&rep_surface) {
             continue;
         }
-        let edge = pairs
-            .iter()
-            .find(|((a, b), _)| *a == m || *b == m)
-            .map_or(EdgeId::from_raw(0), |(_, &e)| e);
-        let max = match cover_against(body, m, &rep_surface, approx, budget, stop)? {
-            Ok(d) => d,
-            Err(why) => {
-                report.left.push(MergeLeft::Surfaces { edge, why });
-                continue;
+        let edge = edge_of(pairs, m);
+        match cover_against(body, m, &rep_surface, approx, budget, stop)? {
+            Ok((max, reached)) => {
+                feet = Some(feet.map_or(reached, |f| f.union(reached)));
+                proved.push((m, edge, max, reached));
             }
+            Err(why) => report.left.push(MergeLeft::Surfaces { edge, why }),
+        }
+    }
+    // The surface over every member's feet (the pin's domain growth, `Surface::grown_over`):
+    // where that folds, only the members the surface holds as it is are moved.
+    let onto =
+        if let Some(Ok(Growth::Over { surface, .. })) = feet.map(|f| rep_surface.grown_over(f)) {
+            surface
+        } else {
+            let unchanged = |reached: &Extent2d| {
+                matches!(
+                    rep_surface.grown_over(*reached),
+                    Ok(Growth::Over { ref surface, .. }) if *surface == rep_surface
+                )
+            };
+            proved.retain(|&(_, edge, _, reached)| {
+                let keep = unchanged(&reached);
+                if !keep {
+                    report.left.push(MergeLeft::Surfaces {
+                        edge,
+                        why: NotOneSurface::Folds,
+                    });
+                }
+                keep
+            });
+            rep_surface.clone()
         };
+    let mut moved = false;
+    for (m, edge, max, _) in proved {
+        budget.charge(UNIT)?;
         let old = draft.face(m).ok_or_else(defect)?.surface().clone();
-        draft.edit_face(m, |rec| rec.surface = rep_surface.clone());
+        draft.edit_face(m, |rec| rec.surface = onto.clone());
         if let Err(e) =
             draft.write_pcurves_projecting(m, &doc, Length::from_mm(approx), budget, stop)
         {
@@ -603,6 +643,7 @@ fn cover_group(
             });
             continue;
         }
+        moved = true;
         report.covered.push(Covered {
             face: m,
             onto: rep_id,
@@ -612,7 +653,25 @@ fn cover_group(
             },
         });
     }
+    // The group's surface grown, once a face is moved onto it: the faces on it as it was
+    // take the grown one, their pcurves as they are (the same parameters; the surface over
+    // its old domain is unchanged).
+    if moved && onto != rep_surface {
+        for &m in members {
+            if surface(m).as_ref() == Some(&rep_surface) {
+                draft.edit_face(m, |rec| rec.surface = onto.clone());
+            }
+        }
+    }
     Ok(())
+}
+
+/// The edge a member's pair was proved across (the first, for the report).
+fn edge_of(pairs: &BTreeMap<(FaceId, FaceId), EdgeId>, m: FaceId) -> EdgeId {
+    pairs
+        .iter()
+        .find(|((a, b), _)| *a == m || *b == m)
+        .map_or(EdgeId::from_raw(0), |(_, &e)| e)
 }
 
 /// A key that orders planes by their frame.

@@ -39,7 +39,7 @@ mod curve;
 
 pub use curve::{
     CurveFrameError, CurveFrames, CurveStation, FrameRate, Neighbours, NormalSource, SweepMotion,
-    cross_tangent, curve_frames, frame_rate,
+    cross_tangent, curve_frames, frame_rate, spread_closing,
 };
 
 use core::fmt;
@@ -220,7 +220,9 @@ impl Piece {
         Ok(())
     }
 
-    fn length(&self) -> f64 {
+    /// The piece's arc length (mm).
+    #[must_use]
+    pub fn length(&self) -> f64 {
         match self.screw() {
             None => match *self {
                 Self::Line { from, to } => from.distance(to),
@@ -255,6 +257,13 @@ impl Piece {
             Rotation::about(t, -s.rise * phi / fmath::hypot(a, s.rise)).after(&screw)
         };
         Some((p, t, m))
+    }
+
+    /// The unit tangents at the piece's start and end; `None` for a piece with no length
+    /// or radius.
+    #[must_use]
+    pub fn tangents(&self) -> Option<(UnitVec3, UnitVec3)> {
+        self.ends().map(|(_, t0, _, t1)| (t0, t1))
     }
 
     fn ends(&self) -> Option<(Point3, UnitVec3, Point3, UnitVec3)> {
@@ -298,6 +307,9 @@ pub(crate) struct Measured {
 pub struct Path {
     pub(crate) pieces: Vec<Measured>,
     total: f64,
+    /// The most `|t1 - t0|` of two unit tangents read as one at a joint: [`G1_TANGENTS`],
+    /// or more for a path built [`Path::reaching`].
+    smooth: f64,
 }
 
 impl Path {
@@ -311,6 +323,36 @@ impl Path {
     /// [`FrameError::Gap`] for pieces that do not meet; [`FrameError::DoublesBack`] for a
     /// corner that turns the tangent a half turn.
     pub fn new(pieces: &[Piece], res: Resolution) -> Result<Self, FrameError> {
+        Self::build(pieces, res, G1_TANGENTS)
+    }
+
+    /// The path of `pieces` as [`Path::new`], for a section that reaches at most `reach`
+    /// from the path: a joint is smooth, with no corner, where the section turned across it
+    /// moves by at most the resolution's zone, `reach |t1 - t0| <= zone` (a point `r` from the
+    /// path turned by the angle between unit tangents `t0`, `t1` moves `r |t1 - t0|`), or
+    /// within [`G1_TANGENTS`]. The section either side of such a joint is the same within the
+    /// zone. The pin reads such joints smooth (its `meet` tolerance on the sweep); here the
+    /// bound is the resolution's, so a profile that reaches farther sees more corners. A
+    /// `reach` that is not positive and finite is [`Path::new`].
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Path::new`].
+    pub fn reaching(pieces: &[Piece], res: Resolution, reach: f64) -> Result<Self, FrameError> {
+        Self::build(pieces, res, smooth_within(reach, res))
+    }
+
+    /// The path of `pieces` under this path's G1 rule (that of [`Path::new`] or of
+    /// [`Path::reaching`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Path::new`].
+    pub fn alike(&self, pieces: &[Piece], res: Resolution) -> Result<Self, FrameError> {
+        Self::build(pieces, res, self.smooth)
+    }
+
+    fn build(pieces: &[Piece], res: Resolution, smooth: f64) -> Result<Self, FrameError> {
         if pieces.is_empty() || pieces.len() > MAX_PIECES {
             return Err(FrameError::Pieces(pieces.len()));
         }
@@ -329,7 +371,7 @@ impl Path {
                     if gap > zone {
                         return Err(FrameError::Gap { index, gap });
                     }
-                    meet(t_end, t0, p0, index)?
+                    meet(t_end, t0, p0, index, smooth)?
                 }
             };
             let length = piece.length();
@@ -355,6 +397,7 @@ impl Path {
         Ok(Self {
             pieces: out,
             total: run,
+            smooth,
         })
     }
 
@@ -398,6 +441,107 @@ impl Path {
         self.pieces.get(i).map(|m| m.start / self.total)
     }
 
+    /// The fractions of the path's arc length at which it meets the plane through `origin`
+    /// square to `normal`, in order along the path (the pin's `Path::plane_crossings`,
+    /// solidcore-sweep `stations.rs`, #24503). In closed form on every piece: a line meets the
+    /// plane where its signed distance from it, linear along the line, is 0; an arc where
+    /// `A cos phi + B sin phi + C` is 0, at `phi = atan2(B, A) +- acos(-C / hypot(A, B))`, with
+    /// `A`, `B` the normal's parts along the arc's radius at its start and a quarter turn on,
+    /// and `C` the signed distance of its centre. A point within the resolution's zone of the
+    /// plane is on it (the rule by which the pieces meet), so a piece's end on the plane is
+    /// counted once where two pieces meet there, a root within the zone of an end is that end,
+    /// and an arc that only touches the plane meets it once.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::Normal`] for a normal of no length or not finite;
+    /// [`FrameError::InPlane`] for a piece lying in the plane;
+    /// [`FrameError::HelixCrossing`] for a helix piece.
+    pub fn plane_crossings(
+        &self,
+        origin: Point3,
+        normal: Vec3,
+        res: Resolution,
+    ) -> Result<Vec<f64>, FrameError> {
+        let n = normal.normalized().ok_or(FrameError::Normal)?;
+        let n = n.as_vec();
+        let zone = res.zone().mm();
+        let on = |p: Point3| (p - origin).dot(n).abs() <= zone;
+        let mut out: Vec<f64> = Vec::new();
+        // whether the piece before ended on the plane: the next one starts at that point
+        let mut joint_on = false;
+        for (index, m) in self.pieces.iter().enumerate() {
+            let (p0, _, p1, _) = m
+                .piece
+                .ends()
+                .ok_or(FrameError::Piece(PieceFault::Radius))?;
+            let (on0, on1) = (on(p0), on(p1));
+            let mut local: Vec<f64> = Vec::new();
+            match m.piece {
+                Piece::Line { from, to } => {
+                    if on0 && on1 {
+                        return Err(FrameError::InPlane { index });
+                    }
+                    let (d0, d1) = ((from - origin).dot(n), (to - origin).dot(n));
+                    if !on0 && !on1 && (d0 < 0.0) != (d1 < 0.0) {
+                        local.push(d0 / (d0 - d1));
+                    }
+                }
+                Piece::Arc { .. } => {
+                    let Some(s) = m.piece.screw() else {
+                        return Err(FrameError::Piece(PieceFault::Radius));
+                    };
+                    let axis = s.axis.as_vec();
+                    let (a, b) = (n.dot(s.radial), n.dot(axis.cross(s.radial)));
+                    let c = (s.foot - origin).dot(n);
+                    let reach = fmath::hypot(a, b);
+                    let radius = s.radial.length();
+                    // `a`, `b` carry the radius. The arc's plane is parallel to the plane
+                    // where they vanish: every point is `c` from it.
+                    if reach <= zone {
+                        if on0 {
+                            return Err(FrameError::InPlane { index });
+                        }
+                    } else if c.abs() <= reach {
+                        let middle = fmath::atan2(b, a);
+                        let half = fmath::acos((-c / reach).clamp(-1.0, 1.0));
+                        // only touching (within the zone): the two roots are one, on the
+                        // plane's side of the centre
+                        let bases = if reach - c.abs() <= zone {
+                            let side = if c <= 0.0 { 0.0 } else { core::f64::consts::PI };
+                            vec![middle + side]
+                        } else {
+                            vec![middle - half, middle + half]
+                        };
+                        let near = zone / radius;
+                        for base in bases {
+                            let mut phi = base.rem_euclid(core::f64::consts::TAU);
+                            while phi < s.angle {
+                                let at_start = on0 && phi <= near;
+                                let at_end = on1 && s.angle - phi <= near;
+                                if phi > 0.0 && !at_start && !at_end {
+                                    local.push(phi / s.angle);
+                                }
+                                phi += core::f64::consts::TAU;
+                            }
+                        }
+                    }
+                }
+                Piece::Helix { .. } => return Err(FrameError::HelixCrossing { index }),
+            }
+            local.sort_by(f64::total_cmp);
+            if on0 && !joint_on {
+                out.push(m.start / self.total);
+            }
+            out.extend(local.iter().map(|f| (m.start + f * m.length) / self.total));
+            if on1 {
+                out.push((m.start + m.length) / self.total);
+            }
+            joint_on = on1;
+        }
+        Ok(out)
+    }
+
     /// Each piece with the fraction of the path's length at which it starts and the corner
     /// before it (none for the first): what a sweep builds its walls from.
     pub fn joints(&self) -> impl Iterator<Item = (&Piece, f64, Option<&Corner>)> + '_ {
@@ -407,16 +551,60 @@ impl Path {
     }
 }
 
-/// The corner (if any) where a piece leaving along `t1` follows one arriving along `t0`.
+/// The most `|t1 - t0|` of two unit tangents at which a joint is smooth for a section
+/// reaching at most `reach` from the path: `zone / reach`, where the section turned across
+/// the joint moves by at most the resolution's zone, and never less than [`G1_TANGENTS`]
+/// ([`G1_TANGENTS`] alone for a `reach` that is not positive and finite). The rule of
+/// [`Path::reaching`]; [`is_smooth_joint`] applies it.
+#[must_use]
+pub fn smooth_within(reach: f64, res: Resolution) -> f64 {
+    if reach > 0.0 && reach.is_finite() {
+        G1_TANGENTS.max(res.zone().mm() / reach)
+    } else {
+        G1_TANGENTS
+    }
+}
+
+/// Whether a joint from the unit tangent `t0` to `t1` is smooth, with no corner, for a
+/// section reaching at most `reach` from the path: `|t1 - t0| <=`
+/// [`smooth_within`]`(reach, res)`. The one smooth-or-corner decision of the sweeps that
+/// read the path for their profile ([`Path::reaching`]).
+#[must_use]
+pub fn is_smooth_joint(t0: UnitVec3, t1: UnitVec3, reach: f64, res: Resolution) -> bool {
+    (t1.as_vec() - t0.as_vec()).length() <= smooth_within(reach, res)
+}
+
+/// The corner (if any) where a piece leaving along `t1` follows one arriving along `t0`:
+/// none where `|t1 - t0| <= smooth`.
 fn meet(
     t0: UnitVec3,
     t1: UnitVec3,
     at: Point3,
     index: usize,
+    smooth: f64,
 ) -> Result<(Option<Corner>, Rotation, Rotation), FrameError> {
-    if (t1.as_vec() - t0.as_vec()).length() <= G1_TANGENTS {
+    if (t1.as_vec() - t0.as_vec()).length() <= smooth {
         return Ok((None, Rotation::IDENTITY, Rotation::IDENTITY));
     }
+    let (corner, whole, half) = corner_turn(t0, t1, at, index)?;
+    Ok((Some(corner), whole, half))
+}
+
+/// The corner at `at` where a piece leaving along `t1` follows one arriving along `t0`
+/// (`index` the leaving piece's, for the error), at fraction 0, with the rotations that turn
+/// `t0` onto `t1` and onto their bisector (about `t0 x t1`): the mitre of a path's corner,
+/// for a caller that reads its own corners (a free-form path).
+///
+/// # Errors
+///
+/// [`FrameError::DoublesBack`] where the tangents leave no axis between them: equal ones, or
+/// a half turn.
+pub fn corner_turn(
+    t0: UnitVec3,
+    t1: UnitVec3,
+    at: Point3,
+    index: usize,
+) -> Result<(Corner, Rotation, Rotation), FrameError> {
     let cross = t0.cross(*t1);
     // past G1 the axis t0 x t1 vanishes only where the path doubles back
     let axis = cross
@@ -433,7 +621,7 @@ fn meet(
         fraction: 0.0,
     };
     Ok((
-        Some(corner),
+        corner,
         Rotation::about(axis, angle),
         Rotation::about(axis, half),
     ))
@@ -580,6 +768,18 @@ pub enum FrameError {
     Fraction(f64),
     /// A corner the path does not have.
     NoCorner(usize),
+    /// A plane's normal of no length, or not finite.
+    Normal,
+    /// Piece `index` lies in the plane it was to cross.
+    InPlane {
+        /// The piece.
+        index: usize,
+    },
+    /// Piece `index` is a helix, whose crossings with a plane have no closed form.
+    HelixCrossing {
+        /// The piece.
+        index: usize,
+    },
 }
 
 impl FrameError {
@@ -593,6 +793,9 @@ impl FrameError {
             Self::DoublesBack { .. } => "doubles_back",
             Self::Fraction(_) => "fraction",
             Self::NoCorner(_) => "no_corner",
+            Self::Normal => "plane_normal",
+            Self::InPlane { .. } => "piece_in_plane",
+            Self::HelixCrossing { .. } => "helix_crossing",
         }
     }
 }
@@ -610,6 +813,12 @@ impl fmt::Display for FrameError {
             }
             Self::Fraction(u) => write!(f, "the fraction {u} is outside [0, 1]"),
             Self::NoCorner(j) => write!(f, "the path has no corner {j}"),
+            Self::Normal => f.write_str("a plane's normal has no length or is not finite"),
+            Self::InPlane { index } => write!(f, "piece {index} lies in the plane"),
+            Self::HelixCrossing { index } => write!(
+                f,
+                "piece {index} is a helix: where it meets a plane is not found"
+            ),
         }
     }
 }

@@ -638,7 +638,6 @@ fn rolled_volume(r1: f64, r2: f64) -> f64 {
 /// The twin's E1 at 1 and E2 at 0.4 in one call roll over (the pin's
 /// `a_ledge_twin_of_four_edges_rolls_over_in_one_call`, the base of #25385's case).
 #[test]
-#[ignore = "Open: the ledge twin's roll-over is not ported (ViaSetback Ball Crowded at V; research 81 inventory class N), research 88 PF117"]
 fn a_ledge_twin_of_four_edges_rolls_over_in_one_call() {
     let (r1, r2) = (1.0, 0.4);
     let b = stair_twin_of_four_edges();
@@ -657,6 +656,31 @@ fn a_ledge_twin_of_four_edges_rolls_over_in_one_call() {
     assert!(rel(vol(&made), want) < 1e-11, "{} {want}", vol(&made));
 }
 
+/// The twin rounded 1 and 1. Its split ends at V, where the cliff's rim does too, so it stays
+/// there. The pin refuses this one (`a_ledge_twin_whose_roll_over_does_not_build_keeps_its_refusal`),
+/// and so does scx: the convex round's edge runs on at V's foot only into the concave round's end
+/// arc, which shares no face with it, so it is no smooth vertex's end (the pin's
+/// `continuing_edges`, row `PF982`). Main ended it flat at y = -1 (row `PF951`).
+#[test]
+fn a_ledge_twin_of_two_equal_rounds_is_refused_as_the_pin() {
+    let b = stair_twin_of_four_edges();
+    let e1 = edge_at(&b, [0.0, -5.0, 0.0]);
+    let e2 = edge_at(&b, [5.0, 0.0, 0.0]);
+    let got = round(&b, vec![e1, e2], 1.0).map(|b| vol(&b));
+    assert!(refused_at_its_end(&got), "{got:?}");
+}
+
+/// Refused at a round's end, as the pin's `continuing_edges` leaves it (row `PF982`).
+fn refused_at_its_end<T>(got: &Result<T, InsertError>) -> bool {
+    matches!(
+        got,
+        Err(InsertError::Corner {
+            kind: scx_blend::CornerKind::End(_),
+            ..
+        } | InsertError::EndFaces { .. })
+    )
+}
+
 /// #25385: the twin with its slab's bottom z = -10 split on its own plane along the diagonal
 /// from (10, -10, -10) to (0, 10, -10), and in the same call the three edges at the far bottom
 /// corner C = (10, -10, -10) rounded 1/2, where only that split meets them. C's rounds are
@@ -664,7 +688,6 @@ fn a_ledge_twin_of_four_edges_rolls_over_in_one_call() {
 /// (1 - pi/4) rho^2 over their lengths past the corner's cube (20, 10 and 10, less rho each)
 /// and that cube less the ball's eighth, rho^3 (1 - pi/6).
 #[test]
-#[ignore = "Open: needs the ledge twin's roll-over (ViaSetback Ball Crowded at V), research 88 PF117"]
 fn a_ledge_twin_rolls_over_where_a_corner_of_three_picks_loses_its_split() {
     let (r1, r2, rho) = (1.0, 0.4, 0.5);
     let twin = stair_twin_of_four_edges();
@@ -750,4 +773,264 @@ fn a_band_beside_another_rail_at_one_and_a_half_widths_is_clear() {
     let want = 1500.0;
     assert!(rel(got[0], want) < 1e-12, "{} {want}", got[0]);
     assert!(rel(got[1], want) < 1e-9, "{} {want}", got[1]);
+}
+
+// ------------------------------------------------------------------- #10876, #16286
+
+/// The stair twin as it is joined: its slab's and riser's walls one face, three edges at V.
+fn stair_twin() -> Brep {
+    op(
+        &block([0.0, -10.0, -10.0], [10.0, 20.0, 10.0]),
+        &block([0.0; 3], [10.0, 10.0, 10.0]),
+        BooleanOp::Union,
+    )
+}
+
+/// The middle of the convex round's end arc, r 1, on the riser's front.
+fn arc_middle() -> [f64; 3] {
+    let s = core::f64::consts::FRAC_1_SQRT_2;
+    [1.0 - s, 0.0, -1.0 + s]
+}
+
+/// The tori of `b`, as their radii and their number of edges.
+fn tori(b: &Brep) -> Vec<(f64, f64, usize)> {
+    b.faces()
+        .filter_map(|f| match f.surface() {
+            scx_surface::Surface::Torus(t) => Some((
+                t.major().mm(),
+                t.minor().mm(),
+                f.loops().map(|l| l.uses().count()).sum(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pin's `a_stair_rounded_convex_first_rolls_its_concave_chain_over_the_round`: the
+/// convex round as its own feature, then what is left of the concave edge with its end arc.
+/// One torus, of radii 2 and 1 and four edges.
+#[test]
+fn a_stair_rounded_convex_first_rolls_its_concave_chain_over_the_round() {
+    let b = stair_twin();
+    let first = round(&b, vec![edge_at(&b, [0.0, -5.0, 0.0])], 1.0).unwrap();
+    let chain = vec![
+        edge_at(&first, [5.0, 0.0, 0.0]),
+        edge_at(&first, arc_middle()),
+    ];
+    let made = round(&first, chain, 1.0).unwrap();
+    sound("rolled", &made);
+    let want = rolled_volume(1.0, 1.0);
+    assert!(rel(vol(&made), want) < 1e-11, "{} {want}", vol(&made));
+    assert_eq!(tori(&made), vec![(2.0, 1.0, 4)]);
+}
+
+/// The pin's `a_ledge_twin_whose_roll_over_does_not_build_keeps_its_refusal`: both edges of the
+/// four-edge twin at 1, or one at 0.9. The pin refuses the corner of four edges, and so does scx
+/// (row `PF982`; main ended the convex round on the concave one, row `PF951`).
+#[test]
+fn a_ledge_twin_whose_roll_over_does_not_build_keeps_its_refusal() {
+    let b = stair_twin_of_four_edges();
+    for (r1, r2) in [(1.0, 1.0), (1.0, 0.9), (0.9, 1.0)] {
+        let got = run(
+            &b,
+            &[
+                ask(vec![edge_at(&b, [0.0, -5.0, 0.0])], r1, Section::Circle),
+                ask(vec![edge_at(&b, [5.0, 0.0, 0.0])], r2, Section::Circle),
+            ],
+        )
+        .map(|b| vol(&b));
+        assert!(refused_at_its_end(&got), "{r1} {r2}: {got:?}");
+    }
+}
+
+/// The pin's `a_stair_whose_riser_overhangs_the_wall_still_refuses_its_corner`: the riser runs
+/// out past the slab's wall, so the edge between them is concave and no ledge's seam. The pin
+/// refuses it, and so does scx (row `PF982`; main ended the convex round on the concave one).
+#[test]
+fn a_stair_whose_riser_overhangs_the_wall_still_refuses_its_corner() {
+    let b = op(
+        &block([0.0, -10.0, -10.0], [10.0, 20.0, 10.0]),
+        &block([-5.0, 0.0, 0.0], [15.0, 10.0, 10.0]),
+        BooleanOp::Union,
+    );
+    let picks = vec![edge_at(&b, [0.0, -5.0, 0.0]), edge_at(&b, [5.0, 0.0, 0.0])];
+    let got = round(&b, picks, 1.0).map(|b| vol(&b));
+    assert!(refused_at_its_end(&got), "{got:?}");
+}
+
+/// The pin's `an_oversized_ledge_chain_keeps_its_refusal`: the chain at 12, past the riser's
+/// height and the slab's length.
+#[test]
+fn an_oversized_ledge_chain_keeps_its_refusal() {
+    let b = stair_twin();
+    let first = round(&b, vec![edge_at(&b, [0.0, -5.0, 0.0])], 1.0).unwrap();
+    let chain = vec![
+        edge_at(&first, [5.0, 0.0, 0.0]),
+        edge_at(&first, arc_middle()),
+    ];
+    let got = round(&first, chain, 12.0).map(|b| vol(&b));
+    assert!(
+        matches!(
+            got,
+            Err(InsertError::Unrolled {
+                why: scx_blend::RollWhy::Concave,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+}
+
+/// The pin's `a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal`: the
+/// riser notched beside the wall at 0.9, so the arc's rail leaves its front over the notch's
+/// edges, away from the cliff's rim.
+#[test]
+fn a_ledge_chain_whose_arc_overflows_away_from_the_cliff_keeps_its_refusal() {
+    let b = op(
+        &stair_twin(),
+        &block([0.0, 0.0, 0.9], [0.95, 10.0, 9.1]),
+        BooleanOp::Subtract,
+    );
+    let first = round(&b, vec![edge_at(&b, [0.0, -5.0, 0.0])], 1.0).unwrap();
+    let chain = vec![
+        edge_at(&first, [5.0, 0.0, 0.0]),
+        edge_at(&first, arc_middle()),
+    ];
+    let got = round(&first, chain, 1.0).map(|b| vol(&b));
+    assert!(
+        matches!(
+            got,
+            Err(InsertError::Unrolled {
+                why: scx_blend::RollWhy::Concave,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+}
+
+/// The pin's `a_pocket_floor_with_rounded_corners_is_rounded_as_before`: a loop of concave
+/// lines and arcs, each G1 into the next, is no ledge's chain.
+#[test]
+fn a_pocket_floor_with_rounded_corners_is_rounded_as_before() {
+    const RC: f64 = 8.0;
+    let b = op(
+        &block([0.0; 3], [30.0, 30.0, 10.0]),
+        &block([5.0, 5.0, 4.0], [20.0, 20.0, 10.0]),
+        BooleanOp::Subtract,
+    );
+    let upright = [[5.0, 5.0], [25.0, 5.0], [25.0, 25.0], [5.0, 25.0]]
+        .map(|[x, y]| edge_at(&b, [x, y, 7.0]))
+        .to_vec();
+    let b = round(&b, upright, RC).unwrap();
+    let c = RC * (1.0 - core::f64::consts::FRAC_1_SQRT_2);
+    let (lo, hi) = (5.0 + c, 25.0 - c);
+    let floor = [
+        [15.0, 5.0],
+        [25.0, 15.0],
+        [15.0, 25.0],
+        [5.0, 15.0],
+        [lo, lo],
+        [hi, lo],
+        [hi, hi],
+        [lo, hi],
+    ]
+    .map(|[x, y]| edge_at(&b, [x, y, 4.0]))
+    .to_vec();
+    let made = round(&b, floor.clone(), 1.0).unwrap();
+    sound("pocket", &made);
+    let strip = 1.0 - PI / 4.0;
+    let centroid = (5.0 / 6.0 - PI / 4.0) / strip;
+    let want = 9000.0 - 2400.0
+        + 4.0 * strip * RC * RC * 6.0
+        + 4.0 * strip * (20.0 - 2.0 * RC)
+        + 4.0 * strip * (PI / 2.0) * (RC - centroid);
+    assert!(rel(vol(&made), want) < 1e-11, "{} {want}", vol(&made));
+    // past the walls' height 6 it is refused
+    let got = round(&b, floor, 7.0).map(|b| vol(&b));
+    assert!(
+        matches!(
+            got,
+            Err(InsertError::Unrolled {
+                why: scx_blend::RollWhy::Concave,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+}
+
+/// PF1104: the stair's 3x2 corner (both rounds asked in one call) is the pin's three-sided
+/// patch: the pin's ribs (the concave one through the pin's stations exactly), its point
+/// side at fv0 = (0, 0, 1), within the pin's volume (3000.001720614087) to 2e-3. The pin
+/// reaches 0.03 and 0.05 degrees on the seams only after WR-547 refines and projects its
+/// patch (PF1119); the bare patch's seam angles are held to what it reaches now.
+#[test]
+fn the_stair_3x2_corner_is_the_pin_s_three_sided_patch() {
+    use scx_nurbs::Approach;
+    let b = stair_twin();
+    let edges = vec![edge_at(&b, [0.0, -5.0, 0.0]), edge_at(&b, [5.0, 0.0, 0.0])];
+    let made = round(&b, edges, 1.0).unwrap();
+    assert_eq!(class(&made), Class::Solid);
+    assert_eq!(
+        (
+            made.faces().count(),
+            made.edges().count(),
+            made.vertices().count()
+        ),
+        (11, 26, 16)
+    );
+    let v = vol(&made);
+    assert!((v - 3000.001720614087).abs() < 2e-3, "{v}");
+    let patches: Vec<_> = made
+        .faces()
+        .filter(|f| matches!(f.surface(), scx_surface::Surface::Nurbs(_)))
+        .collect();
+    let [patch] = patches.as_slice() else {
+        panic!("{} patches", patches.len());
+    };
+    let s = patch.surface();
+    let ap = |x: f64| {
+        if x >= 1.0 {
+            Approach::Below
+        } else {
+            Approach::Above
+        }
+    };
+    let h = core::f64::consts::FRAC_1_SQRT_2;
+    let mut worst = [0.0_f64; 3];
+    for i in 0..=8 {
+        let t = f64::from(i) / 8.0;
+        // the concave rib (u = 0) from fv1 to fv0: the section arc's rational quadratic,
+        // its middle control (0.5, 0, 0) at weight 1/sqrt 2
+        let bz = [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t) * h, t * t];
+        let den = bz[0] + bz[1] + bz[2];
+        let want = Point3::new((bz[0] + 0.5 * bz[1]) / den, -bz[0] / den, bz[2] / den);
+        let got = s.point(Point2::new(0.0, t));
+        assert!(got.distance(want) < 1e-9, "t {t}: {got:?} {want:?}");
+        for (side, slot) in worst.iter_mut().enumerate() {
+            let uv = match side {
+                0 => [t, 0.0],
+                1 => [0.0, t],
+                _ => [1.0, t],
+            };
+            let p = s.point(Point2::new(uv[0], uv[1]));
+            let want = match side {
+                0 => Vec3::new(p.x - 1.0, 0.0, p.z + 1.0),
+                1 => Vec3::new(0.0, p.y + 1.0, p.z - 1.0),
+                _ => Vec3::new(1.0, 0.0, 0.0),
+            };
+            // fv0 is the point side: no normal there
+            if let Some(n) = s.normal(Point2::new(uv[0], uv[1]), [ap(uv[0]), ap(uv[1])]) {
+                let n = n.as_vec();
+                let a = fmath::atan2(n.cross(want).length(), n.dot(want)).to_degrees();
+                *slot = slot.max(a.min(180.0 - a));
+            }
+        }
+    }
+    // convex seam, concave seam, wall line (degrees)
+    assert!(
+        worst[0] < 15.5 && worst[1] < 10.6 && worst[2] < 35.5,
+        "{worst:?}"
+    );
 }

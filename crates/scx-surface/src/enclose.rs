@@ -24,7 +24,7 @@ use scx_nurbs_surface::{About, EnclosureCause, NurbsSurface, NurbsSurfaceError, 
 
 use crate::patch::{Jet, Jet1, Patch};
 use crate::surface::Surface;
-use crate::{Procedural, cone, sphere, torus};
+use crate::{Definition, Procedural, cone, sphere, torus};
 
 /// The parts each arc is cut into. An interval form's excess shrinks with the part's width
 /// (first order); on a full turn of a tilted unit cylinder a quarter arc whole gives sides
@@ -83,6 +83,63 @@ impl Surface {
             Self::Nurbs(n) => nurbs(n, uv),
             Self::Procedural(p) => procedural(p, uv),
         }
+    }
+
+    /// The lines strictly inside `lo..hi` across `axis` where the surface's formula changes:
+    /// an analytic kind's arc breaks (a cylinder's, cone's, sphere's or torus's quarter arcs
+    /// round a turn, a sphere's half turn in `v`) and a NURBS surface's knots. None for a
+    /// plane or a procedural surface, and none across an axis with no arcs (a cylinder's or
+    /// cone's height). A box cut at them lies on one formula each, as [`crate::patch::Patch`]
+    /// reads a box's formula from the piece that holds it: a box over more than one arc
+    /// reads the arc's rational quadratic past its own arc, where its weight may vanish.
+    ///
+    /// `None` when `lo..hi` is not a finite range, or a periodic range of over a few
+    /// thousand turns.
+    #[must_use]
+    pub fn piece_breaks(&self, axis: ParamAxis, lo: f64, hi: f64) -> Option<Vec<f64>> {
+        if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+            return None;
+        }
+        let u = axis == ParamAxis::U;
+        let arcs = match self {
+            Self::Plane(_) | Self::Procedural(_) => None,
+            Self::Cylinder(s) => u.then(|| s.arcs()),
+            Self::Cone(_) => u.then_some(cone::U),
+            Self::Sphere(_) => Some(if u { sphere::U } else { sphere::V }),
+            Self::Torus(_) => Some(torus::TURN),
+            Self::Nurbs(n) => {
+                let parts = knot_parts(n.knot_vector(axis), lo, hi)?;
+                return Some(parts.iter().skip(1).map(|&(a, ..)| a).collect());
+            }
+        };
+        match arcs {
+            Some(a) => a.breaks(lo, hi),
+            None => Some(Vec::new()),
+        }
+    }
+
+    /// Certified boxes of the pieces of `uv`: a NURBS surface's cut at its knot lines (each
+    /// piece's box as [`Surface::box_over`] gives it, so met with the control points that act
+    /// on it), any other kind's the one box over the whole. Their union holds the surface
+    /// over `uv`, and a bound read piece by piece (a radial range about an axis, say) is
+    /// tighter than one read from the union.
+    ///
+    /// `None` when a piece cannot be enclosed (as [`Surface::box_over`]).
+    #[must_use]
+    pub fn piece_boxes(&self, uv: Extent2d) -> Option<Vec<Extent3d>> {
+        let Self::Nurbs(n) = self else {
+            return Some(vec![self.box_over(uv)?]);
+        };
+        let us = knot_parts(n.knot_vector(ParamAxis::U), uv.min().x, uv.max().x)?;
+        let vs = knot_parts(n.knot_vector(ParamAxis::V), uv.min().y, uv.max().y)?;
+        let mut out = Vec::with_capacity(us.len() * vs.len());
+        for &(u0, u1, _) in &us {
+            for &(v0, v1, _) in &vs {
+                let cell = Extent2d::from_corners(Point2::new(u0, v0), Point2::new(u1, v1))?;
+                out.push(self.box_over(cell)?);
+            }
+        }
+        Some(out)
     }
 
     /// An interval holding `dir . S(u, v)` for every `(u, v)` in `uv`, certified as
@@ -176,6 +233,24 @@ impl Surface {
             Self::Torus(s) => normal!(s, (Some(torus::TURN), 1), (Some(torus::TURN), 1)),
             Self::Nurbs(n) => nurbs_normal(n, uv),
             Self::Procedural(p) => nurbs_normal(p.exact_net()?, uv),
+        }
+    }
+
+    /// A box holding, for every `(u, v)` in `uv`, a positive multiple of the surface's normal
+    /// `S_u x S_v`: [`Surface::normal_over`]'s, or an offset's read from its base
+    /// ([`Offset`](crate::Offset)), whose own length is not the offset's. For what asks only
+    /// which way the normal points.
+    ///
+    /// `None` as [`Surface::normal_over`], and for an offset past the box it was made over or
+    /// not proved free of folds.
+    #[must_use]
+    pub fn normal_direction_over(&self, uv: Extent2d) -> Option<Vec3<Ivl>> {
+        match self {
+            Self::Procedural(p) => match p.definition() {
+                Definition::Offset(o) => o.normal_direction_over(uv),
+                _ => self.normal_over(uv),
+            },
+            _ => self.normal_over(uv),
         }
     }
 
@@ -1144,6 +1219,45 @@ mod tests {
         );
     }
 
+    /// A NURBS torus's pieces are its knot-span patches, each holding its own part of the
+    /// surface and inside the whole box; their union is the whole box, and every piece is far
+    /// smaller than it. An analytic kind is one piece, its box.
+    #[test]
+    fn piece_boxes_are_the_knot_span_patches() {
+        let t =
+            Torus::new(frame(), mm(3.0), mm(1.0), Sense::Forward).unwrap_or_else(|e| panic!("{e}"));
+        let n: Surface = Arc::new(
+            t.to_nurbs(&uv(0.0, 0.0, 1.0, 1.0))
+                .unwrap_or_else(|e| panic!("{e}")),
+        )
+        .into();
+        let all = uv(0.0, 0.0, 1.0, 1.0);
+        let whole = holds(&n, all);
+        let Surface::Nurbs(net) = &n else {
+            panic!("a NURBS surface")
+        };
+        let spans = |axis| {
+            let k = net.knot_vector(axis).knots();
+            k.windows(2).filter(|w| w[1] > w[0]).count()
+        };
+        let pieces = n.piece_boxes(all).unwrap_or_else(|| panic!("pieces"));
+        assert_eq!(pieces.len(), spans(ParamAxis::U) * spans(ParamAxis::V));
+        assert!(pieces.len() > 1, "{}", pieces.len());
+        let mut union: Option<Extent3d> = None;
+        for b in &pieces {
+            assert!(b.is_contained_by(&whole, 1e-12), "{b:?} past {whole:?}");
+            assert!(b.size().length() < 0.75 * whole.size().length(), "{b:?}");
+            union = Some(union.map_or(*b, |u| u.union(*b)));
+        }
+        let union = union.unwrap_or_else(|| panic!("no piece"));
+        assert!(
+            whole.is_contained_by(&union, 1e-12),
+            "{union:?} against {whole:?}"
+        );
+        let s = Surface::from(t);
+        assert_eq!(s.piece_boxes(all), s.box_over(all).map(|b| vec![b]));
+    }
+
     /// Every sampled `dir . S` (with the evaluation's own rounding as slack) lies in the
     /// range; a flat NURBS piece seen along its normal is far narrower than its box.
     #[test]
@@ -1306,5 +1420,42 @@ mod tests {
         assert!(close(b.min().x, 1.0) && close(b.max().x, 3.0), "{b:?}");
         assert!(close(b.min().y, -2.0) && close(b.max().y, 0.0), "{b:?}");
         assert!(close(b.min().z, 3.0) && close(b.max().z, 8.0), "{b:?}");
+    }
+
+    /// A cylinder's formula changes at its quarter arcs round `u` and nowhere in `v`; a
+    /// sphere's at its quarter arcs in `u` and its half turn in `v`; a plane's nowhere. Only
+    /// the breaks strictly inside the range are named.
+    #[test]
+    fn piece_breaks_are_the_arc_breaks_inside_the_range() {
+        use core::f64::consts::PI;
+        let f = Frame::WORLD;
+        let r = 18.0;
+        let cyl: Surface = Cylinder::new(f, mm(r), Sense::Forward)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .into();
+        let q = PI * r / 2.0;
+        let got = cyl
+            .piece_breaks(ParamAxis::U, -2.0 * q, 2.0 * q)
+            .unwrap_or_default();
+        let want = [-q, 0.0, q];
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= 1e-12 * r, "{got:?}");
+        }
+        assert_eq!(cyl.piece_breaks(ParamAxis::U, 0.0, q), Some(Vec::new()));
+        assert_eq!(cyl.piece_breaks(ParamAxis::V, -5.0, 20.0), Some(Vec::new()));
+        assert_eq!(cyl.piece_breaks(ParamAxis::U, f64::NAN, 1.0), None);
+        let plane: Surface = Plane::new(f).into();
+        assert_eq!(
+            plane.piece_breaks(ParamAxis::U, -9.0, 9.0),
+            Some(Vec::new())
+        );
+        let sphere: Surface = Sphere::new(f, mm(2.0), Sense::Forward)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .into();
+        let u = sphere
+            .piece_breaks(ParamAxis::U, 0.1, 0.9)
+            .unwrap_or_default();
+        assert_eq!(u.len(), 3, "{u:?}");
     }
 }

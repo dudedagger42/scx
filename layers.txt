@@ -13,6 +13,7 @@ scx-sheetmetal
 scx-teeth
 scx-dxf
 scx-surface
+scx-forms
 scx-ssi
 scx-brep
 scx-record

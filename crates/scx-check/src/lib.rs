@@ -87,8 +87,10 @@
 //! the same certified gaps (77 FT4), as do blend faces, which are exactly their NURBS nets
 //! (research 74 §89); other procedural faces are [`Undecided::Procedural`].
 //!
-//! **Not tested** here: the self-intersection and coincidence of faces, which [`check`]
-//! owns.
+//! **Not tested** here: the self-intersection and coincidence of faces, and a face whose own
+//! edges cross or lie along each other (`PF776`), which [`check`] owns. Asking the second of
+//! every body the corpora build adds 0.7% to the instructions of the fillets suite and 4.6%
+//! to the booleans suite's, most of it on threads and coils; [`loops_cross`] asks it alone.
 //!
 //! **Reads only.** The body is `&Brep`; the [`Proved`] holds a clone, which shares every
 //! table and cell. The work goes to a fresh budget of `cx`'s settings and polls `cx.stop`.
@@ -103,7 +105,9 @@ mod error;
 mod findings;
 mod gaps;
 mod health;
+mod loops;
 mod nest;
+mod nest_loops;
 mod radial;
 mod structure;
 mod trims;
@@ -129,7 +133,7 @@ use scx_nurbs::Approach;
 pub use error::{Breach, CheckError, ContractError};
 pub use findings::{
     Finding, Findings, Scope, Spent, TrimFault, Undecided, Why, check, check_proved, faces_cross,
-    faces_cross_pairs,
+    faces_cross_pairs, gaps, loops_cross, tube_clearance,
 };
 /// What [`contract`] does with an edge of more than two fins (see the crate doc); defined
 /// in scx-brep beside the proof a contract keeps on a body ([`ContractProof`]).

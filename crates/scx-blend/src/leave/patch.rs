@@ -166,7 +166,8 @@ pub(super) fn root(
     let Some(station) = soft(lv.station(t.mid(), budget))? else {
         return Err(undecided);
     };
-    Ok(Some(Root { t, station, sweep }))
+    let (point, bound) = lv.reach(t, &station, &sweep)?;
+    Ok(Some(Root { t, point, bound }))
 }
 
 /// `F` and its columns at the point `y`, for Newton: the station's foot and its velocity
@@ -280,7 +281,11 @@ fn jacobian(
 
 /// The rail's sweep over the window `t`: knots at its ends and the sweep between (a
 /// station and a knot each end, and the sweep, charged two as the analytic path's).
-fn sweep(lv: &Leaver<'_>, t: Ivl, budget: &mut Budget) -> Result<Option<RailSweep>, TraceError> {
+pub(super) fn sweep(
+    lv: &Leaver<'_>,
+    t: Ivl,
+    budget: &mut Budget,
+) -> Result<Option<RailSweep>, TraceError> {
     let ends: [Option<Station>; 2] = [
         soft(lv.station(t.lo, budget))?,
         soft(lv.station(t.hi, budget))?,

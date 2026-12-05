@@ -18,11 +18,13 @@
 //!   [`Torus`] (a horn torus where the centre's distance from the axis is `r`) or, with the
 //!   centre on the axis, a [`Sphere`]; a chord gives the [`Plane`], [`Cylinder`] or [`Cone`]
 //!   the chord between the feet sweeps.
-//! - **A ball that does not move.** A cylinder of radius `r` with the ball inside offsets to
-//!   its axis; where that axis meets the other support's offset at one point (an oblique
-//!   plane, or another such axis), the ball's centre is fixed and a circular round is the
-//!   [`Sphere`] about it. The plane square to the axis is the circle class's centre on the
-//!   axis (the corner of three planes, rounded edge then corner).
+//! - **A ball that does not move.** A cylinder or torus of radius `r` with the ball inside
+//!   offsets to its axis or its core circle; where that curve crosses the other support's
+//!   offset at one point (an oblique plane, a sphere, a cylinder or a cone, or another such
+//!   axis), the ball's centre is fixed and a circular round is the [`Sphere`] about it
+//!   ([`Blend::still`], row `PF896`; the pin's `classify_ball_on_collapsed_offset`). The
+//!   plane square to the axis is the circle class's centre on the axis (the corner of three
+//!   planes, rounded edge then corner).
 //!
 //! - **A rolling ball whose radius grows linearly between two planes** (research 80 row
 //!   `BL56c`). A [`super::Law`] of [`super::LawRound::RollingBall`] whose values lie on a
@@ -30,7 +32,9 @@
 //!   the rate `c'` and its radius at the rate `r'`, and the envelope of the balls is the
 //!   [`Cone`] about the centres' line through each ball's characteristic circle, centred at
 //!   `c - (r r' / |c'|^2) c'` with radius `r cos φ` (`sin φ = r' / |c'|`), its half-angle
-//!   `φ` ([`law_cone`]). Its rails are the cone's rulings where the planes touch it.
+//!   `φ` ([`law_cone`]). Its rails are the cone's rulings where the planes touch it. One
+//!   whose values are all one (a constant piece of a law with a corner, row `PT200`) is the
+//!   round of that radius.
 //!
 //! Every other blend is `None`: a Gⁿ or conic section, a chord width or a cross-section
 //! round where the radius varies along the round, a NURBS or procedural support, and the
@@ -122,9 +126,220 @@ impl Blend {
             (Class::Fixed(_), _) => None,
         }
     }
+
+    /// The still ball of a circular section of constant radius where one support is a
+    /// cylinder or torus as wide as the ball, to `slack` or rounding, and its axis or core
+    /// circle crosses the other support's offset (module docs, "A ball that does not move").
+    #[must_use]
+    pub fn still(&self, slack: Length) -> Option<Still> {
+        let (Section::Circle, Size::Constant(r)) = (self.section, self.size) else {
+            return None;
+        };
+        let (reads, tol) = reads(self)?;
+        let sides = self.supports.each_ref().map(Support::side);
+        still(&reads, r.mm(), tol, slack.mm().max(tol), sides)
+    }
 }
 
 // ---------------------------------------------------------------- the 2-D problem
+
+/// A ball whose centre stands still on one support's collapsed offset ([`Blend::still`]):
+/// every ball that touches both supports is this one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Still {
+    centre: Point3,
+    collapsed: usize,
+    core: Core,
+    sine: f64,
+    reach: f64,
+    sense: Sense,
+}
+
+impl Still {
+    /// The ball's centre.
+    #[must_use]
+    pub fn centre(&self) -> Point3 {
+        self.centre
+    }
+
+    /// Which support is as wide as the ball: `0` or `1`.
+    #[must_use]
+    pub fn collapsed(&self) -> usize {
+        self.collapsed
+    }
+
+    /// The unit tangent at the centre of that support's axis or core circle: the ball
+    /// touches the support along its great circle square to this.
+    #[must_use]
+    pub fn along(&self) -> Vec3 {
+        self.core.at(self.centre).1
+    }
+
+    /// How far that support's radius is from the ball's.
+    #[must_use]
+    pub fn gap(&self) -> f64 {
+        self.core.gap
+    }
+
+    /// The sine of the angle the axis or core circle crosses the other support's offset at.
+    #[must_use]
+    pub fn sine(&self) -> f64 {
+        self.sine
+    }
+
+    /// The largest of the ball's radius and the centre's distance from the point each
+    /// support but a plane is placed at: an angle of `d` over it moves a point there by `d`.
+    #[must_use]
+    pub fn reach(&self) -> f64 {
+        self.reach
+    }
+
+    /// The sense of the round, a sphere about [`Still::centre`].
+    #[must_use]
+    pub fn sense(&self) -> Sense {
+        self.sense
+    }
+
+    /// The direction from the centre to the great circle's point where `p`, a point of the
+    /// collapsed support, is turned to along that support: along the cylinder's axis, or
+    /// about the torus's. `None` for a point with no such direction.
+    #[must_use]
+    pub fn towards(&self, p: Point3) -> Option<Vec3> {
+        let Core { o, a, major, .. } = self.core;
+        let d = p - o;
+        let h = d.dot(a);
+        let across = d - a * h;
+        let way = if major == 0.0 {
+            across
+        } else {
+            let w = self.centre - o;
+            let out = (w - a * w.dot(a)).normalized()?;
+            *out * (across.length() - major) + a * h
+        };
+        way.normalized().map(|u| *u)
+    }
+}
+
+/// The axis of a cylinder as wide as the ball (`major` zero), or the core circle of a torus
+/// whose tube is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Core {
+    o: Point3,
+    a: Vec3,
+    major: f64,
+    gap: f64,
+}
+
+impl Core {
+    /// The collapsed offset of `x` for a ball of radius `r`, to `slack`.
+    fn of(x: &Read, r: f64, slack: f64) -> Option<Self> {
+        let Kind::Axial { o, a, shape } = x.kind else {
+            return None;
+        };
+        let (major, minor, away) = match shape {
+            Axial::Cylinder { radius, away } => (0.0, radius, away),
+            Axial::Torus { major, minor, away } => (major, minor, away),
+            Axial::Cone => return None,
+        };
+        let gap = (minor + away * x.side * r).abs();
+        (gap <= slack).then_some(Self { o, a, major, gap })
+    }
+
+    /// The point of the core nearest `p`, and the unit tangent there.
+    fn at(&self, p: Point3) -> (Point3, Vec3) {
+        let d = p - self.o;
+        let h = d.dot(self.a);
+        if self.major == 0.0 {
+            return (self.o + self.a * h, self.a);
+        }
+        match (d - self.a * h).normalized() {
+            Some(u) => (self.o + *u * self.major, self.a.cross(*u)),
+            None => (self.o, Vec3::ZERO),
+        }
+    }
+
+    /// The core's point `s` further on from its point `p` along its tangent `t`.
+    fn on(&self, p: Point3, t: Vec3, s: f64) -> Point3 {
+        if self.major == 0.0 {
+            return p + t * s;
+        }
+        let (w, q) = (p - self.o, s / self.major);
+        self.o + w * fmath::cos(q) + t * (self.major * fmath::sin(q))
+    }
+}
+
+/// How far `x` stands off the support `read`, along its normal, and that normal there:
+/// closed form on a plane, sphere, cylinder or cone, `None` on a torus and where the
+/// support's offset by `r` has no size left.
+fn off(read: &Read, x: Point3, r: f64, tol: f64) -> Option<(f64, Vec3)> {
+    let left = |radius: f64, away: f64| radius + away * read.side * r > tol;
+    match read.kind {
+        Kind::Plane { n } => Some((n.dot(x - read.p), n)),
+        Kind::Sphere { c, radius, away } => {
+            let (d, u) = (x - c).length_and_unit()?;
+            left(radius, away).then_some((away * (d - radius), *u * away))
+        }
+        Kind::Axial { o, a, shape } => {
+            let d = x - o;
+            let (rho, u) = (d - a * d.dot(a)).length_and_unit()?;
+            match shape {
+                Axial::Cylinder { radius, away } => {
+                    left(radius, away).then_some((away * (rho - radius), *u * away))
+                }
+                Axial::Cone => {
+                    let m = Meridian { o, a };
+                    let n = m.dir2(read.p, read.n).normalized()?;
+                    let w = m.to2(x) - m.to2(read.p);
+                    Some((n.dot(w), *u * n.x + a * n.y))
+                }
+                Axial::Torus { .. } => None,
+            }
+        }
+    }
+}
+
+/// Newton steps at most to a still ball's centre (the pin's).
+const STILL_STEPS: usize = 50;
+
+/// The ball of radius `r` whose centre is where one support's collapsed offset (to `slack`)
+/// crosses the other's, from the crossing nearest the rails' own (module docs).
+fn still(reads: &[Read; 2], r: f64, tol: f64, slack: f64, sides: [Side; 2]) -> Option<Still> {
+    let [a, b] = reads;
+    let (collapsed, core, other) = match (Core::of(a, r, slack), Core::of(b, r, slack)) {
+        (Some(c), None) => (0, c, b),
+        (None, Some(c)) => (1, c, a),
+        _ => return None,
+    };
+    let (mut x, mut t) = core.at(seed_centre(reads, [r; 2]));
+    for _ in 0..STILL_STEPS {
+        let (d, n) = off(other, x, r, tol)?;
+        let slope = n.dot(t);
+        if slope.abs() <= ROUNDING {
+            return None;
+        }
+        let step = (other.side * r - d) / slope;
+        (x, t) = core.at(core.on(x, t, step));
+        if step.abs() <= tol {
+            let (d, n) = off(other, x, r, tol)?;
+            return ((d - other.side * r).abs() <= tol).then(|| Still {
+                centre: x,
+                collapsed,
+                core,
+                sine: n.dot(t).abs(),
+                reach: reads
+                    .iter()
+                    .filter_map(|s| match s.kind {
+                        Kind::Plane { .. } => None,
+                        Kind::Axial { o, .. } => Some(o),
+                        Kind::Sphere { c, .. } => Some(c),
+                    })
+                    .fold(r, |m, o| m.max((x - o).length())),
+                sense: round_sense(sides[0]),
+            });
+        }
+    }
+    None
+}
 
 /// A support's section: a line through `p` with the support's normal `n`, or a circle about
 /// `c` of radius `radius` whose support's normal points away from `c` for `away = 1`.
@@ -472,8 +687,8 @@ fn off_line(p: Point3, o: Point3, a: Vec3) -> f64 {
     (d - a * d.dot(a)).length()
 }
 
-/// The blend's class, the supports' sections and the centre (module docs), or `None`.
-pub(super) fn analyse(blend: &Blend) -> Option<Analysis> {
+/// The blend's supports as read, and the rounding at their scale.
+fn reads(blend: &Blend) -> Option<([Read; 2], f64)> {
     let t = seed_param(blend);
     let [s0, s1] = &blend.supports;
     let reads = [read(s0, t)?, read(s1, t)?];
@@ -482,7 +697,14 @@ pub(super) fn analyse(blend: &Blend) -> Option<Analysis> {
         .iter()
         .map(|p| p.max_dimension())
         .fold(blend.size.length().mm() + r0.size + r1.size, f64::max);
-    let tol = ROUNDING * scale;
+    Some((reads, ROUNDING * scale))
+}
+
+/// The blend's class, the supports' sections and the centre (module docs), or `None`.
+pub(super) fn analyse(blend: &Blend) -> Option<Analysis> {
+    let (reads, tol) = reads(blend)?;
+    let [r0, r1] = reads;
+    let [s0, s1] = &blend.supports;
     let sides = [s0.side(), s1.side()];
 
     if let Some((class, traces)) = line_class(&reads, tol)
@@ -521,7 +743,7 @@ pub(super) fn analyse(blend: &Blend) -> Option<Analysis> {
         return None;
     };
     let radius = r.mm();
-    let c = fixed_centre(&reads, radius, tol)?;
+    let c = fixed_centre(&reads, radius, tol, sides)?;
     // The traces are not read for a fixed ball; its round is the sphere alone.
     let none = Trace::Line {
         p: Point2::ORIGIN,
@@ -544,8 +766,17 @@ fn radii(size: Size, traces: [Trace; 2], sides: [Side; 2]) -> Option<[f64; 2]> {
     match size {
         Size::Constant(r) => Some([r.mm(); 2]),
         Size::Offsets([a, b]) => Some([a.mm(), b.mm()]),
-        // a law's round is no analytic surface: the net's; held setbacks are asked only
-        // where the wedge varies (research 80 BL17c), where no class holds
+        // a rolling ball's constant law is its one radius (a constant piece of a cornered
+        // law, row PT200); another law's round is no analytic surface: the net's; held
+        // setbacks are asked only where the wedge varies (research 80 BL17c), where no class
+        // holds
+        Size::Law(l)
+            if l.measure() == Measure::Radius
+                && l.round() == LawRound::RollingBall
+                && !l.varies() =>
+        {
+            l.values().first().map(|&r| [r; 2])
+        }
         Size::Law(_) | Size::Setbacks(_) => None,
         Size::ChordWidth(w) => {
             let [Trace::Line { n, .. }, Trace::Line { n: m, .. }] = traces else {
@@ -679,9 +910,10 @@ fn circle_class(reads: &[Read; 2], tol: f64) -> Option<(Meridian, [Trace; 2])> {
     Some((m, [trace(a)?, trace(b)?]))
 }
 
-/// The fixed centre of a ball inside a cylinder of its own radius, where the cylinder's axis
-/// meets the other support's offset at one point.
-fn fixed_centre(reads: &[Read; 2], r: f64, tol: f64) -> Option<Point3> {
+/// The fixed centre of a ball inside a cylinder or torus of its own radius, where the axis or
+/// core circle meets the other support's offset at one point: in closed form for an axis and a
+/// plane or two axes, and [`still`]'s for the pin's other pairs.
+fn fixed_centre(reads: &[Read; 2], r: f64, tol: f64, sides: [Side; 2]) -> Option<Point3> {
     let collapsed = |x: &Read| match x.kind {
         Kind::Axial {
             o,
@@ -690,6 +922,7 @@ fn fixed_centre(reads: &[Read; 2], r: f64, tol: f64) -> Option<Point3> {
         } if (radius + away * x.side * r).abs() <= tol => Some((o, a)),
         _ => None,
     };
+    let newton = || still(reads, r, tol, tol, sides).map(|s| s.centre);
     let [a, b] = reads;
     match (collapsed(a), collapsed(b)) {
         (Some((o, ax)), Some((o1, ax1))) => {
@@ -708,7 +941,7 @@ fn fixed_centre(reads: &[Read; 2], r: f64, tol: f64) -> Option<Point3> {
         (Some((o, ax)), None) | (None, Some((o, ax))) => {
             let other = if collapsed(a).is_some() { b } else { a };
             let Kind::Plane { n } = other.kind else {
-                return None;
+                return newton();
             };
             let along = n.dot(ax);
             if along.abs() <= ROUNDING {
@@ -718,7 +951,7 @@ fn fixed_centre(reads: &[Read; 2], r: f64, tol: f64) -> Option<Point3> {
             let s = (n.dot(other.p - o) + other.side * r) / along;
             Some(o + ax * s)
         }
-        (None, None) => None,
+        (None, None) => newton(),
     }
 }
 
@@ -874,13 +1107,11 @@ pub(super) fn law_cone(
         let y = (n1.cross(dir) * d0 + dir.cross(n0) * d1) * (1.0 / det);
         (det != 0.0 && y.is_finite() && r > 0.0).then(|| (q + y, r))
     };
-    // a law that runs to zero at an end is above zero from its middle to its other end
-    let [ta, tb] = if law.zero_end() {
-        let (mid, width) = (law.origin() + 0.5 / law.scale(), 0.25 / law.scale().abs());
-        [mid - width, mid + width]
-    } else {
-        [t0, t0 + 1.0]
-    };
+    // two stations inside the law's own piece, where its radius is above zero (a law that
+    // runs to zero at an end is above zero from its middle to its other end; a piece of a
+    // cornered law may run to zero not far past its ends, short of the spine's seed)
+    let (mid, width) = (law.origin() + 0.5 / law.scale(), 0.25 / law.scale().abs());
+    let [ta, tb] = [mid - width, mid + width];
     let (c0, r0) = centre(ta)?;
     let (c1, r1) = centre(tb)?;
     let dc = c1 - c0;

@@ -22,6 +22,7 @@
 //! | [`classify_pieces`]       | `classify_pieces`; ops `classify_pieces` (joints merged first) |
 //! | [`SketchImage`]           | `Projection`                            |
 //! | [`SketchPiece`]           | `PlanarPiece`                           |
+//! | [`split_spline_at`]       | `split_planar_at`; ops `split_spline_at` |
 //!
 //! The kernel and ops layers of the pin are one function each here (research 88 R10K2).
 //! A control spline is a [`NurbsCurve`] (the pin's `PlanarSpline`), checked and bounded by
@@ -55,7 +56,7 @@ use scx_num::frame::Frame;
 use scx_num::math::EFF_ZERO;
 use scx_num::vector2d::{Point2, Vec2};
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs::{KnotVector, NurbsCurve};
+use scx_nurbs::{Approach, KnotVector, NurbsCurve};
 
 use crate::control_spline::{
     ControlError, check_control, fit_splines, linear_image, split_to_limit, uniform_spline,
@@ -850,4 +851,81 @@ pub fn project_arcs(
         }
     }
     Ok(Some(coalesce_linear(out)))
+}
+
+/// `curve` cut exactly, in order along it, at the interior knot nearest each of `at` that
+/// passes within `rel (1 + extent)` of it, `extent` the larger spread of its control points
+/// along x or y (its size, which a move leaves alone); a point that near an end of `curve`
+/// cuts nothing. Each piece is the curve over its span ([`NurbsCurve::split`]): its own
+/// controls, weights and parameter. A saved sketch can hold a projected edge as pieces that a
+/// fresh projection gives as one spline ([`classify_pieces`] merges its joints); its pieces
+/// are named from outside (a profile's loop), and it keeps them cut where they met, or at the
+/// knot nearest that after the edge moved. `None` when no point of `at` cuts it.
+///
+/// The pin's `spline_projection::split_planar_at` (behind ops `split_spline_at`).
+///
+/// # Errors
+///
+/// [`ControlError::Roundoff`] for a `rel` not finite and positive; [`ControlError::Nurbs`]
+/// from a split.
+pub fn split_spline_at(
+    curve: &NurbsCurve<2>,
+    at: &[Point2],
+    rel: f64,
+) -> Result<Option<Vec<NurbsCurve<2>>>, ControlError> {
+    if !(rel.is_finite() && rel > 0.0) {
+        return Err(ControlError::Roundoff);
+    }
+    let spread = |pick: fn(&[f64; 2]) -> f64| {
+        let (lo, hi) = curve
+            .points()
+            .iter()
+            .map(pick)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
+                (lo.min(v), hi.max(v))
+            });
+        hi - lo
+    };
+    let tol = rel * (1.0 + spread(|&[x, _]| x).max(spread(|&[_, y]| y)));
+    let domain = curve.domain();
+    let (lo, hi) = (domain.min(), domain.max());
+    let point = |p: [f64; 2]| Point2::new(p[0], p[1]);
+    let (Some(&first), Some(&last)) = (curve.points().first(), curve.points().last()) else {
+        return Ok(None);
+    };
+    let (first, last) = (point(first), point(last));
+    // Each distinct interior knot with the curve's point there, from the span ending at it.
+    let mut knot_points: Vec<(f64, Point2)> = Vec::new();
+    for (u, _) in curve.knot_vector().breakpoints() {
+        if u <= lo || u >= hi {
+            continue;
+        }
+        knot_points.push((u, point(curve.point(u, Approach::Below)?)));
+    }
+    let mut cuts: Vec<f64> = at
+        .iter()
+        .filter(|q| q.distance(first) > tol && q.distance(last) > tol)
+        .filter_map(|q| {
+            knot_points
+                .iter()
+                .map(|&(u, p)| (u, q.distance(p)))
+                .filter(|&(_, d)| d <= tol)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(u, _)| u)
+        })
+        .collect();
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    if cuts.is_empty() {
+        return Ok(None);
+    }
+    let mut pieces = Vec::with_capacity(cuts.len() + 1);
+    let mut rest = curve.clone();
+    for u in cuts {
+        let (head, tail) = rest.split(u)?;
+        pieces.push(head);
+        rest = tail;
+    }
+    pieces.push(rest);
+    Ok(Some(pieces))
 }

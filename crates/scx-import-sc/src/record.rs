@@ -26,6 +26,7 @@ mod geom;
 mod meta;
 mod part;
 mod read;
+pub mod sweep;
 mod topology;
 mod validate;
 
@@ -41,7 +42,7 @@ pub use topology::{
 };
 pub use validate::{
     BlendWhy, MAX_BLEND_DEPTH, MAX_DEPTH, MAX_ITEMS, MAX_SHELLS, MAX_SPLINE_DEGREE, Site,
-    StructureCause, StructureError, Table,
+    StructureCause, StructureError, SweepWhy, Table,
 };
 
 use crate::{Limits, Value, decode_value};

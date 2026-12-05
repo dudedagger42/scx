@@ -9,7 +9,9 @@
 //!   (`N_IgesCorrectSrfKnots`), which changes the surface: an end knot repeated more than
 //!   `p + 1` times is dropped exactly (with its row or column of points, whose basis function
 //!   is zero on the domain), and an interior knot repeated `p + 1` times, a break, is refused;
-//! - [`to_iges`]: the entity of a surface, which the pin has no counterpart of.
+//! - [`to_iges`]: the entity of a surface, which the pin has no counterpart of;
+//! - [`NurbsSurface::clamped`]: a surface's unclamped knots clamped by its own entity's clamp,
+//!   as the pin's `solidcore-step` `assembly::clamped_lines` clamps every spline surface it reads.
 //!
 //! The file format (records, the `P` section, fixed-width fields) is out of scope: the pin's
 //! 128 code does not read a file either. A reader fills an [`Iges128`] from the parameter data,
@@ -75,6 +77,35 @@ pub fn to_iges(s: &NurbsSurface<3>) -> Iges128 {
         points,
         u: [d.x_min(), d.x_max()],
         v: [d.y_min(), d.y_max()],
+    }
+}
+
+impl NurbsSurface<3> {
+    /// The same surface on end knots of multiplicity `degree + 1` in both directions, so its
+    /// boundary is its end lines of control points (the pin's `solidcore-step`
+    /// `assembly::clamped_lines`, which every spline surface it reads goes through); the
+    /// surface, cloned, where it is clamped already. Each unclamped end is clamped by knot
+    /// insertion at the domain's end ([`from_iges`] of its own entity, the pin's
+    /// `N_IgesClampSrf`): the same surface on the same domain, its weights convex combinations
+    /// of its own, so positive. A rational surface of equal weights comes back polynomial.
+    ///
+    /// # Errors
+    ///
+    /// The surface's own checks on the new net ([`NurbsSurfaceError`]), such as a point that
+    /// overflows; [`NurbsSurfaceError::Defect`] for an entity refusal a valid surface rules out.
+    pub fn clamped(&self) -> crate::Result<Self> {
+        if [ParamAxis::U, ParamAxis::V]
+            .iter()
+            .all(|&axis| self.knot_vector(axis).is_clamped())
+        {
+            return Ok(self.clone());
+        }
+        from_iges(&to_iges(self)).map_err(|e| match e {
+            IgesError::Surface(cause) => cause,
+            _ => NurbsSurfaceError::Defect {
+                why: "a valid surface's own entity is refused",
+            },
+        })
     }
 }
 

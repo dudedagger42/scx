@@ -9,7 +9,7 @@ use scx_num::error::ErrorKind;
 use scx_num::frame::FrameError;
 use scx_nurbs::NurbsError;
 use scx_nurbs_surface::NurbsSurfaceError;
-use scx_surface::SurfaceError;
+use scx_surface::{ProceduralError, SurfaceError};
 
 use crate::record::{Site, StructureCause, StructureError};
 
@@ -79,6 +79,9 @@ pub enum BuildCause {
     Nurbs(NurbsError),
     /// A spline surface that is not a NURBS surface (knots, net, weights).
     NurbsSurface(NurbsSurfaceError),
+    /// An offset's definition the kernel refuses, or whose net is not within the bound it
+    /// states.
+    Offset(ProceduralError),
     /// A form that does not lie on its label: a sampled point is this far from it, past the
     /// allowance. Refused.
     FormOffLabel {
@@ -120,6 +123,7 @@ impl BuildCause {
             Self::Surface(e) => e.kind(),
             Self::Nurbs(e) => e.kind(),
             Self::NurbsSurface(e) => e.kind(),
+            Self::Offset(e) => e.kind(),
             Self::Pcurve(e) => e.kind(),
             Self::TableFull(e) => e.kind(),
             Self::IntersectionCurve
@@ -146,6 +150,7 @@ impl BuildCause {
             Self::Surface(_) => "surface",
             Self::Nurbs(_) => "nurbs",
             Self::NurbsSurface(_) => "nurbs_surface",
+            Self::Offset(e) => e.name(),
             Self::FormOffLabel { .. } => "form_off_label",
             Self::FormDirection => "form_direction",
             Self::FormBackward => "form_backward",
@@ -170,6 +175,7 @@ impl fmt::Display for BuildCause {
             Self::Surface(e) => write!(f, "surface: {e}"),
             Self::Nurbs(e) => write!(f, "spline curve: {e}"),
             Self::NurbsSurface(e) => write!(f, "spline surface: {e}"),
+            Self::Offset(e) => write!(f, "offset: {e}"),
             Self::FormOffLabel {
                 distance,
                 allowance,

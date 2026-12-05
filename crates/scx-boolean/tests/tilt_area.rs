@@ -19,8 +19,10 @@
 //! square-root ends where a set appears or vanishes. Two scans of different resolution must
 //! agree to `1e-12` relative, so a missed change shows.
 //!
-//! Each order's face areas, grouped by carrier, must match truth within `1e-9` relative: the
-//! field path's chords left every face on a traced edge about `5e-9` below it (82 §9).
+//! Each order's face areas, grouped by carrier, must match truth within `1e-9` relative plus
+//! the bound the faces' edges state (`groups`): their stated accuracy times their length,
+//! with the area integration's own error. The field path's chords left every face on a
+//! traced edge about `5e-9` below it (82 §9); its proved spans stand within the bar.
 
 #![allow(
     clippy::unwrap_used,
@@ -481,9 +483,24 @@ fn meet_bodies(a: &Brep, b: &Brep) -> Brep {
     boolean(a, b, BooleanOp::Intersect, &mut cx).unwrap().body
 }
 
-/// The body's face areas grouped as [`truth`] groups them.
-fn groups(body: &Brep, hs: &[Half]) -> Vec<f64> {
-    let mut out = vec![0.0; hs.len() + 1];
+/// The length of an edge's curve over its interval: a polyline of 2000 chords, which on
+/// these edges is within 1e-6 of it relative, far below what the bound below needs.
+fn edge_length(curve: &scx_curve::Curve, interval: scx_num::extent1d::Extent1d) -> f64 {
+    let at = |i: usize| curve.point(interval.min() + interval.length() * i as f64 / 2000.0);
+    (1..=2000).map(|i| (at(i) - at(i - 1)).length()).sum()
+}
+
+/// The body's face areas grouped as [`truth`] groups them, each with the bound its area may
+/// stand off truth by.
+///
+/// The bound is derived, not chosen. A face's boundary is its edges, and each edge stands
+/// within its stated accuracy of the true intersection (the certificate the trace gives it,
+/// at most the bar the resolution sets). Moving a boundary curve by at most `a` everywhere
+/// changes the area it bounds by at most `a` times its length, so the face's area is within
+/// the sum over its edges of length times accuracy of the true face's, plus the area
+/// integration's own stated error. An exact edge (a line or an arc) contributes nothing.
+fn groups(body: &Brep, hs: &[Half]) -> Vec<(f64, f64)> {
+    let mut out = vec![(0.0, 0.0); hs.len() + 1];
     let acc = RelAccuracy::new(1e-10).unwrap();
     for f in body.faces() {
         let a = face_area(
@@ -510,7 +527,22 @@ fn groups(body: &Brep, hs: &[Half]) -> Vec<f64> {
             }
             s => panic!("a face on {s:?}"),
         };
-        out[k] += a.value;
+        let edges: f64 = f
+            .loops()
+            .flat_map(scx_brep::Loop::uses)
+            .map(|u| {
+                let e = u.edge();
+                let acc = e.accuracy().map_or(0.0, |r| r.acc.length().mm());
+                match e.shape() {
+                    scx_brep::EdgeShape::Curve { curve, interval } if acc > 0.0 => {
+                        edge_length(curve, *interval) * acc
+                    }
+                    _ => 0.0,
+                }
+            })
+            .sum();
+        out[k].0 += a.value;
+        out[k].1 += edges + a.error;
     }
     out
 }
@@ -533,16 +565,18 @@ fn tilt_area_faces_match_closed_form() {
     let mut bad = Vec::new();
     for (name, body) in [("(A∩B)∩C", &left), ("A∩(B∩C)", &right)] {
         let g = groups(body, &hs);
-        for (k, (&got, &want)) in g.iter().zip(&t).enumerate() {
+        for (k, (&(got, bound), &want)) in g.iter().zip(&t).enumerate() {
             let rel = if want == 0.0 {
                 got.abs()
             } else {
                 (got - want) / want
             };
-            println!("{name} group {k:2}: truth {want:.13} got {got:.13} rel {rel:+.3e}");
-            if rel.abs() > REL {
+            println!(
+                "{name} group {k:2}: truth {want:.13} got {got:.13} rel {rel:+.3e} bound {bound:.3e}"
+            );
+            if (got - want).abs() > REL * want.abs() + bound {
                 bad.push(format!(
-                    "{name} group {k}: {got} vs truth {want} ({rel:+.3e})"
+                    "{name} group {k}: {got} vs truth {want} ({rel:+.3e}, bound {bound:.3e})"
                 ));
             }
         }

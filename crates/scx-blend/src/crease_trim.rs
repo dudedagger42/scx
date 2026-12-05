@@ -490,7 +490,7 @@ fn sheet(
         let Some((lofted, all, middle)) = lofted(&chords, budget, cx)? else {
             return Ok(None);
         };
-        let Some(&wall) = lofted.faces.walls.first() else {
+        let Some(&wall) = lofted.faces.walls.last() else {
             return Ok(None);
         };
         let Some(face) = lofted.body.face(wall) else {
@@ -815,8 +815,9 @@ fn lofted(
         };
         let [a, b, apex] = tri;
         let m = mid(c);
-        // counterclockwise about the way the chain runs, the chord first either way, so that
-        // the loft's first wall is the chords'
+        // counterclockwise about the way the chain runs, the chord last either way, so that the
+        // loft's last wall is the chords', and the corner the loft's chord lengths count twice
+        // (the last piece's start) is one of theirs, not the apex
         let mut normal = (b - a).cross(apex - m);
         let (first, second) = if normal.dot(dir_of(i)) < 0.0 {
             normal *= -1.0;
@@ -833,9 +834,9 @@ fn lofted(
         sections.push(Section::new(
             frame,
             vec![
-                Segment::line(la, lb),
                 Segment::line(lb, lc),
                 Segment::line(lc, la),
+                Segment::line(la, lb),
             ],
         ));
         all.extend([a, b, apex]);
@@ -992,10 +993,10 @@ mod tests {
         }
     }
 
-    /// The loft's first wall is the chords' whichever way they run and whichever foot is
+    /// The loft's last wall is the chords' whichever way they run and whichever foot is
     /// first: every chord's middle is on it.
     #[test]
-    fn the_first_wall_is_the_chords_either_way_along_the_chain() {
+    fn the_last_wall_is_the_chords_either_way_along_the_chain() {
         for (back, swapped) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut chords: Vec<Chord> = [0.0, 1.0, 2.0, 3.0, 4.0]
                 .map(|x| chord(x, swapped))
@@ -1009,7 +1010,7 @@ mod tests {
             let (made, _, _) = lofted(&chords, &mut Budget::unlimited(), &mut cx)
                 .unwrap()
                 .unwrap();
-            let wall = made.body.face(*made.faces.walls.first().unwrap()).unwrap();
+            let wall = made.body.face(*made.faces.walls.last().unwrap()).unwrap();
             for c in &chords {
                 let on = wall
                     .surface()

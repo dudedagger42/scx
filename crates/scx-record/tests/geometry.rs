@@ -573,6 +573,71 @@ fn rational_nurbs_in_both_forms_round_trip() {
     }
 }
 
+/// A trim whose last span is shorter than the pin's knot zero (#23969: the trim of a hole on a
+/// plane of NIST `nist_ftc_09_asme1_rd.stp` #5384, cut a hair past a knot of its circle's form,
+/// and the pin's degree 1 case). The pin's kernel made the span's knots one, leaving a knot
+/// more than degree + 1 times and control points of no support, which its record then had to
+/// drop; here a knot vector is kept as given (none is merged, and none repeating more than
+/// degree + 1 times is built), so the curve keeps every point and round-trips to the bit.
+#[test]
+fn a_span_shorter_than_the_pins_knot_zero_is_kept() {
+    let e = 1.282_418_615_744_518_3e-12;
+    let d = 2.000_000_000_001_278_5;
+    let pw = [
+        [
+            71.959_728_485_207_44,
+            5.653_398_447_428_232,
+            0.999_999_999_999_248_8,
+        ],
+        [
+            49.891_024_484_297_68,
+            3.005_368_878_934_202,
+            0.707_106_781_186_923_2,
+        ],
+        [69.153_398_447_429_95, 5.653_398_447_435_025, 1.0],
+        [
+            47.906_649_484_272_99,
+            4.989_743_878_930_806,
+            std::f64::consts::FRAC_1_SQRT_2,
+        ],
+        [69.153_398_447_429_95, 8.459_728_485_269_135, 1.0],
+        [
+            69.153_398_447_405_32,
+            8.459_728_485_267_236,
+            0.999_999_999_999_625_5,
+        ],
+        [
+            69.153_398_447_380_7,
+            8.459_728_485_265_337,
+            0.999_999_999_999_251,
+        ],
+    ];
+    let knots = vec![e, e, e, 1.0, 1.0, 2.0, 2.0, d, d, d];
+    let trim = NurbsCurve::<2>::from_homogeneous(
+        KnotVector::new(2, knots.clone()).unwrap(),
+        pw.iter().map(|q| [q[0], q[1]]).collect(),
+        pw.iter().map(|q| q[2]).collect(),
+    )
+    .unwrap();
+    assert_eq!(trim.knots(), &knots[..]);
+    assert_eq!(trim.points().len(), 7);
+    round_trip(&trim);
+    let t = 1.278_532_835_158_330_3e-12;
+    let line = NurbsCurve::<2>::new(
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0 + t, 1.0 + t]).unwrap(),
+        vec![[0.0, 0.0], [1.0, 0.0], [1.0 + t, 0.0]],
+        None,
+    )
+    .unwrap();
+    assert_eq!(line.knots(), [0.0, 0.0, 1.0, 1.0 + t, 1.0 + t]);
+    round_trip(&line);
+    // What the pin's knot fix-up made of it (knot 1 three times at degree 1) is refused.
+    assert!(matches!(
+        KnotVector::new(1, vec![0.0, 0.0, 1.0, 1.0, 1.0]),
+        Err(NurbsError::Multiplicity { .. })
+    ));
+}
+
 /// The wall of a cylinder (its u round the axis, closed), its ends `gap` apart.
 fn closed_wall(gap: f64) -> NurbsSurface<3> {
     let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];

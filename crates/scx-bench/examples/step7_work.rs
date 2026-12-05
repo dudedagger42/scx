@@ -296,7 +296,7 @@ fn table_r2() {
     // the #20408 records, on the pin alone (scx cannot read an SMLib record)
     let dir = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../../sc-wt/scx-pin/solidcore/crates/solidcore-ops/tests/data/"
+        "/../../../sc-wt/scx-pin-08ddd4cd09/solidcore/crates/solidcore-ops/tests/data/"
     );
     let rd = |n: &str| {
         std::fs::read(format!("{dir}{n}"))

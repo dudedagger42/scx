@@ -147,6 +147,16 @@ impl<const D: usize> NurbsSurface<D> {
         let [u, v] = uv;
         let us = cuts(ParamAxis::U, self.knot_vector(ParamAxis::U), u, continuity)?;
         let vs = cuts(ParamAxis::V, self.knot_vector(ParamAxis::V), v, continuity)?;
+        self.hull_of_parts(us, &vs, about)
+    }
+
+    /// The hull of the enclosures of the parts `us` by `vs`, each `(range, span)`.
+    fn hull_of_parts<const N: usize>(
+        &self,
+        us: impl Iterator<Item = (Ivl, usize)>,
+        vs: &(impl Iterator<Item = (Ivl, usize)> + Clone),
+        about: About<D>,
+    ) -> Result<SurfaceJet<[Ivl; D], N>> {
         let mut out: Option<SurfaceJet<[Ivl; D], N>> = None;
         for (ur, ku) in us {
             for (vr, kv) in vs.clone() {
@@ -161,6 +171,43 @@ impl<const D: usize> NurbsSurface<D> {
         out.ok_or(NurbsSurfaceError::Defect {
             why: "partials_over: a box with no part",
         })
+    }
+
+    /// [`NurbsSurface::partials_over`] over a box that may reach past the domain: the part
+    /// inside is cut at its knot lines as there, and the parts past the domain are on the
+    /// end pieces continued (the pieces a parameter outside the domain evaluates). A box
+    /// inside the domain is enclosed as [`NurbsSurface::partials_over`] encloses it, and one
+    /// inside one piece as [`NurbsSurface::partials_over_piece`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`NurbsSurface::partials_over`], but never [`EnclosureCause::BoxOutside`].
+    pub fn partials_over_continued<const N: usize>(
+        &self,
+        uv: [Ivl; 2],
+        continuity: usize,
+        about: About<D>,
+    ) -> Result<SurfaceJet<[Ivl; D], N>> {
+        check_order::<N>()?;
+        let parts = |axis: ParamAxis, t: Ivl| -> Result<Vec<(Ivl, usize)>> {
+            check_range(axis, t)?;
+            let knots = self.knot_vector(axis);
+            let d = knots.domain();
+            let (lo, hi) = (t.lo.clamp(d.min(), d.max()), t.hi.clamp(d.min(), d.max()));
+            let mut out: Vec<(Ivl, usize)> =
+                cuts(axis, knots, Ivl::new(lo, hi), continuity)?.collect();
+            if let Some((r, _)) = out.first_mut() {
+                *r = Ivl::new(t.lo, r.hi);
+            }
+            if let Some((r, _)) = out.last_mut() {
+                *r = Ivl::new(r.lo, t.hi);
+            }
+            Ok(out)
+        };
+        let [u, v] = uv;
+        let us = parts(ParamAxis::U, u)?;
+        let vs = parts(ParamAxis::V, v)?;
+        self.hull_of_parts(us.into_iter(), &vs.iter().copied(), about)
     }
 
     /// [`NurbsSurface::partials_over_piece`] after its checks.

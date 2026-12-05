@@ -4,7 +4,7 @@
 use core::convert::Infallible;
 
 use scx_algo::krawczyk::{
-    Invert, contraction, krawczyk_region, newton, plus_c_times, start_minus_y,
+    Invert, contraction, krawczyk_region, newton, plus_c_times, scaled_contraction, start_minus_y,
 };
 use scx_curve::Curve;
 use scx_num::interval::{Ivl, round_down, round_up};
@@ -753,7 +753,7 @@ pub(super) fn contraction_over(
         .ok_or(Miss::NoBox)?;
     let rows = rows_of(&value(boxed(x, radius))?.ok_or(Miss::NoBox)?.columns);
     let (cm, plain) = contraction(&c_inv, &rows);
-    let q = scales.map_or(plain, |d| plain.min(scaled_norm(&cm, d)));
+    let q = scales.map_or(plain, |d| plain.min(scaled_contraction(&cm, &d)));
     if q.is_finite() {
         Ok([q, plain])
     } else {
@@ -761,33 +761,17 @@ pub(super) fn contraction_over(
     }
 }
 
-/// How far each unknown moves its support's offset point per unit, from the system's
-/// Jacobian by columns (its first three rows are the two offset points' difference): the
-/// weights of a norm that does not depend on the supports' parameters' units. `None` where
-/// one is not positive and finite.
+/// The weights of a norm that does not depend on the supports' parameters' units, as
+/// [`scaled_contraction`] and [`scx_algo::krawczyk::radii_in`] take them (`|x|_d = max_i
+/// |x_i| / d_i`): `d_i` is the reciprocal of how far unknown `i` moves its support's offset
+/// point per unit, from the system's Jacobian by columns (its first three rows are the two
+/// offset points' difference). `None` where one is not positive and finite.
 pub(super) fn foot_scales(columns: &[[Ivl; 4]; 4]) -> Option<[f64; 4]> {
     let d = columns.map(|[x, y, z, _]| {
         let [x, y, z] = [x.mid(), y.mid(), z.mid()];
-        Vec3::new(x, y, z).length()
+        1.0 / Vec3::new(x, y, z).length()
     });
     d.iter().all(|&v| v > 0.0 && v.is_finite()).then_some(d)
-}
-
-/// An upper bound on the norm of `e` over vectors measured by `max_i d_i |x_i|`: the
-/// greatest over the rows of `d_i sum_j |e_ij| / d_j`.
-pub(super) fn scaled_norm(e: &[[Ivl; 4]; 4], d: [f64; 4]) -> f64 {
-    e.iter()
-        .zip(d)
-        .map(|(row, di)| {
-            let sum = row.iter().zip(d).fold(Ivl::from(0.0), |s, (x, dj)| {
-                s + Ivl::from(x.mag()) / Ivl::from(dj)
-            });
-            (sum * Ivl::from(di)).hi
-        })
-        .fold(
-            0.0,
-            |m: f64, v| if v.is_nan() { f64::INFINITY } else { m.max(v) },
-        )
 }
 
 /// The steps [`over_box`] widens for, as `krawczyk_region`'s.

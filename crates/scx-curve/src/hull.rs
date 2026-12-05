@@ -404,7 +404,7 @@ fn piece<const D: usize>(curve: &NurbsCurve<D>, s: usize, a: f64, b: f64) -> Opt
     Some(Hull { point, d })
 }
 
-/// The boxes of a polynomial curve's derivatives of orders `1..=K` over `[a, b]`, `a < b`.
+/// The boxes of a curve's derivatives of orders `1..=K` over `[a, b]`, `a < b`.
 ///
 /// Inside the domain, per order `k`, the hull of the `k`-th hodograph's B-spline control
 /// points, `P(k)[i] = (p - k + 1) (P(k-1)[i+1] - P(k-1)[i]) / (U[i+p+1] - U[i+k])`
@@ -415,18 +415,27 @@ fn piece<const D: usize>(curve: &NurbsCurve<D>, s: usize, a: f64, b: f64) -> Opt
 /// the end piece is continued: order `k` there is order `k`'s box at the end plus the
 /// overshoot times order `k + 1`'s box (the mean value theorem), from the degree down.
 ///
+/// A rational curve takes those boxes of its homogeneous points `A = w (P - o)` (about the
+/// first control point met, `o`) and of its weight `w`, and each order by the quotient rule
+/// `C^(k) = (A^(k) - sum_i C(k, i) w^(i) C^(k-i)) / w` (Piegl-Tiller eq. 4.8), from `seed`:
+/// boxes of the point and the first derivative over the range (the caller's, the control
+/// hull's met with the evaluator's), the first derivative's met with the rule's. Every
+/// factor holds its value at each parameter of the range, so the quotient does.
+///
 /// The interval evaluator's derivative over a range that meets a span only in part grows
 /// with the control points' size over the knot spacing (the basis functions' dependency),
 /// and a traced curve of thousands of short spans makes that many times the derivative's
-/// own variation (research 80, `BL31c`); these boxes grow only with the derivative's
-/// variation over the spans met. `None` for a rational curve, a range that misses the
-/// domain, or a derivative not finite.
+/// own variation (research 80, `BL31c`); a short rational piece cut from a longer curve the
+/// same (row `PF992`: a quartic's 4th-order box 1e6 times its own over a 0.145 span). These
+/// boxes grow only with the derivative's variation over the spans met. `None` for a range
+/// that misses the domain, a weight box that is not positive, or a derivative not finite.
 pub(crate) fn derivatives<const D: usize, const K: usize>(
     curve: &NurbsCurve<D>,
     a: f64,
     b: f64,
+    seed: ([Ivl; D], [Ivl; D]),
 ) -> Option<[[Ivl; D]; K]> {
-    if curve.is_rational() || !(a.is_finite() && b.is_finite() && a < b) {
+    if !(a.is_finite() && b.is_finite() && a < b) {
         return None;
     }
     let (low, high) = curve.knot_vector().ends();
@@ -434,9 +443,92 @@ pub(crate) fn derivatives<const D: usize, const K: usize>(
     if x.is_nan() || y.is_nan() || x >= y {
         return None;
     }
-    let mut boxes = hodograph_boxes(curve, x, y)?;
-    // the end pieces continued: from the top order down, each over the whole range
     let over = Ivl::new(-(low - a).max(0.0), (b - high).max(0.0));
+    let mut out = [[Ivl::from(0.0); D]; K];
+    match curve.weights() {
+        None => {
+            let points = curve.points();
+            let mut boxes = hodograph_boxes(curve, x, y, |i| Some(points.get(i)?.map(Ivl::from)))?;
+            // order 0 is the rational rule's; it does not reach the orders above it
+            boxes.remove(0);
+            continued(&mut boxes, over)?;
+            if !boxes.iter().flatten().all(|v| v.is_finite()) {
+                return None;
+            }
+            for (slot, b) in out.iter_mut().zip(&boxes) {
+                *slot = *b;
+            }
+        }
+        Some(ws) => {
+            let p = curve.degree();
+            let kv = curve.knot_vector();
+            let first = kv.span(x, Approach::Above).ok()?;
+            let last = kv.span(y, Approach::Below).ok()?.max(first);
+            let start = first.checked_sub(p)?;
+            // a weight scale is a free factor of the curve ([`blossoms`])
+            let norm = weight_norm(ws.get(start..=last)?);
+            let points = curve.points();
+            let o = *points.get(start)?;
+            let mut a_boxes = hodograph_boxes(curve, x, y, |i| {
+                let w = Ivl::from(ws.get(i)? * norm);
+                let pt = points.get(i)?;
+                Some(core::array::from_fn(|j| {
+                    (Ivl::from(pt.get(j).copied().unwrap_or(f64::NAN))
+                        - Ivl::from(o.get(j).copied().unwrap_or(f64::NAN)))
+                        * w
+                }))
+            })?;
+            let mut w_boxes =
+                hodograph_boxes(curve, x, y, |i| Some([Ivl::from(ws.get(i)? * norm)]))?;
+            continued(&mut a_boxes, over)?;
+            continued(&mut w_boxes, over)?;
+            let w = w_boxes.first()?[0];
+            if w.lo.is_nan() || w.lo <= 0.0 {
+                return None;
+            }
+            let (point, d1) = seed;
+            let mut c: Vec<[Ivl; D]> = Vec::with_capacity(K + 1);
+            c.push(core::array::from_fn(|j| {
+                point.get(j).copied().unwrap_or_else(Ivl::whole)
+                    - Ivl::from(o.get(j).copied().unwrap_or(f64::NAN))
+            }));
+            let zero = Ivl::from(0.0);
+            for k in 1..=K {
+                let mut num = a_boxes.get(k).copied().unwrap_or([zero; D]);
+                // `C(k, i)`, exact: a product of small integers
+                let mut binom = 1.0;
+                for i in 1..=k {
+                    binom = binom * ((k + 1 - i) as f64) / (i as f64);
+                    let Some(&[wi]) = w_boxes.get(i) else {
+                        break;
+                    };
+                    let lower = c.get(k - i)?;
+                    for (v, &ci) in num.iter_mut().zip(lower) {
+                        *v = *v - Ivl::from(binom) * wi * ci;
+                    }
+                }
+                let mut ck = num.map(|v| v / w);
+                if k == 1 {
+                    for (v, &s) in ck.iter_mut().zip(&d1) {
+                        let (lo, hi) = (v.lo.max(s.lo), v.hi.min(s.hi));
+                        if lo <= hi {
+                            *v = Ivl::new(lo, hi);
+                        }
+                    }
+                }
+                c.push(ck);
+            }
+            for (slot, b) in out.iter_mut().zip(c.iter().skip(1)) {
+                *slot = *b;
+            }
+        }
+    }
+    out.iter().flatten().all(|v| v.is_finite()).then_some(out)
+}
+
+/// `boxes` (orders `k..`, one apart) continued past an end of the domain by `over`: from the
+/// top order down, each order plus the overshoot times the next's (the mean value theorem).
+fn continued<const E: usize>(boxes: &mut [[Ivl; E]], over: Ivl) -> Option<()> {
     if over.lo < 0.0 || over.hi > 0.0 {
         for k in (0..boxes.len().saturating_sub(1)).rev() {
             let up = *boxes.get(k + 1)?;
@@ -446,18 +538,18 @@ pub(crate) fn derivatives<const D: usize, const K: usize>(
             }
         }
     }
-    let mut out = [[Ivl::from(0.0); D]; K];
-    for (slot, b) in out.iter_mut().zip(&boxes) {
-        if !b.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        *slot = *b;
-    }
-    Some(out)
+    Some(())
 }
 
-/// [`derivatives`]' boxes of orders `1..=p` over `[a, b]` inside the domain.
-fn hodograph_boxes<const D: usize>(curve: &NurbsCurve<D>, a: f64, b: f64) -> Option<Vec<[Ivl; D]>> {
+/// [`derivatives`]' boxes of orders `0..=p` over `[a, b]` inside the domain, of the control
+/// points `point(i)` over `curve`'s knots (its own points, or a rational curve's homogeneous
+/// ones or weights).
+fn hodograph_boxes<const D: usize, const E: usize>(
+    curve: &NurbsCurve<D>,
+    a: f64,
+    b: f64,
+    point: impl Fn(usize) -> Option<[Ivl; E]>,
+) -> Option<Vec<[Ivl; E]>> {
     let kv = curve.knot_vector();
     let p = curve.degree();
     let knots = curve.knots();
@@ -467,13 +559,26 @@ fn hodograph_boxes<const D: usize>(curve: &NurbsCurve<D>, a: f64, b: f64) -> Opt
     // the control points of the spans met, differenced order by order in place; a point
     // whose basis function has no support (a gap of no length, at a knot of multiplicity
     // over `p - k`) weighs nothing in any span, and is left out
-    let mut q: Vec<Option<[Ivl; D]>> = curve
-        .points()
-        .get(start..=last)?
-        .iter()
-        .map(|c| Some(c.map(Ivl::from)))
-        .collect();
-    let mut boxes = Vec::with_capacity(p);
+    let mut q: Vec<Option<[Ivl; E]>> = (start..=last)
+        .map(|i| point(i).map(Some))
+        .collect::<Option<_>>()?;
+    let boxed = |q: &[Option<[Ivl; E]>]| {
+        let mut boxed: Option<[Ivl; E]> = None;
+        for c in q.iter().flatten() {
+            boxed = Some(match boxed {
+                None => *c,
+                Some(mut acc) => {
+                    for (v, y) in acc.iter_mut().zip(c) {
+                        *v = v.hull(*y);
+                    }
+                    acc
+                }
+            });
+        }
+        boxed
+    };
+    let mut boxes = Vec::with_capacity(p + 1);
+    boxes.push(boxed(&q)?);
     for k in 1..=p {
         let scale = Ivl::from((p - k + 1) as f64);
         for j in 0..q.len().checked_sub(1)? {
@@ -493,19 +598,7 @@ fn hodograph_boxes<const D: usize>(curve: &NurbsCurve<D>, a: f64, b: f64) -> Opt
             };
         }
         q.pop();
-        let mut boxed: Option<[Ivl; D]> = None;
-        for c in q.iter().flatten() {
-            boxed = Some(match boxed {
-                None => *c,
-                Some(mut acc) => {
-                    for (v, y) in acc.iter_mut().zip(c) {
-                        *v = v.hull(*y);
-                    }
-                    acc
-                }
-            });
-        }
-        boxes.push(boxed?);
+        boxes.push(boxed(&q)?);
     }
     Some(boxes)
 }
@@ -516,6 +609,9 @@ mod tests {
 
     use super::*;
     use scx_nurbs::KnotVector;
+
+    /// A polynomial curve's boxes do not read the seed.
+    const NO_SEED: ([Ivl; 2], [Ivl; 2]) = ([Ivl::new(0.0, 0.0); 2], [Ivl::new(0.0, 0.0); 2]);
 
     fn holds(b: Ivl, x: f64) -> bool {
         b.lo <= x && x <= b.hi
@@ -708,7 +804,7 @@ mod tests {
             (0.61, 0.64),
             (0.7, 0.71),
         ] {
-            let d = derivatives::<2, 4>(&c, a, b).unwrap();
+            let d = derivatives::<2, 4>(&c, a, b, NO_SEED).unwrap();
             for i in 0..=200 {
                 let t = a + (b - a) * f64::from(i) / 200.0;
                 for side in [Approach::Above, Approach::Below] {
@@ -730,7 +826,7 @@ mod tests {
         }
         // past the ends, the end pieces continued
         for (a, b) in [(-0.1, 0.05), (0.9, 1.2)] {
-            let d = derivatives::<2, 3>(&c, a, b).unwrap();
+            let d = derivatives::<2, 3>(&c, a, b, NO_SEED).unwrap();
             for i in 0..=200 {
                 let t = a + (b - a) * f64::from(i) / 200.0;
                 let (_, dv) = c.jet::<3>(t, Approach::Above).unwrap();
@@ -743,7 +839,7 @@ mod tests {
                 }
             }
         }
-        assert!(derivatives::<2, 2>(&c, 1.1, 1.5).is_none());
+        assert!(derivatives::<2, 2>(&c, 1.1, 1.5, NO_SEED).is_none());
         let s = core::f64::consts::FRAC_1_SQRT_2;
         let kv = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
         let quarter = NurbsCurve::<2>::new(
@@ -752,6 +848,92 @@ mod tests {
             Some(vec![1.0, s, 1.0]),
         )
         .unwrap();
-        assert!(derivatives::<2, 2>(&quarter, 0.2, 0.5).is_none());
+        let seed = hull(&quarter, 0.2, 0.5).unwrap();
+        assert!(derivatives::<2, 2>(&quarter, 0.2, 0.5, (seed.point, seed.d)).is_some());
+    }
+
+    /// Rational curves (row `PF992`): a quarter circle, a short quartic piece of weights
+    /// near 11 (as cut from a longer arc), and a cubic of two spans. Over ranges of several
+    /// widths, inside and past the domain, each order's box holds the sampled derivatives;
+    /// and over a range a 14th of the quartic's span its 4th-order box is narrower than the
+    /// interval evaluator's.
+    #[test]
+    fn rational_derivative_boxes_hold_the_derivatives() {
+        let s = core::f64::consts::FRAC_1_SQRT_2;
+        let quarter = NurbsCurve::<2>::new(
+            KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+            vec![[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            Some(vec![1.0, s, 1.0]),
+        )
+        .unwrap();
+        let (l, h) = (-s, -0.5626);
+        let quartic = NurbsCurve::<2>::new(
+            KnotVector::new(4, vec![l, l, l, l, l, h, h, h, h, h]).unwrap(),
+            vec![[4.0, 6.0], [4.3, 6.6], [4.5, 7.2], [4.8, 7.7], [4.94, 8.18]],
+            Some(vec![12.5, 11.989, 11.583, 11.259, 11.002]),
+        )
+        .unwrap();
+        let cubic = NurbsCurve::<2>::new(
+            KnotVector::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.4, 1.0, 1.0, 1.0, 1.0]).unwrap(),
+            vec![[0.0, 0.0], [1.0, 3.0], [2.0, -1.0], [4.0, 2.0], [5.0, 0.0]],
+            Some(vec![1.0, 0.5, 2.0, 0.8, 1.0]),
+        )
+        .unwrap();
+        for c in [&quarter, &quartic, &cubic] {
+            let (lo, hi) = c.knot_vector().ends();
+            let len = hi - lo;
+            for (m, w) in [
+                (0.5_f64, 1.0_f64),
+                (0.3, 0.2),
+                (0.45, 0.07),
+                (0.6, 0.01),
+                (0.42, 1e-4),
+                (0.0, 0.05),
+                (1.0, 0.04),
+            ] {
+                let a = lo + len * (m - 0.5 * w).max(-0.02);
+                let b = lo + len * (m + 0.5 * w).min(1.02);
+                let seed = hull(c, a, b).unwrap();
+                let d = derivatives::<2, 5>(c, a, b, (seed.point, seed.d)).unwrap();
+                for i in 0..=200 {
+                    let t = a + (b - a) * f64::from(i) / 200.0;
+                    for side in [Approach::Above, Approach::Below] {
+                        let (_, dv) = c.jet::<5>(t, side).unwrap();
+                        for (k, row) in dv.iter().enumerate() {
+                            for (x, &v) in row.iter().enumerate() {
+                                let bx = d[k][x];
+                                let slack = 1e-9 * (1.0 + v.abs());
+                                assert!(
+                                    bx.lo - slack <= v && v <= bx.hi + slack,
+                                    "{a} {b} {t} order {} axis {x}: {v} not in {bx:?}",
+                                    k + 1
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (a, b) = (-0.635, -0.625);
+        let seed = hull(&quartic, a, b).unwrap();
+        let d = derivatives::<2, 4>(&quartic, a, b, (seed.point, seed.d)).unwrap();
+        let (_, e) = quartic.jet_over::<Ivl, 4>(Ivl::new(a, b), Approach::Above);
+        for x in 0..2 {
+            let (ours, theirs) = (d[3][x], e[3][x]);
+            assert!(
+                ours.hi - ours.lo < 0.01 * (theirs.hi - theirs.lo),
+                "{ours:?} against {theirs:?}"
+            );
+        }
+        // a weight box that reaches zero has no quotient
+        let dipping = NurbsCurve::<2>::new(
+            KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+            vec![[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            Some(vec![1.0, -0.2, 1.0]),
+        );
+        if let Ok(c) = dipping {
+            let seed = ([Ivl::whole(); 2], [Ivl::whole(); 2]);
+            assert!(derivatives::<2, 2>(&c, 0.2, 0.5, seed).is_none());
+        }
     }
 }

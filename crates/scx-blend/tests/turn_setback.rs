@@ -1,8 +1,9 @@
 // Written for solidcorex. Apache-2.0.
 //! A turn of two rounds set back across its sharp edge (row `BL14f`'s truth). On the block
 //! `[0, 10]³` at the corner `(10, 10, 10)`, rounds `r_x` along x and `r_y` along y turn on
-//! the top face and the edge along z stays sharp. Unequal (or asked) setbacks go to the
-//! vertex blend: each round stops at its setback `s_x`, `s_y`, the sharp edge at its own
+//! the top face and the edge along z stays sharp. A setback asked there goes to the vertex
+//! blend (unequal rounds with none asked are mitred, as the pin mitres them: row `PF933`,
+//! `unequal_turn.rs`): each round stops at its setback `s_x`, `s_y`, the sharp edge at its own
 //! `s_z`, and the hole (two sections, the parabola on the top, the creased spring across the
 //! sharp edge) is filled.
 //!
@@ -200,13 +201,6 @@ fn filled(r: [f64; 2], s: [f64; 3], opts: &BlendOptions) {
         scx_record::encode(&b.done.body).unwrap()
     );
     assert_eq!(a.fills, b.fills);
-}
-
-#[test]
-fn unequal_rounds_turning_at_a_sharp_edge_are_filled() {
-    // x: least r_y, y: least r_x, z: least max(r_x, r_y) (module docs)
-    filled([1.0, 2.0], [2.25, 3.0, 3.0], &BlendOptions::default());
-    filled([2.0, 0.5], [3.0, 2.125, 3.0], &BlendOptions::default());
 }
 
 #[test]

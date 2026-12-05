@@ -36,14 +36,6 @@ pub enum BodyCause {
         /// The shell.
         at: Entity,
     },
-    /// An edge of a solid that more than two face uses bound (a Boolean's result where two
-    /// solids touch along a line, or a wall thinner than the resolution closes on one):
-    /// ISO 10303-42's `MANIFOLD_SOLID_BREP` uses each edge exactly twice, so the solid has no
-    /// form in the file as it stands (research 88 `BB1`).
-    NonManifold {
-        /// The edge.
-        at: Entity,
-    },
     /// A solid region has no shell that bounds it from outside, or has two.
     NoOuterShell {
         /// The region.
@@ -86,9 +78,7 @@ impl BodyCause {
     #[must_use]
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::Unwritable { .. } | Self::WireOrVertex { .. } | Self::NonManifold { .. } => {
-                ErrorKind::Unsupported
-            }
+            Self::Unwritable { .. } | Self::WireOrVertex { .. } => ErrorKind::Unsupported,
             Self::NoOuterShell { .. } | Self::NotFinite => ErrorKind::Refused,
             Self::Sign(e) => e.kind(),
         }
@@ -100,7 +90,6 @@ impl BodyCause {
         match self {
             Self::Unwritable { .. } => "step_write_unwritable",
             Self::WireOrVertex { .. } => "step_write_wire_or_vertex",
-            Self::NonManifold { .. } => "step_write_non_manifold",
             Self::NoOuterShell { .. } => "step_write_no_outer_shell",
             Self::NotFinite => "step_write_not_finite",
             Self::Sign(_) => "step_write_sign",
@@ -164,13 +153,6 @@ impl fmt::Display for BodyCause {
             }
             Self::WireOrVertex { at } => {
                 write!(f, "{} holds wire edges or lone vertices", word(*at))
-            }
-            Self::NonManifold { at } => {
-                write!(
-                    f,
-                    "{} bounds a solid with more than two face uses",
-                    word(*at)
-                )
             }
             Self::NoOuterShell { at } => {
                 write!(

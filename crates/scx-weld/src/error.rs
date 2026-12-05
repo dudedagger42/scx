@@ -3,6 +3,7 @@
 
 use core::fmt;
 
+use scx_bodyq::{BodyqError, BodyqUnsupported};
 use scx_brep::{EdgeId, FaceId};
 use scx_make::MakeError;
 use scx_num::budget::Exhausted;
@@ -38,8 +39,8 @@ pub enum BeadRefusal {
         /// The edge asked.
         edge: EdgeId,
     },
-    /// The edge does not bound exactly two distinct faces of a solid, each with material on
-    /// one side only.
+    /// The edge does not bound exactly two distinct faces, each with material on one side
+    /// only (a solid's) or on neither (a sheet's).
     NotTwoFaces {
         /// The edge.
         edge: EdgeId,
@@ -103,6 +104,9 @@ pub enum BeadRefusal {
         leg: Length,
         /// The joint's point where the toe is missing.
         at: Point3,
+        /// A leg on that side at which its feet are found and proved over the whole bead
+        /// (the pin's `leg_fit`); `None` where no leg is, or the legs were a shaped end's.
+        fit: Option<Length>,
     },
     /// Along a curved joint, the toe on `face` lies past the face's trim at `at`.
     ToeOffFace {
@@ -112,6 +116,9 @@ pub enum BeadRefusal {
         leg: Length,
         /// The toe off the face.
         at: Point3,
+        /// The largest leg on that side whose toes stay on the face at the check stations,
+        /// less the face's accuracy; 0 where none above the resolution's zone does.
+        room: Length,
     },
     /// A joint between faces names a face that is not in its part.
     NoFace {
@@ -212,6 +219,21 @@ pub enum BeadUnsupported {
         /// The face.
         face: FaceId,
     },
+    /// Along a curved joint of one part, a convex arc where `face`, another face of the part,
+    /// stands over the bead beyond a toe at `at` (an undercut lip, a dovetail, a hem): what
+    /// the supports' own surfaces do not answer (the pin's `FaceBeyondToe`).
+    FaceBeyondToe {
+        /// The face met.
+        face: FaceId,
+        /// Where a toe's normal meets it.
+        at: Point3,
+    },
+    /// Along a curved joint of one part, whether a face stands over a convex arc beyond a
+    /// toe is not read: the ray along a toe's normal met a face the query does not answer.
+    FaceBeyondToeUnread {
+        /// The query's cause.
+        cause: BodyqUnsupported,
+    },
     /// Along a curved joint, the toe on `face` was not found: Newton on its two equations
     /// ended at `residual` (mm) after a last step of `step`, above `tolerance`.
     FootNotConverged {
@@ -242,6 +264,17 @@ pub enum BeadUnsupported {
         halvings: usize,
         /// The stations the proof started from, with the halved pieces' middles.
         stations: usize,
+    },
+    /// Along a joint between faces, whether the strip from the root to the toe on `face`
+    /// lies on the face over the whole joint is not proved within the proof's pairs (or a
+    /// piece halved down to rounding), and no smaller leg on that side is proved to hold
+    /// (the pin's `WeldGap::StripNotProved`, #15130): at the point of the face's boundary
+    /// where the proof stopped.
+    StripNotProved {
+        /// The face.
+        face: FaceId,
+        /// The point of its boundary where the proof stopped.
+        at: Point3,
     },
 }
 
@@ -276,18 +309,18 @@ pub struct JointFailure {
 }
 
 impl BeadRefusal {
-    /// The largest leg that builds on the face the refusal names ([`Self::LegPastFace`]), or
-    /// `None` for another cause or when that room is not above `floor` (the resolution's
-    /// zone): no leg builds on a face with no room, and a retry at a leg of 0 or NaN would
-    /// be a different refusal.
+    /// The largest leg that builds on the face the refusal names ([`Self::LegPastFace`] and
+    /// [`Self::ToeOffFace`]'s room, [`Self::NoToe`]'s fit), or `None` for another cause or
+    /// when that size is not above `floor` (the resolution's zone): no leg builds on a face
+    /// with no room, and a retry at a leg of 0 or NaN would be a different refusal.
     #[must_use]
     pub fn largest_leg(&self, floor: Length) -> Option<Length> {
-        match *self {
-            Self::LegPastFace { room, .. } if room.mm().is_finite() && room.mm() > floor.mm() => {
-                Some(room)
-            }
-            _ => None,
-        }
+        let size = match *self {
+            Self::LegPastFace { room, .. } | Self::ToeOffFace { room, .. } => room,
+            Self::NoToe { fit: Some(fit), .. } => fit,
+            _ => return None,
+        };
+        (size.mm().is_finite() && size.mm() > floor.mm()).then_some(size)
     }
 
     /// The largest crown sagitta that builds ([`Self::BeadCutsFace`]), or `None` for another
@@ -351,9 +384,12 @@ impl BeadError {
                 BeadUnsupported::ObtuseToe { .. } => "obtuse_toe",
                 BeadUnsupported::TrimKind { .. } => "trim_kind",
                 BeadUnsupported::ArcOnSupport { .. } => "arc_on_support",
+                BeadUnsupported::FaceBeyondToe { .. } => "face_beyond_toe",
+                BeadUnsupported::FaceBeyondToeUnread { .. } => "face_beyond_toe_unread",
                 BeadUnsupported::FootNotConverged { .. } => "foot_not_converged",
                 BeadUnsupported::NetPastCap { .. } => "net_past_cap",
                 BeadUnsupported::NotCertified { .. } => "not_certified",
+                BeadUnsupported::StripNotProved { .. } => "strip_not_proved",
             },
             Self::Exhausted(_) => "exhausted",
             Self::Stopped => "stopped",
@@ -413,21 +449,28 @@ impl fmt::Display for BeadError {
                     asked.mm(),
                     fit.mm()
                 ),
-                BeadRefusal::NoToe { leg, at, .. } => write!(
+                BeadRefusal::NoToe { leg, at, fit, .. } => {
+                    write!(
+                        f,
+                        "the face has no toe at the leg {} mm from the joint at ({}, {}, {})",
+                        leg.mm(),
+                        at.x,
+                        at.y,
+                        at.z
+                    )?;
+                    match fit {
+                        Some(fit) => write!(f, "; {} mm fits", fit.mm()),
+                        None => Ok(()),
+                    }
+                }
+                BeadRefusal::ToeOffFace { leg, at, room, .. } => write!(
                     f,
-                    "the face has no toe at the leg {} mm from the joint at ({}, {}, {})",
+                    "the toe at the leg {} mm lies past the trim of the face at ({}, {}, {}); {} mm fits",
                     leg.mm(),
                     at.x,
                     at.y,
-                    at.z
-                ),
-                BeadRefusal::ToeOffFace { leg, at, .. } => write!(
-                    f,
-                    "the toe at the leg {} mm lies past the trim of the face at ({}, {}, {})",
-                    leg.mm(),
-                    at.x,
-                    at.y,
-                    at.z
+                    at.z,
+                    room.mm()
                 ),
                 BeadRefusal::NoFace { .. } => write!(f, "the face is not in its part"),
                 BeadRefusal::SameFace { .. } => {
@@ -491,6 +534,16 @@ impl fmt::Display for BeadError {
                     f,
                     "an arc crown on the face is not proved clear of its surface"
                 ),
+                BeadUnsupported::FaceBeyondToe { at, .. } => write!(
+                    f,
+                    "another face of the part stands over the convex bead beyond a toe at ({}, {}, {})",
+                    at.x, at.y, at.z
+                ),
+                BeadUnsupported::FaceBeyondToeUnread { cause } => write!(
+                    f,
+                    "whether a face stands over the convex bead beyond a toe is not read: {}",
+                    BodyqError::Unsupported(cause)
+                ),
                 BeadUnsupported::FootNotConverged {
                     residual,
                     step,
@@ -511,6 +564,11 @@ impl fmt::Display for BeadError {
                 BeadUnsupported::NotCertified { halvings, stations } => write!(
                     f,
                     "a toe or the corner's rise is not proved after {halvings} halvings from {stations} stations"
+                ),
+                BeadUnsupported::StripNotProved { at, .. } => write!(
+                    f,
+                    "the strip from the root to a toe is not proved on its face, stopped at ({}, {}, {})",
+                    at.x, at.y, at.z
                 ),
             },
             Self::Exhausted(e) => write!(f, "{e}"),

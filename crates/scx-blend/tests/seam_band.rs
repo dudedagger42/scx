@@ -17,6 +17,7 @@ use scx_boolean::{BooleanOp, boolean};
 use scx_brep::op::PlainCx;
 use scx_brep::op::{Cx, NoTrace, Scratch, Settings};
 use scx_brep::{Brep, Document, EdgeId, EdgeShape};
+use scx_check::{Finding, Scope};
 use scx_make::{block, cylinder};
 use scx_mass::{RelAccuracy, volume};
 use scx_num::budget::{Budget, Stop};
@@ -277,12 +278,25 @@ fn tangent_chain(b: &Brep, pick: EdgeId, degrees: f64) -> Vec<EdgeId> {
 /// #24782: a cut swept along a line, a quarter turn and a line out through a cylinder's
 /// wall rounds r 0.25 alike wherever the cylinder's seam lies against the cut (the pin's
 /// `a_swept_cut_rounds_at_the_cylinder_seam`, its truths: the cut part 6128.769529474,
-/// rounded 6128.069499031). The stock's seam stays where it was given. The cut builds to
-/// the pin's volume at every placement; the round runs out (`RunOut`) at the picked edge's
-/// end at every placement, the seam's included, so the gap is the run-out, not the seam.
+/// rounded 6128.069499031). The cut and the round build to the pin's volumes at every
+/// placement: the round's rail on the stock, far off the sharp edge, runs past the cut's
+/// corner and ends where it crosses the roof's cone continued (row PF541).
 #[test]
-#[ignore = "Open: the round runs out at the cut's corner at every seam placement (RunOut), research 88 LP1-NG1b"]
 fn a_swept_cut_rounds_at_the_cylinder_seam() {
+    swept_cut_rounds(false);
+}
+
+/// #24782's other half: the stock's seam stays where it was given. With the seam at 0
+/// degrees, in the cut's window, the round turns it away (to 180, or 90) and `seams_back`
+/// puts it back across the window: the input ruling cut where it crosses the window's edges
+/// and the round's rail, the window's loop merged into the seam's, as the pin's `turn_seam`
+/// back does. The body checks clean.
+#[test]
+fn a_swept_cut_round_keeps_the_cylinder_seam() {
+    swept_cut_rounds(true);
+}
+
+fn swept_cut_rounds(check_seam: bool) {
     use core::f64::consts::FRAC_PI_2;
     use scx_make::{Path, PathFrame, Piece, Shape, sweep};
     use scx_num::vector2d::Point2;
@@ -386,6 +400,29 @@ fn a_swept_cut_rounds_at_the_cylinder_seam() {
             (rounded - 6_128.069_499_031).abs() < 1e-5,
             "round at {angle} with the seam at {seam}: {rounded}"
         );
+        if !check_seam {
+            continue;
+        }
+        // The put-back adds no finding. The round's corner vertex is wide at every placement,
+        // the seam's in the window or not (blend-solver slice 13: a follow-up to PF541), so
+        // only findings at a vertex wider than a millimetre are let through.
+        let wide: Vec<_> = made
+            .vertices()
+            .filter(|v| v.accuracy().is_some_and(|a| a.acc.length().mm() > 1.0))
+            .map(scx_brep::Vertex::id)
+            .collect();
+        let report = with_cx(|cx| scx_check::check(&made, cx, Scope::Full)).unwrap();
+        for f in &report.list {
+            let at_wide = match f {
+                Finding::WideVertex { vertex, .. } => wide.contains(vertex),
+                Finding::VerticesWithinCoincidence { a, b, .. } => {
+                    wide.contains(a) || wide.contains(b)
+                }
+                _ => false,
+            };
+            assert!(at_wide, "{seam} {angle}: {f:?}");
+        }
+
         // The stock's seam: an edge used twice by one face, on r 10, at `seam` degrees.
         let mut stock_seams = 0;
         for e in made.edges() {
@@ -405,4 +442,118 @@ fn a_swept_cut_rounds_at_the_cylinder_seam() {
         }
         assert!(stock_seams > 0, "the stock's seam at {seam}");
     }
+}
+
+/// A cylinder r 15 along X (x -30 to 30), its seam at `xseam` degrees about X from +Y toward
+/// +Z, joined with a cylinder r 10 along Z (z -30 to 30), its seam at `zseam` degrees about Z
+/// from +X (the pin's `crossed_cylinders`). The two intersection curves are mirror images
+/// under z -> -z. The X seam at 90 crosses the top one at (+-10, 0, 15), at -90 the bottom
+/// one, at 0 neither; the Z seam puts each curve's vertex at its angle (#25530).
+fn crossed_cylinders(xseam: f64, zseam: f64) -> Brep {
+    let doc = Document::default();
+    let (s, c) = fmath::sin_cos(xseam.to_radians());
+    let along_x = Frame::new(
+        Point3::new(-30.0, 0.0, 0.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, c, s),
+    )
+    .unwrap();
+    let x = cylinder(&along_x, mm(15.0), mm(60.0), &mut PlainCx::new().cx(&doc))
+        .unwrap()
+        .body;
+    let (s, c) = fmath::sin_cos(zseam.to_radians());
+    let along_z = Frame::new(
+        Point3::new(0.0, 0.0, -30.0),
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(c, s, 0.0),
+    )
+    .unwrap();
+    let z = cylinder(&along_z, mm(10.0), mm(60.0), &mut PlainCx::new().cx(&doc))
+        .unwrap()
+        .body;
+    with_cx(|cx| boolean(&x, &z, BooleanOp::Union, cx).unwrap().body)
+}
+
+/// The pin's `a_blend_across_the_other_cylinders_seam_equals_its_twin` (#25530): a blend of
+/// the crossed cylinders' intersection curve is the same solid wherever either cylinder's seam
+/// lies: across the curve, splitting it, or at another point of it. Before #25530 the pin
+/// measured a chamfer 1 at the middle its seam's vertices placed, and with the X seam across
+/// the curve or the Z seam at 90 or 45 it added 84.48 or 33.82 mm3 against 16.92. A closed
+/// chamfer chain is now measured where its wedge is narrowest along it, which no seam moves.
+/// The twin is the volume with both seams off the curves; the faces are not compared, as the
+/// pieces a seam's vertex cuts the curve into each take a face.
+#[test]
+fn a_blend_across_the_other_cylinders_seam_equals_its_twin() {
+    // the curves' points at 20 degrees about Z, off every seam placed below
+    let (s, c) = fmath::sin_cos(20f64.to_radians());
+    let (c, s) = (10.0 * c, 10.0 * s);
+    let h = (225.0 - s * s).sqrt();
+    let (top, bottom) = (Point3::new(c, s, h), Point3::new(c, s, -h));
+    let blended = |b: &Brep, at: Point3, size: Size| {
+        let section = match size {
+            Size::Chamfer(_) => Section::Chord,
+            _ => Section::Circle,
+        };
+        with_cx(|cx| {
+            let asks = [BlendAsk {
+                edges: vec![nearest_edge(b, at)],
+                size,
+                section,
+            }];
+            blend_with(b, &asks, &BlendOptions::default(), cx).map(|o| vol(&o.done.body))
+        })
+    };
+    for size in [
+        Size::Chamfer(Chamfer::Equal(mm(1.0))),
+        Size::Radius(mm(1.0)),
+    ] {
+        let plain = crossed_cylinders(0.0, 0.0);
+        let given = vol(&plain);
+        let reference = blended(&plain, top, size.clone()).unwrap();
+        let mut failed = Vec::new();
+        for (xseam, zseam, at) in [
+            (0.0, 0.0, bottom),
+            (90.0, 0.0, top),
+            (90.0, 0.0, bottom),
+            (-90.0, 0.0, bottom),
+            (-90.0, 0.0, top),
+            (0.0, 90.0, top),
+            (0.0, 45.0, bottom),
+            (90.0, 45.0, top),
+        ] {
+            let b = crossed_cylinders(xseam, zseam);
+            match blended(&b, at, size.clone()) {
+                Ok(got) if (got - reference).abs() < 1e-7 * reference => {}
+                Ok(got) => failed.push(format!(
+                    "seams {xseam}, {zseam} at z {:.3}: added {:.4} against {:.4}",
+                    at.z,
+                    got - given,
+                    reference - given,
+                )),
+                Err(e) => failed.push(format!("seams {xseam}, {zseam} at z {:.3}: {e}", at.z)),
+            }
+        }
+        assert!(failed.is_empty(), "{size:?}: {failed:#?}");
+    }
+}
+
+/// The edge of `b` nearest `at`, sampled finely enough to tell the crossed cylinders' edges
+/// apart (they are 5 mm or more from each other near the points asked).
+fn nearest_edge(b: &Brep, at: Point3) -> EdgeId {
+    let gap = |e: &scx_brep::Edge<'_>| {
+        let EdgeShape::Curve { curve, interval } = e.shape() else {
+            return f64::INFINITY;
+        };
+        (0..=4096).fold(f64::INFINITY, |least, i| {
+            let t = interval.min() + (interval.max() - interval.min()) * f64::from(i) / 4096.0;
+            least.min((curve.point(t) - at).length())
+        })
+    };
+    let (e, d) = b
+        .edges()
+        .map(|e| (e.id(), gap(&e)))
+        .min_by(|x, y| x.1.total_cmp(&y.1))
+        .unwrap();
+    assert!(d < 0.05, "no edge near {at:?}: {d}");
+    e
 }

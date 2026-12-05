@@ -17,7 +17,9 @@
 //!    meet; a pair whose interval Jacobian `[a'(S), -b'(T)]` has a determinant clear of 0
 //!    holds at most one (the difference map is one-to-one there), found by Newton's method
 //!    and kept when its two points on the surface are within the coincidence. A pair that
-//!    stays singular (a touch, or a shared stretch) is [`CutUnsupported::Undecided`].
+//!    stays singular (a touch, or a shared stretch) is [`CutUnsupported::Undecided`]. Two
+//!    lines along one line that only share an end meet there and nowhere else
+//!    (`end_to_end`, `PF937`).
 //! 3. **What is kept.** Between consecutive meets a stretch is kept when its middle lies
 //!    inside the face ([`scx_brep::Face::contains_uv`], proved); a curve with nothing kept is
 //!    [`CutRefusal::Misses`], an open end inside the face that meets nothing
@@ -56,6 +58,9 @@ const PAIRS: usize = 20_000;
 
 /// The most Newton steps for one meet.
 const STEPS: usize = 40;
+
+/// The most the sine between two lines may be for them to count as along one line.
+const PARALLEL: f64 = 1e-12;
 
 /// One curve read in the face's uv.
 struct Read {
@@ -274,6 +279,9 @@ fn meets(
     stop: &Stop,
 ) -> Result<Option<Vec<(f64, f64)>>, BooleanError> {
     let [a, b] = c;
+    if let Some(end) = end_to_end(c, t, surface, coin) {
+        return Ok(Some(vec![end]));
+    }
     let mut found: Vec<(f64, f64)> = Vec::new();
     let mut stack = vec![([t[0].min(), t[0].max()], [t[1].min(), t[1].max()], 0_u32)];
     let mut looked = 0_usize;
@@ -327,6 +335,34 @@ fn meets(
         out.push((s, u));
     }
     Ok(Some(out))
+}
+
+/// The one meet of two lines along one line that share an end and run opposite ways from
+/// it, as an edge of the boundary that carries a curve on past the face does: the ends'
+/// parameters. Away from the end they only come farther apart, so there is no other.
+fn end_to_end(
+    c: [&Curve2; 2],
+    t: [Extent1d; 2],
+    surface: &Surface,
+    coin: f64,
+) -> Option<(f64, f64)> {
+    let [Curve2::Line(a), Curve2::Line(b)] = c else {
+        return None;
+    };
+    let (da, db) = (a.direction(), b.direction());
+    if (da.x * db.y - da.y * db.x).abs() > PARALLEL * da.length() * db.length() {
+        return None;
+    }
+    // each end with the way its line runs from it into its span
+    let ends = |t: Extent1d| [(t.min(), 1.0), (t.max(), -1.0)];
+    ends(t[0])
+        .into_iter()
+        .flat_map(|p| ends(t[1]).map(|q| (p, q)))
+        .find(|((s, sa), (u, sb))| {
+            let (p, q) = (surface.point(c[0].point(*s)), surface.point(c[1].point(*u)));
+            sa * sb * da.dot(db) < 0.0 && p.distance(q) <= coin
+        })
+        .map(|((s, _), (u, _))| (s, u))
 }
 
 /// Whether two boxes stand more than `slack` apart in either coordinate.

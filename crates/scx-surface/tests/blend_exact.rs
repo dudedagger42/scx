@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use scx_curve::{Circle, Circle2, Curve, Curve2, Line, Line2};
+use scx_num::fmath;
 use scx_num::frame::{Frame, Frame2, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::{Point2, Vec2};
@@ -16,7 +17,7 @@ use scx_nurbs::Approach;
 use scx_surface::blend::{
     Blend, ExactRound, Fullness, Rho, Section, Side, Size, SmoothOrder, StationCache, Support,
 };
-use scx_surface::{Closest, Cylinder, Plane, Surface};
+use scx_surface::{Closest, Cone, Cylinder, Plane, Sphere, Surface, Torus};
 
 const ABOVE: [Approach; 2] = [Approach::Above, Approach::Above];
 
@@ -349,6 +350,217 @@ fn a_collapsed_cylinder_crossed_by_a_plane_is_the_ball() {
     )
     .unwrap();
     assert_eq!(chord.exact(), None);
+}
+
+/// The frame at `o` with z along `z`.
+fn at(o: Point3, z: Vec3) -> Frame {
+    let hint = if z.x.abs() > 0.9 * z.length() {
+        Vec3::new(0.0, 1.0, 0.0)
+    } else {
+        Vec3::new(1.0, 0.0, 0.0)
+    };
+    Frame::new(o, z, hint).unwrap()
+}
+
+/// The support `s` touched by the ball about `c`, seeded at its nearest point to `near`.
+fn touched(s: Surface, c: Point3, near: Point3) -> Support {
+    let foot = match &s {
+        Surface::Plane(k) => k.closest(near),
+        Surface::Cylinder(k) => k.closest(near),
+        Surface::Cone(k) => k.closest(near),
+        Surface::Sphere(k) => k.closest(near),
+        Surface::Torus(k) => k.closest(near),
+        s => panic!("{s:?}"),
+    };
+    let Closest::One(f) = foot else {
+        panic!("{foot:?}")
+    };
+    let n = Vec3::from(s.normal(f.at, ABOVE).unwrap());
+    let side = if n.dot(c - s.point(f.at)) > 0.0 {
+        Side::Front
+    } else {
+        Side::Back
+    };
+    support(s, side, rail(f.at, Vec2::new(1.0, 0.0)))
+}
+
+/// The circular round of radius `r` between two supports, over a spine only a station asks.
+fn ball_between(supports: [Support; 2], r: f64) -> Blend {
+    let spine = line(Point3::ORIGIN, Vec3::new(1.0, 0.0, 0.0));
+    Blend::new(supports, spine, Size::Constant(mm(r)), Section::Circle).unwrap()
+}
+
+/// The centre of the still balls below, and the radius.
+const STILL: Point3 = Point3::new(3.0, -1.0, 2.0);
+const R: f64 = 2.0;
+
+/// The two supports as wide as the ball about [`STILL`], their axis or core circle along
+/// `along` there, and a point each touches the ball at.
+fn cores(along: Vec3) -> [(Surface, Point3); 2] {
+    let z = *along.normalized().unwrap();
+    let f = at(STILL, z);
+    let (x, y) = (Vec3::from(f.x()), Vec3::from(f.y()));
+    let pipe = Surface::Cylinder(Cylinder::new(f, mm(R), Sense::Forward).unwrap());
+    // the core circle about the axis along y, 5 from it, so along `z` at the centre
+    let ring = Torus::new(at(STILL - x * 5.0, y), mm(5.0), mm(R), Sense::Forward).unwrap();
+    let on = STILL + (x + y) * (R * core::f64::consts::FRAC_1_SQRT_2);
+    [(pipe, on), (Surface::Torus(ring), on)]
+}
+
+/// The other supports of the pin's pairs: a plane, and a sphere, cylinder and cone with the
+/// ball outside and inside, all touching the ball about [`STILL`] at `STILL - n R`.
+fn touching(n: Vec3) -> Vec<Surface> {
+    let n = *n.normalized().unwrap();
+    let foot = STILL - n * R;
+    let across = Vec3::from(at(foot, n).x());
+    let mut all = vec![plane(foot, n)];
+    for (o, sense) in [(-6.0, Sense::Forward), (6.0, Sense::Reversed)] {
+        let c = foot + n * o;
+        all.push(Surface::Sphere(
+            Sphere::new(at(c, across), mm(6.0), sense).unwrap(),
+        ));
+        all.push(cylinder(c, across, 6.0, sense));
+        // sine 3/5 to its axis, its ruling through the foot along `across`; a reversed cone's
+        // axis is its frame's z turned over
+        let m = if o < 0.0 { n } else { -n };
+        let (axis, out) = (across * 0.8 - m * 0.6, m * 0.8 + across * 0.6);
+        let half = fmath::atan2(0.6, 0.8);
+        all.push(Surface::Cone(
+            Cone::new(
+                at(foot - out * 6.0, axis * sense.sign()),
+                mm(6.0),
+                half,
+                sense,
+            )
+            .unwrap(),
+        ));
+    }
+    all
+}
+
+/// Every pair of the pin's `classify_ball_on_collapsed_offset`: the ball about the crossing
+/// of the axis or core circle with the other support's offset, in both operand orders.
+#[test]
+fn a_ball_on_a_collapsed_offset_stands_still() {
+    let along = Vec3::new(0.3, 0.5, 1.0);
+    let n = Vec3::new(-0.2, 0.4, 1.0);
+    let sine = f64::abs(along.dot(n)) / (along.length() * n.length());
+    for (core, on_core) in cores(along) {
+        for other in touching(n) {
+            let what = format!("{core:?} {other:?}");
+            let a = touched(core.clone(), STILL, on_core);
+            let b = touched(other, STILL, STILL);
+            for (k, pair) in [(0, [a.clone(), b.clone()]), (1, [b, a])] {
+                let blend = ball_between(pair, R);
+                let s = blend.still(mm(0.0)).expect(&what);
+                assert!(s.centre().distance(STILL) < 1e-11, "{s:?} {what}");
+                assert_eq!(s.collapsed(), k, "{what}");
+                assert!(s.gap() < 1e-15 && (s.sine() - sine).abs() < 1e-11, "{s:?}");
+                assert!(s.along().cross(along).length() < 1e-11, "{s:?} {what}");
+                // a point of the circle is in its own direction
+                let w = on_core - STILL;
+                assert!((s.towards(on_core).unwrap() * R - w).length() < 1e-11);
+                let Some(ExactRound::Sphere(sp)) = blend.exact() else {
+                    panic!("{:?} {what}", blend.exact())
+                };
+                assert!(sp.frame().origin().distance(STILL) < 1e-11, "{what}");
+                assert_eq!(sp.sense(), s.sense());
+            }
+        }
+    }
+}
+
+/// The crossing is the one nearest the rails: an axis crosses a sphere's offset twice.
+#[test]
+fn the_still_ball_is_at_the_crossing_nearest_the_rails() {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let pipe = cylinder(Point3::ORIGIN, z, R, Sense::Forward);
+    let ball =
+        Surface::Sphere(Sphere::new(at(Point3::ORIGIN, z), mm(6.0), Sense::Forward).unwrap());
+    for h in [8.0, -8.0] {
+        let c = Point3::new(0.0, 0.0, h);
+        let b = ball_between(
+            [
+                touched(pipe.clone(), c, c + Vec3::new(R, 0.0, 0.0)),
+                touched(ball.clone(), c, c + Vec3::new(0.5, 0.2, 0.0)),
+            ],
+            R,
+        );
+        let s = b.still(mm(0.0)).unwrap();
+        assert!(s.centre().distance(c) < 1e-12, "{s:?}");
+    }
+}
+
+/// Each condition of the pin's, alone: none is a still ball, and none an exact round.
+#[test]
+fn a_ball_that_is_not_held_is_not_still() {
+    let along = Vec3::new(0.0, 0.0, 1.0);
+    let x = Vec3::new(1.0, 0.0, 0.0);
+    let [(pipe, on_pipe), (ring, on_ring)] = cores(along);
+    let none = |what: &str, pair: [Support; 2], r: f64| {
+        let b = ball_between(pair, r);
+        assert!(b.still(mm(0.0)).is_none(), "{what}: {:?}", b.still(mm(0.0)));
+        assert!(!matches!(b.exact(), Some(ExactRound::Sphere(_))), "{what}");
+    };
+    let a = |s: &Surface, p| touched(s.clone(), STILL, p);
+    // both as wide as the ball
+    let cross = cylinder(STILL, x, R, Sense::Forward);
+    none(
+        "two collapsed",
+        [a(&ring, on_ring), a(&cross, STILL + along * R)],
+        R,
+    );
+    // the offset runs along the axis, in it or beside it
+    let side = plane(STILL - x * R, x);
+    let beside = plane(STILL - x * (R + 1.0), x);
+    none(
+        "the axis in the offset",
+        [a(&pipe, on_pipe), a(&side, STILL)],
+        R,
+    );
+    none(
+        "the axis beside it",
+        [a(&pipe, on_pipe), a(&beside, STILL)],
+        R,
+    );
+    // the core circle touches the offset plane
+    none("a touch", [a(&ring, on_ring), a(&side, STILL)], R);
+    // the axis passes the sphere's offset by
+    let far = Sphere::new(at(STILL + x * 8.5, along), mm(6.0), Sense::Forward).unwrap();
+    none(
+        "no crossing",
+        [a(&pipe, on_pipe), a(&Surface::Sphere(far), STILL)],
+        R,
+    );
+    // a torus is no other support of the pin's
+    let other = Torus::new(at(STILL + along * 3.0, x), mm(9.0), mm(1.0), Sense::Forward).unwrap();
+    none(
+        "a torus",
+        [a(&pipe, on_pipe), a(&Surface::Torus(other), STILL)],
+        R,
+    );
+    // neither is as wide as the ball, by more than rounding
+    let floor = plane(STILL - along * R, along);
+    let lean = plane(STILL - along * R, along + x * 0.2);
+    for r in [R - 1e-9, R + 1e-9] {
+        let b = ball_between([a(&ring, on_ring), a(&lean, STILL)], r);
+        assert!(b.still(mm(0.0)).is_none() && b.still(mm(0.9e-9)).is_none());
+        let s = b.still(mm(1.1e-9)).unwrap();
+        assert!((s.gap() - 1e-9).abs() < 1e-15, "{s:?}");
+        assert_eq!(b.exact(), None);
+    }
+    // the pipe and the plane square to it stay the circle class (a sphere too), and a
+    // section that is no circle has no still ball
+    let b = ball_between([a(&pipe, on_pipe), a(&floor, STILL)], R);
+    assert!(matches!(b.exact(), Some(ExactRound::Sphere(_))));
+    let chord = Blend::new(
+        b.supports().clone(),
+        b.spine().clone(),
+        b.size(),
+        Section::Chord,
+    )
+    .unwrap();
+    assert!(chord.still(mm(0.0)).is_none());
 }
 
 /// The blends that are no exact round.

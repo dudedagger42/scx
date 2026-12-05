@@ -13,7 +13,8 @@
 //! | `has_corner_knot`, `piece_clears`, `piece_range`, `spans_met`, `patch_clears`, the polynomial helpers | private, the same names |
 //! | `as_b_spline` (every surface's net) | [`Surface::to_nurbs`] over the trim's control box (exact, the same uv); a NURBS surface itself |
 //! | a procedural blend refused (its net approximates it) | accepted: a blend face here *is* its net ([`crate::Procedural`]'s point is the net's) |
-//! | `sliver_within`, `jacobian_over` (the zero-speed stretches) | not ported (`PF550`) |
+//! | `stretch_clears_on_surface` (the zero-speed stretches) | [`certify_stretch`]; `false` a typed [`ImageRefusal`] |
+//! | `sliver_within`, `jacobian_over` | private, the same names; the Jacobian from [`NurbsSurface::partials_over_piece`] |
 //!
 //! **The bound.** Take a piece `[a, b]` of the trim inside one of its knot spans, with
 //! `t = m + h s`, `s` in `[-1, 1]`, `m` the piece's middle and `h` half its length rounded
@@ -82,12 +83,30 @@ const MAX_PATCHES: usize = 4;
 /// pass the surface's knot range and still be enclosed on the end span: 64 units in the
 /// last place, for control points that pass the knots by the rounding of whatever made
 /// them. That the stretch past the knots holds no feature of the surface is ARGUED (it is
-/// rounding of a point on the boundary), as at the pin.
-const KNOT_RANGE_SLACK: f64 = 64.0 * f64::EPSILON;
+/// rounding of a point on the boundary), as at the pin. The same rounding bounds how far an
+/// edge's parameter range may fall short of a boundary edge's on the same curve
+/// (`scx-boolean` `own_edge`).
+pub const KNOT_RANGE_SLACK: f64 = 64.0 * f64::EPSILON;
 
 /// The turn, in units of `ε` (as a cross product over the lengths), below which a C0
 /// knot's two tangents are parallel to rounding ([`has_corner_knot`]).
 const PARALLEL_ULPS: f64 = 64.0;
+
+/// The most dyadic pieces [`certify_stretch`] certifies a zero-speed stretch in: out to
+/// `2^-52` of the stretch from its end (the pin's `STRETCH_PIECES`).
+const STRETCH_PIECES: u32 = 52;
+
+/// The (u, v) extent, in units of `ε` times the trim's largest control point, that the
+/// sliver [`certify_stretch`] leaves to a certified extent bound instead of the radius bound
+/// may have: the radius enclosure's coefficients carry absolute widths of a few `ε |P|`
+/// (the trim's own rounding), and a piece whose image shrinks to that cannot clear (the
+/// pin's `STRETCH_SLIVER_ULPS`).
+const STRETCH_SLIVER_ULPS: f64 = 1024.0;
+
+/// The 3-D diameter, in units of `ε` times the larger of the surface net's largest
+/// coordinate and the trim's largest coordinate carried to 3-D, that a sliver's image may
+/// have (the pin's `SLIVER_3D_ULPS`).
+const SLIVER_3D_ULPS: f64 = 1024.0;
 
 /// A polynomial in `s` by its power coefficients, each an interval.
 type Poly = Vec<Ivl>;
@@ -143,6 +162,14 @@ pub enum ImageRefusal {
     },
     /// More than 4096 pieces were enclosed.
     TooManyPieces,
+    /// The sliver at a zero-speed end ([`certify_stretch`]) is not certified within the
+    /// trim's rounding: it crosses a knot, or its (u, v) or 3-D extent is over the bound.
+    SliverNotWithin {
+        /// The sliver's start.
+        lo: f64,
+        /// The sliver's end.
+        hi: f64,
+    },
 }
 
 impl core::fmt::Display for ImageRefusal {
@@ -156,6 +183,12 @@ impl core::fmt::Display for ImageRefusal {
             Self::NoExactNet(e) => write!(f, "the surface has no exact net there: {e}"),
             Self::NotCleared { lo, hi } => write!(f, "the piece [{lo}, {hi}] does not clear"),
             Self::TooManyPieces => write!(f, "more than {MAX_PIECES} pieces"),
+            Self::SliverNotWithin { lo, hi } => {
+                write!(
+                    f,
+                    "the sliver [{lo}, {hi}] is not within the trim's rounding"
+                )
+            }
         }
     }
 }
@@ -236,6 +269,276 @@ pub fn certify_image(
         pieces.push_back((m, b, halvings + 1));
     }
     Ok(())
+}
+
+/// Certifies that the image on `surface` of the uv trim `trim` has, over the zero-speed
+/// stretch of length `stretch` at its end `end` (0: the start, 1: the end of its domain), a
+/// radius of curvature of at least half the growth line the stretch stands for,
+/// `r >= (radius_tol / stretch) |t - t_end| / 2`, at each piece's near edge, except within
+/// a sliver at the end whose extent is certified at the trim's rounding (the pin's
+/// `stretch_clears_on_surface`, the zero-speed half of #23062).
+///
+/// **The sliver.** It runs from the end out to `cut`, the largest of
+/// - `ulp(t_end)` and `stretch 2^-52`: nearer the end the pieces would round onto the end;
+/// - the parameter length over which the trim covers a (u, v) length of `L / 4`,
+///   `L = 1024 ε |P|_max` ([`STRETCH_SLIVER_ULPS`]), to second order
+///   (`|c'| t + |c''| t^2 / 2 = L / 4` at the end): a piece whose image is that short
+///   cannot clear, the enclosure's coefficients carrying widths of a few `ε |P|`;
+///
+/// capped at the first knot from the end, so that the sliver is one polynomial piece. Its
+/// (u, v) diameter, bounded from all of its power coefficients in rounded intervals, must be
+/// at most `L`, and its 3-D diameter, that times a bound on the surface's Jacobian over its
+/// (u, v) box, at most [`SLIVER_3D_ULPS`] `ε` times the larger of the net's largest
+/// coordinate and the Jacobian bound times the trim's largest control point. Within the
+/// sliver the radius vanishes with the speed and no positive tolerance clears it; that an
+/// image at the image of the trim's own rounding holds no corner the trim could represent
+/// is ARGUED, as at the pin.
+///
+/// **The pieces.** From `cut` out, the stretch is cut into the dyadic pieces from
+/// `stretch 2^-(j+1)` to `stretch 2^-j` from the end, the last one's near edge at `cut` (at
+/// most [`STRETCH_PIECES`]). Each must clear [`certify_image`] with
+/// [`ImageBound::Radius`] of half the growth line's value at its near edge. This half-line
+/// is the pin's proposed DEFINITION of the defect inside a zero-speed stretch: a genuine
+/// zero-speed end has its radius on the line to first order, so the full line would leave
+/// it no margin at the near edges.
+///
+/// # Errors
+///
+/// [`ImageRefusal::BadInput`] for an end other than 0 or 1, a stretch that is not finite
+/// and positive, or a sliver or knot cap that is not finite and positive;
+/// [`ImageRefusal::RationalTrim`]; [`ImageRefusal::NoExactNet`];
+/// [`ImageRefusal::SliverNotWithin`]; and the first piece's refusal by [`certify_image`].
+pub fn certify_stretch(
+    trim: &NurbsCurve<2>,
+    surface: &Surface,
+    end: usize,
+    stretch: f64,
+    radius_tol: f64,
+) -> Result<(), ImageRefusal> {
+    let domain = trim.domain();
+    let start = end == 0;
+    let t_end = if start { domain.min() } else { domain.max() };
+    let bad = ImageRefusal::BadInput {
+        lo: domain.min(),
+        hi: domain.max(),
+        tol: radius_tol,
+    };
+    if end > 1 {
+        return Err(bad);
+    }
+    let polynomial = trim.weights().is_none_or(|w| w.iter().all(|&x| x == 1.0));
+    if !polynomial {
+        return Err(ImageRefusal::RationalTrim);
+    }
+    // The spacing of doubles above |t_end|.
+    let mag = t_end.abs();
+    let ulp = f64::from_bits(mag.to_bits().saturating_add(1)) - mag;
+    let p_max = trim
+        .points()
+        .iter()
+        .fold(0.0_f64, |m, p| m.max((p[0] * p[0] + p[1] * p[1]).sqrt()));
+    let side = if start {
+        Approach::Above
+    } else {
+        Approach::Below
+    };
+    let len = |d: [f64; 2]| (d[0] * d[0] + d[1] * d[1]).sqrt();
+    let (speed, accel) = trim
+        .derivs::<3>(t_end, side)
+        .map_or((f64::NAN, f64::NAN), |[_, d1, d2]| (len(d1), len(d2)));
+    // The first knot from the end inside the domain (the domain's other end if none).
+    let knots = trim.knots();
+    let knot = if start {
+        knots
+            .iter()
+            .copied()
+            .find(|&x| x > t_end && x < domain.max())
+            .unwrap_or_else(|| domain.max())
+    } else {
+        knots
+            .iter()
+            .rev()
+            .copied()
+            .find(|&x| x < t_end && x > domain.min())
+            .unwrap_or_else(|| domain.min())
+    };
+    let cap = (knot - t_end).abs();
+    // The positive root of `|c''| t^2 / 2 + |c'| t = L / 4`, in the form that does not
+    // cancel.
+    let length = STRETCH_SLIVER_ULPS * f64::EPSILON * p_max;
+    let quarter = 0.25 * length;
+    let sliver = 2.0 * quarter / (speed + (speed * speed + 2.0 * accel * quarter).sqrt());
+    let floor = (0..STRETCH_PIECES).fold(stretch, |x, _| 0.5 * x);
+    let wanted = ulp.max(floor).max(sliver);
+    // (written to accept: a NaN or infinite stretch, end, sliver or knot certifies nothing)
+    let finite = stretch > 0.0
+        && stretch.is_finite()
+        && ulp.is_finite()
+        && sliver.is_finite()
+        && wanted.is_finite()
+        && cap > 0.0
+        && cap.is_finite()
+        && radius_tol.is_finite();
+    if !finite {
+        return Err(bad);
+    }
+    let capped = wanted >= cap;
+    let cut = if capped { cap } else { wanted };
+    // The sliver's inner edge: the knot itself where the cap binds.
+    let edge = match (capped, start) {
+        (true, _) => knot,
+        (false, true) => t_end + cut,
+        (false, false) => t_end - cut,
+    };
+    let (slo, shi) = if start { (t_end, edge) } else { (edge, t_end) };
+    let owned;
+    let net: &NurbsSurface<3> = if let Surface::Nurbs(n) = surface {
+        n
+    } else {
+        owned = exact_net(trim, surface).map_err(ImageRefusal::NoExactNet)?;
+        &owned
+    };
+    if !sliver_within(trim, net, slo, shi, length) {
+        return Err(ImageRefusal::SliverNotWithin { lo: slo, hi: shi });
+    }
+    let mut far = stretch;
+    for _ in 0..STRETCH_PIECES {
+        if far <= cut {
+            break;
+        }
+        let dyadic = 0.5 * far;
+        let last = dyadic <= cut;
+        let near = if last { cut } else { dyadic };
+        let along = |x: f64| if start { t_end + x } else { t_end - x };
+        let near_t = if last { edge } else { along(near) };
+        let far_t = along(far);
+        let (lo, hi) = if start {
+            (near_t, far_t)
+        } else {
+            (far_t, near_t)
+        };
+        let tol = radius_tol * (near / stretch) * 0.5;
+        certify_image(trim, surface, lo, hi, ImageBound::Radius(tol))?;
+        if last {
+            break;
+        }
+        far = dyadic;
+    }
+    Ok(())
+}
+
+/// Whether the piece `[lo, hi]` of the polynomial trim (inside one of its knot spans) has a
+/// (u, v) diameter of at most `length` and an image on `net` of at most [`SLIVER_3D_ULPS`]
+/// `ε` times the larger of the net's largest coordinate and the Jacobian bound times the
+/// trim's largest control point (the pin's `sliver_within`). The (u, v) diameter is twice
+/// the length of the power coefficients' magnitudes past the constant term, `h^j |C^(j)| /
+/// j!` at the middle, in rounded intervals; the image is that times [`jacobian_over`] the
+/// piece's (u, v) range. `false` for a piece that crosses a knot or is not ordered, and a
+/// bound that is not finite.
+fn sliver_within(
+    trim: &NurbsCurve<2>,
+    net: &NurbsSurface<3>,
+    lo: f64,
+    hi: f64,
+    length: f64,
+) -> bool {
+    // (written to accept: a NaN fails)
+    let ordered = lo <= hi;
+    if !ordered || !length.is_finite() {
+        return false;
+    }
+    let m = 0.5 * (lo + hi);
+    let gap = if hi - m > m - lo { hi - m } else { m - lo };
+    let h = Ivl::from(round_up(gap));
+    let Ok(span_t) = trim.knot_vector().span(m, Approach::Above) else {
+        return false;
+    };
+    let knots = trim.knots();
+    let (Some(&k0), Some(&k1)) = (knots.get(span_t), knots.get(span_t + 1)) else {
+        return false;
+    };
+    let inside = k0 <= lo && hi <= k1;
+    if !inside {
+        return false;
+    }
+    let d = trim_derivs(trim, m);
+    let Some((d0, rest)) = d.split_first() else {
+        return false;
+    };
+    let (mut ru, mut rv) = (Ivl::from(0.0), Ivl::from(0.0));
+    let mut scale = Ivl::from(1.0);
+    for (j, dj) in rest.iter().enumerate() {
+        scale = scale * h / Ivl::from((j + 1) as f64);
+        ru = ru + Ivl::from((dj[0] * scale).mag());
+        rv = rv + Ivl::from((dj[1] * scale).mag());
+    }
+    let diameter = Ivl::from(2.0) * (ru * ru + rv * rv).sqrt();
+    let short = diameter.hi.is_finite() && diameter.hi <= length;
+    if !short {
+        return false;
+    }
+    let taylor = (
+        Ivl::checked((d0[0] - ru).lo, (d0[0] + ru).hi),
+        Ivl::checked((d0[1] - rv).lo, (d0[1] + rv).hi),
+    );
+    let Some((ur, vr)) = piece_range(trim, span_t, taylor) else {
+        return false;
+    };
+    let Some(jacobian) = jacobian_over(net, ur, vr) else {
+        return false;
+    };
+    // The net's points are stored Euclidean: read exactly.
+    let net_max = net
+        .points()
+        .points()
+        .iter()
+        .flat_map(|p| p.iter().map(|x| x.abs()))
+        .fold(0.0_f64, f64::max);
+    let trim_max = trim.points().iter().fold(0.0_f64, |acc, p| {
+        let (x, y) = (Ivl::from(p[0]), Ivl::from(p[1]));
+        acc.max((x * x + y * y).sqrt().hi)
+    });
+    let image = (diameter * Ivl::from(jacobian)).hi;
+    let carried = (Ivl::from(jacobian) * Ivl::from(trim_max)).lo;
+    let allowed = (Ivl::from(SLIVER_3D_ULPS * f64::EPSILON) * Ivl::from(net_max.max(carried))).lo;
+    image.is_finite() && image <= allowed
+}
+
+/// An upper bound on the surface's Jacobian norm `sqrt(|S_u|^2 + |S_v|^2)` over the (u, v)
+/// box `ur x vr`, on every polynomial piece of `net` the box meets (at most
+/// [`MAX_PATCHES`]), the box clamped to each piece's spans
+/// ([`NurbsSurface::partials_over_piece`], the pin's basis sums and quotient rule). `None`
+/// where the box leaves the knots, a weight's enclosure is not positive, or the bound is not
+/// finite (the pin's `jacobian_over`).
+fn jacobian_over(net: &NurbsSurface<3>, ur: Ivl, vr: Ivl) -> Option<f64> {
+    let met =
+        |axis: ParamAxis, x: Ivl| spans_met(net.knots(axis), net.knot_vector(axis).degree(), x);
+    let (us, vs) = (met(ParamAxis::U, ur)?, met(ParamAxis::V, vr)?);
+    if us.len() * vs.len() > MAX_PATCHES {
+        return None;
+    }
+    let clamp = |x: Ivl, axis: ParamAxis, k: usize| {
+        let knots = net.knots(axis);
+        let (a, b) = (*knots.get(k)?, *knots.get(k + 1)?);
+        let (lo, hi) = (x.lo.max(a), x.hi.min(b));
+        (lo <= hi).then_some(Ivl::new(lo, hi))
+    };
+    let sq = |d: [Ivl; 3]| d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let mut worst = 0.0_f64;
+    for &ku in &us {
+        for &kv in &vs {
+            let uv = [clamp(ur, ParamAxis::U, ku)?, clamp(vr, ParamAxis::V, kv)?];
+            let jet = net
+                .partials_over_piece::<1>([ku, kv], uv, About::Origin)
+                .ok()?;
+            let norm = (sq(jet.get(1, 0)?) + sq(jet.get(0, 1)?)).sqrt().hi;
+            if !norm.is_finite() {
+                return None;
+            }
+            worst = worst.max(norm);
+        }
+    }
+    Some(worst)
 }
 
 /// The exact NURBS image of a surface that is not one, over the trim's control box (every

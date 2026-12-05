@@ -687,6 +687,7 @@ impl<'a> Clip<'a> {
                         curve: slot.clone()?,
                         span: Extent1d::new(t0, t1)?,
                         contact: raw.contact,
+                        near: Length::ZERO,
                     });
                 }
             }

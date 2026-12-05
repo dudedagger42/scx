@@ -212,10 +212,20 @@ fn round_trip(bodies: &[(&str, &Brep)], want: &Want) -> Out {
             Surface::Torus(t) => t.pole().is_some(),
             _ => false,
         });
+        // An edge of four uses is written as one edge for each wedge of material, which the
+        // reader joins again (PF1070): no finding is allowed for it.
         let pinch_only = |f: &scx_check::Finding| {
             pinch && matches!(f, scx_check::Finding::VertexNotManifold { pieces: 2, .. })
         };
-        if !built.findings.list.iter().all(pinch_only) || !built.findings.undecided.is_empty() {
+        // What the check leaves undecided on the body itself (the radial order of faces
+        // tangent along an edge of four uses) it may leave undecided on the body read back.
+        let kinds = |f: &scx_check::Findings| -> Vec<_> {
+            f.undecided.iter().map(core::mem::discriminant).collect()
+        };
+        let own = with_cx(|cx| scx_check::check(src, cx, scx_check::Scope::Import));
+        let undecided_as_own = built.findings.undecided.is_empty()
+            || own.is_ok_and(|own| kinds(&own) == kinds(&built.findings));
+        if !built.findings.list.iter().all(pinch_only) || !undecided_as_own {
             return Out::Differs("findings".to_owned());
         }
         if built.kind != SolidOrSheet::Solid {

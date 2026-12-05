@@ -390,8 +390,8 @@ fn flat_rational() -> NurbsSurface<3> {
 /// coincidence check reads it as lying on the surface, [`intersect_curve`] leaves that
 /// undecided, and [`intersect_curve_ranged`] gives the stretch inside the patch, the pin's
 /// `coincident_drop`, flagged sampled. The circle of radius 1 about (3, 1.5, 0) is inside
-/// `x <= 3` for the angles `[pi/2, 3 pi/2]`. A NURBS curve, or a polynomial patch, keeps the
-/// undecided answer.
+/// `x <= 3` for the angles `[pi/2, 3 pi/2]`. The
+/// patch's weights change nothing. More of the stretches: `nurbs_stretches.rs`.
 #[test]
 fn a_circle_lying_in_a_rational_plane_patch_is_answered_by_the_stretch_inside_it() {
     let se = Extent2d::from_bounds(0.0, 0.0, 3.0, 3.0).unwrap();
@@ -439,11 +439,12 @@ fn a_circle_lying_in_a_rational_plane_patch_is_answered_by_the_stretch_inside_it
     let half = core::f64::consts::FRAC_PI_2;
     assert!((t.min() - half).abs() <= 2.0 * TOL, "{t:?}");
     assert!((t.max() - 3.0 * half).abs() <= 2.0 * TOL, "{t:?}");
-    // the polynomial plane is left undecided
-    assert!(matches!(
-        run(&Surface::from(flat())),
-        Err(SurfaceError::Undecided { .. })
-    ));
+    let (polynomial, sampled) = run(&Surface::from(flat())).unwrap();
+    assert!(sampled);
+    assert!(
+        matches!(polynomial.as_slice(), [CurveSurfaceHit::Overlap { .. }]),
+        "{polynomial:?}"
+    );
     // a curve crossing the plane, not lying in it, is the search's answer, not sampled
     let up = nurbs_segment([1.0, 1.0, -1.0], [1.0, 1.0, 1.0], 1);
     let (got, sampled) = intersect_curve_ranged(
@@ -608,4 +609,87 @@ fn a_segment_touches_the_crown_of_a_dome_and_overlaps_its_straight_side() {
     };
     assert!((t.min() - 0.25).abs() <= 4.0 * TOL, "{t:?}");
     assert!((t.max() - 0.75).abs() <= 4.0 * TOL, "{t:?}");
+}
+
+/// A biquadratic bowl over `10 x 4` with an inner knot at `v = 0.25`.
+fn bowl_with_knot() -> NurbsSurface<3> {
+    let ku = KnotVector::new(2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+    let kv = KnotVector::new(2, vec![0.0, 0.0, 0.0, 0.25, 1.0, 1.0, 1.0]).unwrap();
+    // the Greville abscissae: u 0, 0.5, 1; v 0, 0.125, 0.625, 1
+    let mut points = Vec::new();
+    for u in [0.0, 0.5, 1.0] {
+        for v in [0.0, 0.125, 0.625, 1.0] {
+            let (x, y) = (10.0 * u, 4.0 * v);
+            points.push([
+                x,
+                y,
+                0.05 * (x - 5.0) * (x - 5.0) + 0.1 * (y - 2.0) * (y - 2.0),
+            ]);
+        }
+    }
+    NurbsSurface::new(ku, kv, Net::new(3, 4, points).unwrap(), None).unwrap()
+}
+
+/// Curves leaving the bowl's corner at `(u, v) = (1, 0.25)`, on the inner knot, five ways
+/// (outward, up, along the knot, across both sides, back over the patch), with the
+/// extent passing the knot by rounding (`v` to `0.25 + 1.2e-15`, as booleans/1140's face's uv
+/// box does): the piece of the upper patch inside the extent, 1.2e-15 wide, belongs to the
+/// lower patch, so the search never sees it. On it no box could be halved, and the search
+/// was `Undecided` at the corner. The answer is the crossing at the curve's end, the same as
+/// for the extent ending on the knot itself: the stretch within `tol` about it, which reaches
+/// the curve's end and the extent's edge, is no overlap.
+#[test]
+fn a_patch_piece_thinner_than_the_knots_rounding_belongs_to_its_neighbour() {
+    let n = bowl_with_knot();
+    let p = n
+        .point([1.0, 0.25], [scx_nurbs::Approach::Below; 2])
+        .unwrap();
+    let s = Surface::from(n);
+    let res = Resolution::new(Length::from_mm(1e-5)).unwrap();
+    let end = 219.0808366647669;
+    let ways = [
+        [1.0, 0.0, 0.0],
+        [1.0, 0.0, 1.0],
+        [0.0, 1.0, 0.5],
+        [1.0, 1.0, 0.0],
+        [-1.0, 0.3, 0.0],
+    ];
+    for (way, over) in ways.into_iter().flat_map(|w| [(w, 0.0), (w, 1.2e-15)]) {
+        let away = [0, 1, 2].map(|k| p[k] + 3.0 * way[k]);
+        let mid = [0, 1, 2].map(|k| 0.5 * (p[k] + away[k]) + if k == 1 { 0.2 } else { 0.0 });
+        let c = nurbs(
+            2,
+            vec![0.0, 0.0, 0.0, end, end, end],
+            vec![away, mid, p],
+            None,
+        );
+        let se = Extent2d::from_bounds(0.0, 0.0, 1.0, 0.25 + over).unwrap();
+        let (got, sampled) = intersect_curve_ranged(
+            &c,
+            &domain(&c),
+            &s,
+            &se,
+            res,
+            &mut Budget::unlimited(),
+            &Stop::new(),
+        )
+        .unwrap();
+        assert!(!sampled);
+        let [
+            CurveSurfaceHit::Point {
+                t,
+                uv,
+                contact: Contact::Crossing,
+                ..
+            },
+        ] = got[..]
+        else {
+            panic!("{way:?}, past the knot by {over:e}: {got:?}");
+        };
+        assert!((t - end).abs() < 1e-9 * end, "t {t}");
+        assert!(
+            (uv.x - 1.0).abs() < 1e-12 && (uv.y - 0.25).abs() < 1e-12,
+            "uv {uv:?}"
+        );
+    }
 }

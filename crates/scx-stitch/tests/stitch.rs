@@ -716,3 +716,195 @@ fn a_long_edge_under_two_sheets_is_cut_at_their_corner_and_joined_to_both() {
     assert_eq!(through.len(), 3);
     assert!(through.iter().all(|e| e.fins().len() == 2));
 }
+
+/// An edge of [`faces_sheet`]: its curve, interval, ends and recorded accuracy (mm).
+type EdgeSpec = (Curve, [f64; 2], [usize; 2], Option<f64>);
+
+/// A planar sheet in `z = 0`: `points`, `edges` as (curve, interval, ends, accuracy), and
+/// each face's loop as (edge, sense), all faces in one shell, their pcurves written exact.
+fn faces_sheet(points: &[Point3], edges: Vec<EdgeSpec>, loops: &[&[(usize, Sense)]]) -> Brep {
+    let doc = Document::default();
+    let mut d = Draft::new();
+    let shell = d.add_shell(ShellRecord::new(RegionId::OUTSIDE)).unwrap();
+    let vs: Vec<VertexId> = points
+        .iter()
+        .map(|&p| d.add_vertex(VertexRecord::new(p)).unwrap())
+        .collect();
+    let es: Vec<_> = edges
+        .into_iter()
+        .map(|(curve, [lo, hi], [a, b], acc)| {
+            let interval = Extent1d::new(lo, hi).unwrap();
+            let mut g = EdgeGeom::new(EdgeShape::Curve { curve, interval }, [vs[a], vs[b]]);
+            g.accuracy = acc.map(|mm| {
+                Arc::new(Recorded {
+                    acc: Accuracy::new(Length::from_mm(mm)).unwrap(),
+                    basis: Basis::Measured,
+                })
+            });
+            d.add_edge(g).unwrap()
+        })
+        .collect();
+    let plane = Surface::Plane(Plane::new(
+        Frame::new(
+            Point3::ORIGIN,
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap(),
+    ));
+    for lp in loops {
+        let uses = lp
+            .iter()
+            .map(|&(e, sense)| EdgeUse::new(es[e], sense, UseGeom::Point(Point2::ORIGIN)))
+            .collect();
+        let f = d
+            .add_face(FaceRecord::new(
+                plane.clone(),
+                [shell, shell],
+                vec![LoopRecord::new(uses)],
+            ))
+            .unwrap();
+        d.write_pcurves(f, &doc).unwrap();
+    }
+    finish(d)
+}
+
+/// The arc from `(x, 0)` to `(x, 1)` in `z = 0` bowing `s` towards `+x`: its curve and
+/// interval.
+fn bow(x: f64, s: f64) -> (Curve, [f64; 2]) {
+    let r = (0.25 + s * s) / (2.0 * s);
+    let centre = Point3::new(x + s - r, 0.5, 0.0);
+    let frame = Frame::new(centre, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)).unwrap();
+    let circle = Circle::new(frame, Length::from_mm(r), Sense::Forward).unwrap();
+    let a = scx_num::fmath::atan2(0.5, r - s);
+    (Curve::Circle(circle), [-a, a])
+}
+
+/// The unit square `[0,1]² × {0}` and, when `bowed` is given as (sagitta, accuracy), the
+/// lamina sliver between its right edge's line and an arc over it bowing out by the
+/// sagitta, the arc's accuracy recorded: one sheet, the sliver sharing the square's two
+/// right corners. The square is face 0, the sliver face 1.
+fn square_with_sliver(bowed: Option<(f64, f64)>) -> Brep {
+    let pts = [
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(1.0, 1.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+    ];
+    let mut edges = vec![
+        (line(pts[0], pts[1]), [0.0, 1.0], [0, 1], None),
+        (line(pts[1], pts[2]), [0.0, 1.0], [1, 2], None),
+        (line(pts[2], pts[3]), [0.0, 1.0], [2, 3], None),
+        (line(pts[3], pts[0]), [0.0, 1.0], [3, 0], None),
+    ];
+    let square: &[(usize, Sense)] = &[
+        (0, Sense::Forward),
+        (1, Sense::Forward),
+        (2, Sense::Forward),
+        (3, Sense::Forward),
+    ];
+    let Some((s, acc)) = bowed else {
+        return faces_sheet(&pts, edges, &[square]);
+    };
+    let (arc, over) = bow(1.0, s);
+    edges.push((line(pts[1], pts[2]), [0.0, 1.0], [1, 2], None));
+    edges.push((arc, over, [1, 2], Some(acc)));
+    faces_sheet(
+        &pts,
+        edges,
+        &[square, &[(5, Sense::Forward), (4, Sense::Reversed)]],
+    )
+}
+
+/// The pin's `remove_laminar_slivers` (its public `stitch_faces` sets it): a sliver lying
+/// along the line two squares meet on would give the other square's edge three partners
+/// (its own square's edge, the sliver's chord and its arc), each within coincidence, and
+/// leave it open. The sliver, its arc within its accuracy of the chord, is taken out of
+/// sheet 0 first, named in the report and removed in the lineage, and the squares join.
+#[test]
+fn a_lamina_sliver_is_removed_before_the_stitch() {
+    let a = square_with_sliver(Some((1e-4, 2e-4)));
+    let b = sheet(Vec3::new(1.0, 0.0, 0.0));
+    let sliver = a.faces().nth(1).unwrap().id();
+    let out = run(&[&a, &b]).unwrap();
+    assert_eq!(out.report.removed, vec![(Operand::from_raw(0), sliver)]);
+    let body = &out.done.body;
+    assert!(body.face(sliver).is_none());
+    assert_eq!(body.faces().count(), 2);
+    assert_eq!(body.edges().count(), 7);
+    assert_eq!(body.vertices().count(), 6);
+    assert_eq!(out.report.joined.len(), 1, "{:?}", out.report.left);
+    assert!(out.report.left.is_empty(), "{:?}", out.report.left);
+    assert!(out.done.changes.faces.removed.contains(&sliver));
+    // The sliver's own edges are gone with it.
+    assert_eq!(out.done.changes.edges.removed.len(), 2);
+}
+
+/// A bow wider than its arc's accuracy is a face: not proved a sliver, it is kept, and the
+/// other square's edge, with the square's edge and the chord both on it, is left open.
+#[test]
+fn a_bow_beyond_its_accuracy_is_kept() {
+    let a = square_with_sliver(Some((1e-3, 2e-4)));
+    let b = sheet(Vec3::new(1.0, 0.0, 0.0));
+    let kept = a.faces().nth(1).unwrap().id();
+    let out = run(&[&a, &b]).unwrap();
+    assert!(out.report.removed.is_empty());
+    assert!(out.done.body.face(kept).is_some());
+    assert!(
+        out.report
+            .left
+            .iter()
+            .any(|l| matches!(l, Left::Ambiguous { .. })),
+        "{:?}",
+        out.report.left
+    );
+}
+
+/// The pin's degenerate test covers an edge by several others: a sliver of two lines meeting
+/// at the middle `m` of the right side and the arc back over them. The arc is cut at `m`
+/// (within its accuracy of the arc's inside) and each half lies on one line; the sliver,
+/// a sheet of its own (operand 1), is taken out whole with its edges and vertices.
+#[test]
+fn a_sliver_covered_by_two_edges_is_cut_at_their_corner_and_removed() {
+    let a = sheet(Vec3::new(-2.0, 0.0, 0.0));
+    let pts = [
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(1.0, 0.5, 0.0),
+        Point3::new(1.0, 1.0, 0.0),
+    ];
+    let (arc, over) = bow(1.0, 1e-4);
+    let c = faces_sheet(
+        &pts,
+        vec![
+            (line(pts[0], pts[1]), [0.0, 1.0], [0, 1], None),
+            (line(pts[1], pts[2]), [0.0, 1.0], [1, 2], None),
+            (arc, over, [0, 2], Some(2e-4)),
+        ],
+        &[&[
+            (2, Sense::Forward),
+            (1, Sense::Reversed),
+            (0, Sense::Reversed),
+        ]],
+    );
+    let sliver = c.faces().next().unwrap().id();
+    let out = run(&[&a, &c]).unwrap();
+    assert_eq!(out.report.removed, vec![(Operand::from_raw(1), sliver)]);
+    let body = &out.done.body;
+    assert_eq!(
+        [
+            body.faces().count(),
+            body.edges().count(),
+            body.vertices().count()
+        ],
+        [1, 4, 4]
+    );
+}
+
+/// A face with area is no sliver: the square's edges are open, but none lies along another.
+#[test]
+fn faces_with_area_are_not_slivers() {
+    let a = square_with_sliver(None);
+    let out = run(&[&a]).unwrap();
+    assert!(out.report.removed.is_empty());
+    assert_eq!(out.done.body.faces().count(), 1);
+}

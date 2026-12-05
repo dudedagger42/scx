@@ -57,7 +57,7 @@ use scx_num::vector3d::{Point3, Vec3};
 use scx_planar::{Region, Segment};
 use scx_surface::blend::{Fullness, LawRound, Measure, Section, SmoothOrder};
 
-use super::sampled;
+use super::{boundaries, sampled};
 
 const BLESS: &str = "SCX_BLESS_BLEND_REPLAY";
 const COUNT: &str = include_str!("blend_replay_count.txt");
@@ -192,7 +192,7 @@ fn minus(a: &Brep, b: &Brep) -> Brep {
 }
 
 /// The distance from `p` to the edge's curve.
-fn edge_distance(body: &Brep, e: EdgeId, p: Point3) -> f64 {
+pub(crate) fn edge_distance(body: &Brep, e: EdgeId, p: Point3) -> f64 {
     let Some(edge) = body.edge(e) else {
         return f64::INFINITY;
     };
@@ -225,12 +225,20 @@ fn edge_distance(body: &Brep, e: EdgeId, p: Point3) -> f64 {
     d((lo + hi) / 2.0)
 }
 
-/// The edge through `p`, as the pin's `edge_at`.
+/// The edge through `p`, as the pin's `edge_at`: the nearest edge that passes within its own
+/// stated accuracy of `p` (its recorded one, or the body's resolution where none is recorded).
+/// A proved curve may stand off the exact point it stands for by that much.
 fn edge_at(body: &Brep, p: [f64; 3]) -> Result<EdgeId, Out> {
     let q = Point3::new(p[0], p[1], p[2]);
+    let zone = body.resolution().zone().mm();
     body.edges()
-        .map(|e| e.id())
-        .find(|e| edge_distance(body, *e, q) < 1e-9)
+        .filter_map(|e| {
+            let d = edge_distance(body, e.id(), q);
+            let acc = e.accuracy().map_or(zone, |r| r.acc.length().mm());
+            (d <= acc).then_some((d, e.id()))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, e)| e)
         .ok_or_else(|| Out::Unsupported(format!("no edge at {p:?}")))
 }
 
@@ -455,6 +463,7 @@ fn blend_body(
 
 /// A built body against the case's truth and the contract.
 fn judge(b: &Brep, want: &Want) -> Out {
+    boundaries::look(b);
     let doc = Document::default();
     let (settings, mut scratch, stop) = (Settings::new(), Scratch::new(), Stop::new());
     let mut cx = Cx::new(&doc, &settings, &mut scratch, &stop, &NoTrace);
@@ -2876,19 +2885,15 @@ fn fin_top_round_volume(y0: f64, r: f64) -> f64 {
 }
 
 /// The fin top's round `r` on [`tube_with_fin`]`(y0)`, asked on the fin top's edge against the
-/// tube, judged against the input's volume plus [`fin_top_round_volume`] (or a refusal).
-fn fin_top_round(y0: f64, r: f64, refused: bool) -> Out {
+/// tube, judged against the input's volume plus [`fin_top_round_volume`].
+fn fin_top_round(y0: f64, r: f64) -> Out {
     go(|| {
         let b = tube_with_fin(y0)?;
         let y = y0 + 0.2;
         let e = edge_at(&b, [(TUBE * TUBE - y * y).sqrt(), y, FIN_TOP])?;
-        let want = if refused {
-            Want::Refusal
-        } else {
-            let before = scx_volume(&b).map_err(|e| Out::Differs(format!("input_volume? {e}")))?;
-            let v = before + fin_top_round_volume(y0, r);
-            Want::Volume(v, 1e-6 / v)
-        };
+        let before = scx_volume(&b).map_err(|e| Out::Differs(format!("input_volume? {e}")))?;
+        let v = before + fin_top_round_volume(y0, r);
+        let want = Want::Volume(v, 1e-6 / v);
         Ok(blend(
             &b,
             &[round(&[e], r)],
@@ -2905,7 +2910,7 @@ fn fin_on_tube(cs: &mut Vec<Case>) {
     let stays = "a_fin_top_round_that_stays_on_the_root_rounds_adds_the_closed_form";
     for (y0, r) in [(-0.62, 0.5), (-0.62, 0.85), (-0.31, 0.85)] {
         case(cs, format!("{f}::{stays}#{y0}_{r}"), move || {
-            fin_top_round(y0, r, false)
+            fin_top_round(y0, r)
         });
     }
     for (name, y0) in [
@@ -2922,14 +2927,14 @@ fn fin_on_tube(cs: &mut Vec<Case>) {
             -0.62,
         ),
     ] {
-        case(cs, format!("{f}::{name}"), move || {
-            fin_top_round(y0, 1.0, false)
-        });
+        case(cs, format!("{f}::{name}"), move || fin_top_round(y0, 1.0));
     }
+    // the pin refuses 0.93 by its tube's seam vertex, which scx's tube has not: judged against
+    // the closed form (bug:fin-top-round-refused-at-seam-section, row PF1054)
     case(
         cs,
         format!("{f}::a_fin_top_round_whose_seam_lies_in_the_fin_s_side_stays_refused_at_0_93"),
-        || fin_top_round(-0.62, 0.93, true),
+        || fin_top_round(-0.62, 0.93),
     );
 }
 
@@ -3678,6 +3683,7 @@ fn run_all(cs: &[Case]) -> Vec<(String, Out)> {
                     loop {
                         let i = next.fetch_add(1, Ordering::SeqCst);
                         let Some(c) = cs.get(i) else { break };
+                        boundaries::enter("blend", &c.id);
                         let o = guarded(|| (c.run)());
                         done.lock().unwrap().push((i, o));
                     }
@@ -3724,8 +3730,10 @@ fn blend_replay_progress() {
         *tally.entry(kind).or_default() += 1;
     }
     println!("blend replay: {} cases {tally:?}", rows.len());
+    let mut bad = boundaries::settle("blend");
     if only.is_some() {
         print!("{text}");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
         return;
     }
     if std::env::var(BLESS).is_ok() {
@@ -3739,7 +3747,6 @@ fn blend_replay_progress() {
             Some((id, (rank, l.split_once(' ')?.1)))
         })
         .collect();
-    let mut bad = Vec::new();
     for (id, o) in &rows {
         let now = o.line();
         match was.get(id) {

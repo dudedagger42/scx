@@ -529,8 +529,8 @@ pub enum GeometryCause {
         /// The loop's index in the face.
         lp: usize,
     },
-    /// A face's loops span more than a period in a closed direction: the face overlaps
-    /// itself.
+    /// A face's loops cover one place more than once across a period of a closed direction:
+    /// the face overlaps itself.
     FaceWraps {
         /// The face.
         face: FaceId,
@@ -700,7 +700,7 @@ impl fmt::Display for GeometryCause {
             }
             Self::FaceWraps { face, direction } => write!(
                 f,
-                "face {face} spans more than a period in {}",
+                "face {face} covers a place twice across a period in {}",
                 if direction == 0 { "u" } else { "v" }
             ),
             Self::RadialOrder { edge, at } => write!(

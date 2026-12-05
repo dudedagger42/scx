@@ -12,7 +12,7 @@ use scx_num::budget::{Budget, Stop};
 use scx_num::units::{Accuracy, Length, Resolution};
 use scx_num::vector2d::Point2;
 use scx_ssi::analytic::Intersection;
-use scx_ssi::general::{Branch, OnSurface, Traced};
+use scx_ssi::general::{Branch, OnSurface, SharedRegion, Traced};
 use scx_ssi::{Answer, SsiError, intersect};
 
 use crate::case::{Case, P3};
@@ -245,7 +245,10 @@ fn traced_output(t: &Traced, case: &Case) -> Output {
     o.regions = t
         .coincident
         .iter()
-        .map(|p| polygon_points(&case.sides[0], &p.on_a))
+        .filter_map(|r| match r {
+            SharedRegion::Polygon(p) => Some(polygon_points(&case.sides[0], &p.on_a)),
+            SharedRegion::InBothFaces(_) => None,
+        })
         .collect();
     o
 }

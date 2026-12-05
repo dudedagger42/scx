@@ -17,6 +17,8 @@
 //! one-sided slopes of `g / H^d` have opposite signs (a turning point no derivative's root
 //! shows). Runs of near events are read by the analytic arms' [`classify`]: one tangent at
 //! the nearest turning point, else a crossing at the one root, else a crossing at a lone end.
+//! A run that holds an end, one root and no turn is placed at the end, and also crosses at
+//! its root where that lies farther than `tol` from the end (a grazing crossing, PF1085).
 //! On a plane, a span whose Bézier points all lie beyond twice `tol` on one side is far
 //! throughout (the hull): its equation is not built, and a knot between two such spans
 //! gives no probe, as every event there would be far and part nothing (74 §55g).
@@ -226,7 +228,7 @@ pub(super) fn isolate(
             for t in clip(c, &spans, target, se, (first.t, last.t), tol) {
                 hits.push(CurveSurfaceHit::Overlap { t });
             }
-        } else if let Some((t, contact)) = classify(run) {
+        } else if let Some((t, contact)) = classify(run, false) {
             let point = c.point(t);
             if let Some(uv) = target.uv_near(point, se, tol) {
                 hits.push(CurveSurfaceHit::Point {
@@ -235,6 +237,21 @@ pub(super) fn isolate(
                     point,
                     contact,
                 });
+            }
+            // The run's one sign change, where the end stood for it but lies farther than
+            // `tol` from it: a grazing crossing of its own (PF1085).
+            if let Some(r) = passed_crossing(run).filter(|&r| r != t) {
+                let at = c.point(r);
+                if (at - point).length() > tol
+                    && let Some(uv) = target.uv_near(at, se, tol)
+                {
+                    hits.push(CurveSurfaceHit::Point {
+                        t: r,
+                        uv,
+                        point: at,
+                        contact: Contact::Crossing,
+                    });
+                }
             }
         }
     }
@@ -253,6 +270,23 @@ pub(super) fn isolate(
             .then(ka.1.total_cmp(&kb.1))
     });
     Ok(OnSurface::Leaves(hits))
+}
+
+/// The lone root of a run that holds an end of the extent and no turning point: `g` changes
+/// sign there once (a simple root, no turn beside it), so the curve passes through the
+/// surface. [`classify`] places the run's hit at the end (an arc that starts a hair inside
+/// a circle meets it at its start); where the root lies farther than the tolerance from
+/// that end, the curve crosses the surface there too, and the caller keeps both (PF1085: a
+/// rim edge that starts within reach of a face it grazes and crosses it 3.5e-3 on).
+fn passed_crossing(run: &[Event]) -> Option<f64> {
+    if run.iter().any(|e| e.kind == Kind::Turn) || !run.iter().any(|e| e.kind == Kind::End) {
+        return None;
+    }
+    let mut roots = run.iter().filter(|e| e.kind == Kind::Root);
+    match (roots.next(), roots.next()) {
+        (Some(r), None) => Some(r.t),
+        _ => None,
+    }
 }
 
 /// On a plane, a bound on the curve's height above it over `ce` and the rounding of an

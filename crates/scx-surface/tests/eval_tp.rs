@@ -423,3 +423,41 @@ fn jets_along_an_iso_u_line_are_the_surfaces_jets_bit_for_bit() {
     }
     assert_eq!(checked, 2 * 4 * 11 * 4 * 6);
 }
+
+/// A face's uv box is a rounded-out enclosure, so a partial revolution starting on the seam
+/// can have one a few ulps short of `u = 0`, past the net's first knot. It is still read
+/// through its net, cut back to the knot, with the strip cut off (its width times a bound
+/// on `|S_u|` there) added to the gap; a box past the seam by more than the zone is not.
+#[test]
+fn a_revolution_box_a_hair_past_the_seam_is_read_through_its_net() {
+    let r = 3.0;
+    let s = revolved(
+        &quarter_circle(r),
+        Extent1d::new(0.0, 1.0).unwrap(),
+        Point3::ORIGIN,
+        Vec3::Z,
+    );
+    let zone = 1e-6;
+    let inside = Extent2d::from_bounds(0.0, 0.0, 0.5, 1.0).unwrap();
+    let (read, base) = scx_surface::read_as(&s, &inside, zone);
+    assert!(matches!(read.as_ref(), Surface::Nurbs(_)), "{read:?}");
+    for hair in [-3.47e-16, -1e-12] {
+        let past = Extent2d::from_bounds(hair, 0.0, 0.5, 1.0).unwrap();
+        let (read, bound) = scx_surface::read_as(&s, &past, zone);
+        assert!(
+            matches!(read.as_ref(), Surface::Nurbs(_)),
+            "{hair}: {read:?}"
+        );
+        // `|S_u|` is at most `2 pi r` on the period's other end; its enclosure a little more.
+        let strip = bound - base;
+        assert!(strip > 0.0, "{hair}: {bound} {base}");
+        assert!(
+            strip <= 2.0 * hair.abs() * core::f64::consts::TAU * r,
+            "{hair}: {strip}"
+        );
+    }
+    let far = Extent2d::from_bounds(-0.01, 0.0, 0.5, 1.0).unwrap();
+    let (read, bound) = scx_surface::read_as(&s, &far, zone);
+    assert!(matches!(read.as_ref(), Surface::Procedural(_)), "{read:?}");
+    assert_eq!(bound, 0.0);
+}

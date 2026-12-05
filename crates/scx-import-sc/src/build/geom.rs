@@ -21,9 +21,13 @@
 //!   label the kind's constructor refuses (a cone narrower than 1e-12, a torus whose tube
 //!   reaches its axis) is a name for its form: the form is the face's geometry
 //!   ([`Kept::Form`]).
-//! - A **ball patch, placed revolution and blend** have no kernel kind of their own that a
-//!   record maps onto yet: the form is the geometry ([`Kept::Form`]), and the definition is
-//!   kept by the caller as data (86 Q13). A **spline** surface is its NURBS surface.
+//! - An **offset** by its definition is the kernel's [`Offset`] of the definition's base, the
+//!   form its net, which must be within the bound the record states for it (certified, not
+//!   sampled; [`Offset::from_net`]). The pin certifies it again on reading too.
+//! - A **ball patch, placed revolution, other blend (an offset of a blend among them) and
+//!   sweep** have no kernel kind of their own that a record maps onto yet: the form is the
+//!   geometry ([`Kept::Form`]), and the definition is kept by the caller as data (86 Q13). A
+//!   **spline** surface is its NURBS surface.
 //!
 //! The record's own uv (a plane's `origin + u a + v b`, a form's knots) is not used for faces:
 //! the kernel's exact pcurve writer gives every use its pcurve on the surface built here.
@@ -37,10 +41,11 @@ use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
 use scx_nurbs_surface::{Net, NurbsSurface, NurbsSurfaceError, ParamAxis};
-use scx_surface::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
+use scx_surface::{Cone, Cylinder, Offset, Plane, Procedural, Sphere, Surface, Torus};
 
 use super::BuildCause as B;
 use crate::record;
+use crate::record::blend::{NurbsSurfaceRecord, OffsetDefinitionRecord, ParameterMapRecord};
 
 /// Samples per knot span along a form, at least, and the most along one parameter.
 const PER_SPAN: usize = 16;
@@ -340,6 +345,12 @@ pub enum Kept {
     Exact,
     /// The face's form is its geometry, for this reason.
     Form(Why),
+    /// The record's definition is the face's geometry, its form the definition's net, proved
+    /// within the bound the record states for it.
+    Defined {
+        /// Whether the surface's uv is the form's, so the record's pcurves are on it.
+        same_uv: bool,
+    },
 }
 
 /// Why a face keeps its form.
@@ -354,6 +365,10 @@ pub enum Why {
     PlacedRevolution,
     /// A blend held as its definition.
     Blend,
+    /// A screw-swept wall held as its definition: the pin builds the face on its net too and
+    /// keeps the definition as a label no evaluation reads (`convert::brep::to_kernel`,
+    /// `adopt_sweeps`).
+    Sweep,
     /// The record has only a spline.
     Spline,
 }
@@ -370,8 +385,16 @@ fn net(n: NurbsSurface<3>) -> Surface {
 ///
 /// As [`edge_curve`] for the surface: [`B::FormOffLabel`] for a form off its label, the kernel's
 /// errors for numbers its constructors refuse.
-pub(crate) fn surface(f: &record::Face, allowance: f64) -> Result<(Surface, Kept), B> {
+///
+/// An offset's definition is [`B::Offset`] where its net is not the offset it says.
+pub(crate) fn surface(
+    f: &record::Face,
+    allowance: f64,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(Surface, Kept), B> {
     use record::Surface as S;
+    use record::blend::BlendDefinition;
     let form = || -> Result<Surface, B> {
         let n = f
             .nurbs
@@ -444,13 +467,104 @@ pub(crate) fn surface(f: &record::Face, allowance: f64) -> Result<(Surface, Kept
         }
         S::BallPatch { .. } => Ok((form()?, Kept::Form(Why::BallPatch))),
         S::PlacedRevolution { .. } => Ok((form()?, Kept::Form(Why::PlacedRevolution))),
-        S::Blend { .. } => Ok((form()?, Kept::Form(Why::Blend))),
+        S::Blend { definition } => match &**definition {
+            BlendDefinition::Offset(o) => {
+                let n = f
+                    .nurbs
+                    .as_ref()
+                    .and_then(nurbs_surface)
+                    .ok_or(B::Structure(record::StructureCause::LabelWithoutForm))??;
+                offset(o, n, budget, stop)
+            }
+            BlendDefinition::Procedural(_)
+            | BlendDefinition::ExactRound(_)
+            | BlendDefinition::BlendOffset(_) => Ok((form()?, Kept::Form(Why::Blend))),
+        },
+        S::Sweep { .. } => Ok((form()?, Kept::Form(Why::Sweep))),
         s @ (S::Spline { .. } | S::RationalSpline { .. }) => {
             let n =
                 nurbs_surface(s).ok_or(B::Structure(record::StructureCause::FormOnWrongKind))??;
             Ok((net(n), Kept::Form(Why::Spline)))
         }
     }
+}
+
+/// A definition's NURBS surface, points (weighted where rational) and weights as written.
+fn definition_surface(s: &NurbsSurfaceRecord) -> Result<NurbsSurface<3>, B> {
+    let err = B::NurbsSurface;
+    let kv = |axis, degree: u32, k: &[f64]| {
+        KnotVector::new(degree as usize, k.to_vec())
+            .map_err(|cause| err(NurbsSurfaceError::BadKnots { axis, cause }))
+    };
+    let u = kv(ParamAxis::U, s.u_degree, &s.u_knots)?;
+    let v = kv(ParamAxis::V, s.v_degree, &s.v_knots)?;
+    let (rows, cols) = (s.u_count as usize, s.v_count as usize);
+    let net = Net::new(rows, cols, s.points.clone()).map_err(err)?;
+    match &s.weights {
+        None => NurbsSurface::new(u, v, net, None),
+        Some(w) => {
+            let w = Net::new(rows, cols, w.clone()).map_err(err)?;
+            NurbsSurface::from_homogeneous(u, v, net, w)
+        }
+    }
+    .map_err(err)
+}
+
+/// An offset by its definition, `net` its form. The kernel's offset has its base's uv, so the
+/// net is brought to it: its rows and columns exchanged where the map swaps, a direction the map
+/// reverses reversed, and its knots mapped. The certificate is the moved net's, so the rounding
+/// of moving a knot is in it. Each direction reversed is then turned back on the offset, and a
+/// swap, which turns the normal, is undone in the normal by reversing `u`.
+fn offset(
+    o: &OffsetDefinitionRecord,
+    net: NurbsSurface<3>,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<(Surface, Kept), B> {
+    let ParameterMapRecord { a, b, swapped } = o.map;
+    let mut n = if swapped { net.swapped() } else { net };
+    let mut turned = Vec::new();
+    for ((axis, a), b) in [ParamAxis::U, ParamAxis::V].into_iter().zip(a).zip(b) {
+        if b < 0.0 {
+            n = n.reversed(axis);
+            turned.push(axis);
+        }
+        if (a, b.abs()) != (0.0, 1.0) {
+            n = mapped(&n, axis, a, b.abs())?;
+        }
+    }
+    let base = Surface::Nurbs(std::sync::Arc::new(definition_surface(&o.base)?));
+    let made = Offset::from_net(base, Length::from_mm(o.distance), n, o.bound, budget, stop)
+        .and_then(Procedural::new)
+        .map_err(B::Offset)?;
+    if swapped {
+        turned.push(ParamAxis::U);
+    }
+    let made = turned.into_iter().fold(made, |p, axis| p.reversed(axis).0);
+    let same_uv = !swapped && a == [0.0; 2] && b.iter().all(|b| b.abs() == 1.0);
+    Ok((
+        Surface::Procedural(std::sync::Arc::new(made)),
+        Kept::Defined { same_uv },
+    ))
+}
+
+/// `n` with each knot `t` along `axis` at `a + b t`, `b > 0`.
+fn mapped(n: &NurbsSurface<3>, axis: ParamAxis, a: f64, b: f64) -> Result<NurbsSurface<3>, B> {
+    let moved = |of: ParamAxis| -> Result<KnotVector, B> {
+        let k = n.knot_vector(of);
+        if of != axis {
+            return Ok(k.clone());
+        }
+        let knots = k.knots().iter().map(|t| a + b * t).collect();
+        KnotVector::new(k.degree(), knots)
+            .map_err(|cause| B::NurbsSurface(NurbsSurfaceError::BadKnots { axis, cause }))
+    };
+    let (u, v) = (moved(ParamAxis::U)?, moved(ParamAxis::V)?);
+    match n.weighted_points().zip(n.weights()) {
+        Some((p, w)) => NurbsSurface::from_homogeneous(u, v, p.clone(), w.clone()),
+        None => NurbsSurface::new(u, v, n.points().clone(), None),
+    }
+    .map_err(B::NurbsSurface)
 }
 
 /// The frame an axial kind in `sense` is built on so its points are the record's: in

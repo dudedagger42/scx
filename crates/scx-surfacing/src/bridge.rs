@@ -24,9 +24,10 @@
 //! | `boundary::boundary_patch`, `check_input`, `boundary_length` | [`boundary_patch`] (whole) |
 //! | `loft_blend::loft_blend` | [`loft_blend`] over [`scx_make::section_blend`] (replaced by scx design: interior sections are interpolated by the skin, not given finite-difference rows) |
 //! | `loft_blend::section_frames` | [`scx_make::section_frames`] (duplicate) |
-//! | `boundary_network::boundary_surface` | [`boundary_surface`]: Coons (two curves each way) and Gordon (more), G0; a loft through curves in one direction is `scx_make::loft_curves`, its first and last curve held G1 or G2 against an edge's face `scx_make::loft_curves_across` (row `PT37c`, Sampled [`Owed::BoundaryContinuity`](scx_num::cert::Owed::BoundaryContinuity)); an edge chain is `scx_make::chain_side`; a network's first and last curve of one direction held G1 or G2 `scx_make::gordon_across` (row `PT37d`, the cross curves kept exact; held curves both ways [`BridgeUnsupported::EdgeContinuity`] as in the pin) |
+//! | `boundary_network::boundary_surface` | [`boundary_surface`]: Coons (two curves each way) and Gordon (more), G0; a loft through curves in one direction is `scx_make::loft_curves`, its first and last curve held G1 or G2 against an edge's face `scx_make::loft_curves_across` (row `PT37c`, Sampled [`Owed::BoundaryContinuity`](scx_num::cert::Owed::BoundaryContinuity)); an edge chain is `scx_make::chain_side`; a network's first and last curves held G1 or G2 `scx_make::gordon_across` (row `PT37d`, the cross curves kept exact; held both ways G1, #23840) |
 //! | `boundary_network::boundary_join` | [`boundary_join`] |
-//! | `boundary_network::{SketchChain, Polyline, EdgeChain, EdgeFaces, resample, cuts_on, face_of, input_gap}` | not ported: [`CurveSource`] takes curves as [`scx_make::PatchSide`], points as [`CurveSource::Points`] (a cubic through them) and the patch's own certificate replaces `input_gap` |
+//! | `boundary_network::{SketchChain, EdgeChain, EdgeFaces, cuts_on, face_of, input_gap}` | not ported: [`CurveSource`] takes curves as [`scx_make::PatchSide`] and the patch's own certificate replaces `input_gap` |
+//! | `nurbs::network::sources::Polyline::new`, `resample` | `side_of` on [`CurveSource::Points`] (a cubic through them by chord length, repeated points dropped, past [`MAX_WIRE_POINTS`] resampled) and `resample` whole |
 //!
 //! Every surface is the core's, certified to its stations ([`Bridged::through`]); only a loft
 //! held against a face owes a proof ([`Owed::BoundaryContinuity`](scx_num::cert::Owed::BoundaryContinuity), its continuity is the
@@ -117,7 +118,7 @@ pub enum BridgeError {
         /// The v curves.
         vs: usize,
     },
-    /// A curve's points are not 2 to 10000 finite points.
+    /// A curve's points are not finite, or fewer than two distinct ones.
     Points {
         /// The curve.
         curve: usize,
@@ -133,6 +134,12 @@ pub enum BridgeError {
     /// A curve held G1 or G2 lies inside the network or the loft: continuity applies only to
     /// a first or last curve (the pin's "continuity applies only to a boundary curve").
     InnerHeld {
+        /// The curve.
+        curve: usize,
+    },
+    /// A curve not held G1 or G2 has a tangent strength other than 1 (the pin's "a tangent
+    /// strength applies only to a curve with G1 or G2").
+    StrengthUnheld {
         /// The curve.
         curve: usize,
     },
@@ -162,13 +169,6 @@ pub enum BridgeUnsupported {
         /// The boundaries.
         sides: usize,
     },
-    /// G1 or G2 on curves of both directions of a patch (the pin's "continuity conditions
-    /// on curves of both directions", Unsupported there too): the first held curve of the
-    /// second direction.
-    EdgeContinuity {
-        /// The curve.
-        curve: usize,
-    },
 }
 
 impl BridgeError {
@@ -195,9 +195,6 @@ impl fmt::Display for BridgeUnsupported {
                 f,
                 "a patch through {sides} boundaries needs a Gregory-type corner"
             ),
-            Self::EdgeContinuity { .. } => {
-                f.write_str("continuity held on curves of both directions of a patch is not built")
-            }
         }
     }
 }
@@ -244,13 +241,18 @@ impl fmt::Display for BridgeError {
                 f,
                 "a boundary surface takes 2 and 2 or at least 2 curves each way, not {us} and {vs}"
             ),
-            Self::Points { .. } => f.write_str("a curve's points are not 2 to 10000 finite points"),
+            Self::Points { .. } => {
+                f.write_str("a curve's points are not finite or are fewer than two distinct points")
+            }
             Self::NoSharedEdge => f.write_str("the two surfaces share no edge"),
             Self::NoFace { .. } => f.write_str(
                 "a curve held for continuity is not an edge or an edge chain: it has no face",
             ),
             Self::InnerHeld { .. } => {
                 f.write_str("a curve held for continuity lies inside the network or the loft")
+            }
+            Self::StrengthUnheld { .. } => {
+                f.write_str("a tangent strength applies only to a curve held G1 or G2")
             }
             Self::Unsupported(u) => write!(f, "not built: {u}"),
             Self::Frames(e) => write!(f, "the chain's frames: {e}"),
@@ -779,13 +781,67 @@ pub struct BoundaryCurve {
     pub source: CurveSource,
     /// The continuity with the face beside it, for an edge.
     pub order: EndOrder,
+    /// The tangent strength across it, for a curve held G1 or G2 (1 otherwise): a factor on
+    /// the length of the surface's tangent across the curve
+    /// ([`scx_make::AcrossFace::strength`]).
+    pub strength: f64,
+}
+
+/// Most points a curve through points follows; a longer list is resampled (the pin's
+/// `sources::MAX_WIRE_POINTS`).
+pub const MAX_WIRE_POINTS: usize = 400;
+
+/// At most `max` points evenly along the polyline `pts` by arc length, its ends kept (the
+/// pin's `sources::resample`).
+fn resample(pts: &[Point3], max: usize) -> Vec<Point3> {
+    if pts.len() <= max || max < 2 {
+        return pts.to_vec();
+    }
+    let mut cum = Vec::with_capacity(pts.len());
+    cum.push(0.0);
+    let mut total = 0.0;
+    for w in pts.windows(2) {
+        if let [a, b] = w {
+            total += a.distance(*b);
+            cum.push(total);
+        }
+    }
+    (0..max)
+        .filter_map(|i| {
+            let at = total * i as f64 / (max - 1) as f64;
+            let j = cum
+                .partition_point(|c| *c <= at)
+                .saturating_sub(1)
+                .min(pts.len().saturating_sub(2));
+            let (c0, c1) = (*cum.get(j)?, *cum.get(j + 1)?);
+            let w = if c1 > c0 {
+                ((at - c0) / (c1 - c0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (p, q) = (*pts.get(j)?, *pts.get(j + 1)?);
+            Some(p + (q - p) * w)
+        })
+        .collect()
 }
 
 fn side_of(k: usize, c: &BoundaryCurve, doc: Document) -> Result<PatchSide, BridgeError> {
     match &c.source {
         CurveSource::Side(s) => Ok(s.clone()),
         CurveSource::Points(pts) => {
-            if !(2..=10_000).contains(&pts.len()) || !pts.iter().all(|p| point_ok(*p)) {
+            // The pin's `Polyline::new`: points within 1e-9 of the one before dropped (the
+            // pin's constant), a long list resampled to `MAX_WIRE_POINTS`.
+            if !pts.iter().all(|p| point_ok(*p)) {
+                return Err(BridgeError::Points { curve: k });
+            }
+            let mut clean: Vec<Point3> = Vec::with_capacity(pts.len());
+            for &p in pts {
+                if clean.last().is_none_or(|q| q.distance(p) > 1e-9) {
+                    clean.push(p);
+                }
+            }
+            let pts = resample(&clean, MAX_WIRE_POINTS);
+            if pts.len() < 2 {
                 return Err(BridgeError::Points { curve: k });
             }
             let data: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
@@ -822,6 +878,7 @@ fn side_of(k: usize, c: &BoundaryCurve, doc: Document) -> Result<PatchSide, Brid
                                 edge: *e,
                             },
                             order: EndOrder::G0,
+                            strength: 1.0,
                         },
                         doc,
                     )
@@ -876,8 +933,8 @@ fn across_of(k: usize, c: &BoundaryCurve) -> Result<Option<(&Brep, Vec<EdgeId>)>
 /// more is a Gordon surface through the network (the pin's `network_surface`). Curves in one
 /// direction only are a loft (`scx_make::loft_curves`), whose first and last curve may be held
 /// G1 or G2 against the face beside its edge (`scx_make::loft_curves_across`, Sampled). The
-/// first and last curve of one direction of a network may be held likewise
-/// (`scx_make::gordon_across`, Sampled, two each way included); with the `v` curves held the
+/// first and last curves of a network may be held likewise (`scx_make::gordon_across`,
+/// Sampled, two each way included; both ways G1 only); with only the `v` curves held the
 /// families are swapped, so the patch's per-curve refusals count the `v` curves first. A
 /// sheet; its face and edges are new.
 ///
@@ -886,8 +943,8 @@ fn across_of(k: usize, c: &BoundaryCurve) -> Result<Option<(&Brep, Vec<EdgeId>)>
 /// [`BridgeError::Curves`] for fewer than two curves in a direction (or `u` empty);
 /// [`BridgeError::NoFace`] for a held curve that is not an edge or a chain;
 /// [`BridgeError::InnerHeld`] for a held curve that is neither first nor last;
-/// [`BridgeError::Unsupported`] for held curves in both directions of a network; the patch's
-/// refusals ([`BridgeError::Patch`]).
+/// [`BridgeError::StrengthUnheld`] for a strength other than 1 on a curve not held;
+/// the patch's refusals ([`BridgeError::Patch`]).
 pub fn boundary_surface(
     u: &[BoundaryCurve],
     v: &[BoundaryCurve],
@@ -895,6 +952,13 @@ pub fn boundary_surface(
 ) -> Result<Made<BoundaryFace>, BridgeError> {
     let doc = cx.doc;
     let plain = |face: FaceId| BoundaryFace { face, basis: None };
+    if let Some(curve) = u
+        .iter()
+        .chain(v)
+        .position(|c| c.strength != 1.0 && c.order == EndOrder::G0)
+    {
+        return Err(BridgeError::StrengthUnheld { curve });
+    }
     if v.is_empty() && u.len() >= 2 {
         // Curves in one direction: the skin through them (the pin's `network_surface` with no
         // cross curves, `S = P_u`), its first and last curve held against their faces.
@@ -915,21 +979,22 @@ pub fn boundary_surface(
             return Err(BridgeError::InnerHeld { curve: k + 1 });
         }
         let held = [
-            (across_of(0, first)?, first.order),
-            (across_of(u.len() - 1, end)?, end.order),
+            (across_of(0, first)?, first.order, first.strength),
+            (across_of(u.len() - 1, end)?, end.order, end.strength),
         ];
-        if held.iter().all(|(h, _)| h.is_none()) {
+        if held.iter().all(|(h, ..)| h.is_none()) {
             let m = scx_make::loft_curves(&sides, cx).map_err(BridgeError::Patch)?;
             return Ok(Made {
                 body: m.body,
                 faces: plain(m.faces.face),
             });
         }
-        let across = held.each_ref().map(|(h, order)| {
+        let across = held.each_ref().map(|(h, order, strength)| {
             h.as_ref().map(|(body, edges)| AcrossFace {
                 body,
                 edges,
                 order: *order,
+                strength: *strength,
             })
         });
         let m = scx_make::loft_curves_across(&sides, across, cx).map_err(BridgeError::Patch)?;
@@ -948,13 +1013,6 @@ pub fn boundary_surface(
         });
     }
     let is_held = |c: &BoundaryCurve| c.order != EndOrder::G0;
-    if u.iter().any(is_held)
-        && let Some(l) = v.iter().position(is_held)
-    {
-        return Err(BridgeError::Unsupported(
-            BridgeUnsupported::EdgeContinuity { curve: u.len() + l },
-        ));
-    }
     if u.iter().chain(v).any(is_held) {
         return held_network(u, v, cx);
     }
@@ -983,30 +1041,22 @@ pub fn boundary_surface(
     })
 }
 
-/// A network with a first or last curve of one direction held G1 or G2
-/// (`scx_make::gordon_across`, row `PT37d`): the held direction taken as the u-curves (the
-/// pin swaps the families likewise), its inner curves refused if held.
+/// A network with a first or last curve held G1 or G2 (`scx_make::gordon_across`, row
+/// `PT37d`), its inner curves refused if held. Held in one direction, that direction is taken
+/// as the u-curves (the pin swaps the families likewise); held both ways, as given (#23840).
 fn held_network(
     u: &[BoundaryCurve],
     v: &[BoundaryCurve],
     cx: &mut Cx<'_>,
 ) -> Result<Made<BoundaryFace>, BridgeError> {
     let doc = *cx.doc;
-    // (curves, index of its first curve) of the held direction, then of the other.
-    let v_held = v.iter().any(|c| c.order != EndOrder::G0);
-    let ((hu, hu0), (hv, hv0)) = if v_held {
+    let held = |cs: &[BoundaryCurve]| cs.iter().any(|c| c.order != EndOrder::G0);
+    // (curves, index of its first curve) of the first direction, then of the other.
+    let ((hu, hu0), (hv, hv0)) = if held(v) && !held(u) {
         ((v, u.len()), (u, 0))
     } else {
         ((u, 0), (v, u.len()))
     };
-    let last = hu.len() - 1;
-    if let Some(k) = hu
-        .iter()
-        .enumerate()
-        .position(|(k, c)| k != 0 && k != last && c.order != EndOrder::G0)
-    {
-        return Err(BridgeError::InnerHeld { curve: hu0 + k });
-    }
     let sides = |cs: &[BoundaryCurve], at: usize| -> Result<Vec<PatchSide>, BridgeError> {
         cs.iter()
             .enumerate()
@@ -1014,23 +1064,26 @@ fn held_network(
             .collect()
     };
     let (us, vs) = (sides(hu, hu0)?, sides(hv, hv0)?);
-    let (Some(first), Some(end)) = (hu.first(), hu.last()) else {
-        return Err(BridgeError::Curves {
-            us: u.len(),
-            vs: v.len(),
-        });
+    let faces = [held_ends(hu, hu0, u, v)?, held_ends(hv, hv0, u, v)?];
+    let order = |cs: &[BoundaryCurve], e: usize| {
+        let c = if e == 0 { cs.first() } else { cs.last() };
+        c.map_or(EndOrder::G0, |c| c.order)
     };
-    let held = [
-        (across_of(hu0, first)?, first.order),
-        (across_of(hu0 + last, end)?, end.order),
-    ];
-    let across = held.each_ref().map(|(h, order)| {
-        h.as_ref().map(|(body, edges)| AcrossFace {
-            body,
-            edges,
-            order: *order,
-        })
-    });
+    let strength = |cs: &[BoundaryCurve], e: usize| {
+        let c = if e == 0 { cs.first() } else { cs.last() };
+        c.map_or(1.0, |c| c.strength)
+    };
+    let mut across: [[Option<AcrossFace<'_>>; 2]; 2] = [[None, None], [None, None]];
+    for ((f, cs), slots) in faces.iter().zip([hu, hv]).zip(&mut across) {
+        for (e, (h, slot)) in f.iter().zip(slots.iter_mut()).enumerate() {
+            *slot = h.as_ref().map(|(body, edges)| AcrossFace {
+                body,
+                edges,
+                order: order(cs, e),
+                strength: strength(cs, e),
+            });
+        }
+    }
     let m = scx_make::gordon_across(&us, &vs, across, cx).map_err(BridgeError::Patch)?;
     Ok(Made {
         body: m.body,
@@ -1039,6 +1092,32 @@ fn held_network(
             basis: m.faces.basis,
         },
     })
+}
+
+/// The faces held at the first and last of `cs` (curve `at` the first), refusing a held inner
+/// curve; `u` and `v` for the count refusal.
+#[allow(clippy::type_complexity)]
+fn held_ends<'c>(
+    cs: &'c [BoundaryCurve],
+    at: usize,
+    u: &[BoundaryCurve],
+    v: &[BoundaryCurve],
+) -> Result<[Option<(&'c Brep, Vec<EdgeId>)>; 2], BridgeError> {
+    let last = cs.len().saturating_sub(1);
+    if let Some(k) = cs
+        .iter()
+        .enumerate()
+        .position(|(k, c)| k != 0 && k != last && c.order != EndOrder::G0)
+    {
+        return Err(BridgeError::InnerHeld { curve: at + k });
+    }
+    let (Some(first), Some(end)) = (cs.first(), cs.last()) else {
+        return Err(BridgeError::Curves {
+            us: u.len(),
+            vs: v.len(),
+        });
+    };
+    Ok([across_of(at, first)?, across_of(at + last, end)?])
 }
 
 /// `made` sewn into `target` along the edges they share (the pin's `boundary_join`): one body,

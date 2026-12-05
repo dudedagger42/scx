@@ -33,6 +33,9 @@ pub enum Part {
         /// Where the fold was found, in the source's uv.
         at: Point2,
     },
+    /// A surface of revolution's offset passed the radius of curvature of every piece of its
+    /// meridian: the whole face collapses (the pin's WR-567 `OffsetCollapses`).
+    Everywhere,
 }
 
 impl Part {
@@ -45,6 +48,7 @@ impl Part {
             Self::Apex => "cone apex",
             Self::Round => "round's radius",
             Self::Fold { .. } => "fold",
+            Self::Everywhere => "collapses everywhere",
         }
     }
 }
@@ -311,6 +315,9 @@ pub enum NetWhy {
     /// The offset's fitted net is not certified within the approximation tolerance over its
     /// box, or the box is not proved free of folds.
     Uncertified,
+    /// A moved round's fitted net is farther from the round moved along its normals than a
+    /// tenth of the zone, at a point that judges it (row `PF742`).
+    Apart,
 }
 
 /// Why a blend is not carried through an offset ([`OffsetUnsupported::Blend`]).
@@ -320,9 +327,11 @@ pub enum BlendWhy {
     /// The blend face is asked with a distance other than both its supports': its offset
     /// alone is no blend of its supports.
     Distance,
-    /// Every support moves by one distance and the section is not a constant circle: its
-    /// offset is the blend's [`Definition::Offset`](scx_surface::Definition::Offset), not
-    /// built here yet.
+    /// Every support moves by one distance and the blend is one that is not moved in place:
+    /// - a chamfer stored by its definition (a straight section): it is not tangent to its
+    ///   supports, so its moved rails are not its net's rows, and their meets are not built;
+    /// - a smooth round (G2 or higher): it parts from its supports so slowly beside its rails
+    ///   that the check can't tell a moved net from one that crosses them (row `PF918`).
     NotExact,
     /// The blend meets another blend (a chain or a corner), and they are not a chain of rounds
     /// that all follow the asked faces.
@@ -334,8 +343,20 @@ pub enum BlendWhy {
     /// The supports no longer meet in one edge after the offset.
     NoEdge,
     /// Something stands over the blend on its flat support (a boss past a rounded edge), and
-    /// it does not come off the body, or go back on the drafted one, whole.
+    /// it does not come off the body, move with a moved support, or go back on the drafted
+    /// or moved one, whole.
     Standing,
+}
+
+/// How two loops of a face of the offset meet without crossing ([`OffsetError::WallsTouch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WallContact {
+    /// They run along one another.
+    RunAlong,
+    /// They meet without crossing: tangent, or coming up to one another and going back on
+    /// the same side.
+    Touch,
 }
 
 /// Why a shell is not built ([`OffsetUnsupported::Shell`]).
@@ -542,15 +563,21 @@ pub enum OffsetError {
     /// its recorded size and section (research 80 `OF6`). A context frame: the cause through
     /// [`std::error::Error::source`].
     Reblend(InsertError),
-    /// A blend face [`Join::Round`](crate::Join::Round) made folds: its normal `Su x Sv`
-    /// reverses over part of the face, so its area would count the fold twice while its
-    /// volume cancels it (research 80 `OF14`; the stations are built injective by `BL44`).
-    /// The face is in the blended body, which is dropped.
-    Fold {
-        /// The folded face.
-        face: FaceId,
-        /// The first sample found on the minority side of the normal, in the face's uv.
-        at: Point2,
+    /// The tube [`Join::Round`](crate::Join::Round) caps a parting edge with folds over
+    /// itself: past a radius of curvature of the edge on the offset's side
+    /// ([`scx_bodyq::tube_regularity`], the pin's #13685 refusal). Its round's face would
+    /// count the fold twice in its area while its volume cancels it.
+    TubeFolds {
+        /// The edge.
+        edge: EdgeId,
+        /// The largest tube radius proved regular, where one of the sizes tried is.
+        largest: Option<Length>,
+    },
+    /// The tube about a parting edge is neither proved regular nor proved to fold within
+    /// [`scx_bodyq::tube_regularity`]'s halvings.
+    TubeNotCertified {
+        /// The edge.
+        edge: EdgeId,
     },
     /// The shell's Boolean of the body and its offset (where the rim is not one face gaining
     /// one hole: open faces that meet, an open face of several loops or with a pole) is
@@ -580,9 +607,43 @@ pub enum OffsetError {
         /// How far the face could move and still meet the side.
         largest: Length,
     },
+    /// A moved face's new surface passes a kept cylinder or cone it crossed at `vertex`, a
+    /// corner of three faces whose third is a plane: no common point of the two near the
+    /// corner, so the wall would have to be cut back or closed (the pin's `SideMissesFace`,
+    /// #18252; [`scx_local::missed_wall`]).
+    MissesWall {
+        /// The moved face, of the input.
+        face: FaceId,
+        /// The kept wall.
+        wall: FaceId,
+        /// Their corner.
+        vertex: VertexId,
+        /// A certified distance from `vertex`, mm, within which the new surface and `wall`
+        /// have no common point.
+        clear: f64,
+    },
+    /// Two loops of a plane face of the offset touch without crossing, or run along one
+    /// another: the offset walls they come from meet there along a line, so the offset pinches
+    /// to nothing and bounds no solid (the pin's `WallsTouch`, solidcore#1442).
+    WallsTouch {
+        /// The face, of the offset body the join built.
+        face: FaceId,
+        /// How the loops meet.
+        contact: WallContact,
+    },
 }
 
 impl OffsetError {
+    /// Whether this is a change of topology the join cannot follow: the routes that take
+    /// another way past one ([`OffsetUnsupported::TopologyChanges`], or walls that touch)
+    /// read it so.
+    pub(crate) const fn changes_topology(&self) -> bool {
+        matches!(
+            self,
+            Self::Unsupported(OffsetUnsupported::TopologyChanges { .. }) | Self::WallsTouch { .. }
+        )
+    }
+
     /// The cause's kind.
     #[must_use]
     pub const fn kind(&self) -> ErrorKind {
@@ -598,10 +659,14 @@ impl OffsetError {
             | Self::AllOpen
             | Self::FaceCloses { .. }
             | Self::PastSide { .. }
+            | Self::MissesWall { .. }
+            | Self::WallsTouch { .. }
             | Self::NoSolid => ErrorKind::Refused,
             Self::Defect(_) => ErrorKind::Defect,
             Self::Faces(e) => e.kind(),
-            Self::Unsupported(_) | Self::Fold { .. } => ErrorKind::Unsupported,
+            Self::Unsupported(_) | Self::TubeFolds { .. } | Self::TubeNotCertified { .. } => {
+                ErrorKind::Unsupported
+            }
             Self::Exhausted => ErrorKind::Exhausted,
             Self::Local(e) => e.kind(),
             Self::Round(e) | Self::Reblend(e) => e.kind(),
@@ -640,11 +705,14 @@ impl OffsetError {
             Self::Local(_) => "offset_local",
             Self::Round(_) => "offset_round",
             Self::Reblend(_) => "offset_reblend",
-            Self::Fold { .. } => "offset_blend_fold",
+            Self::TubeFolds { .. } => "offset_tube_folds",
+            Self::TubeNotCertified { .. } => "offset_tube_not_certified",
             Self::Boolean(_) => "offset_boolean",
             Self::Stopped => "offset_stopped",
             Self::FaceCloses { .. } => "offset_face_closes",
             Self::PastSide { .. } => "offset_past_side",
+            Self::MissesWall { .. } => "offset_misses_wall",
+            Self::WallsTouch { .. } => "offset_walls_touch",
         }
     }
 }
@@ -681,10 +749,20 @@ impl fmt::Display for OffsetError {
             Self::Round(_) => f.write_str("the round join's tubes and balls could not be built"),
             Self::Reblend(_) => f.write_str("a blend could not be made again on the offset"),
             Self::Boolean(_) => f.write_str("the shell's Boolean with the offset was refused"),
-            Self::Fold { at, .. } => write!(
-                f,
-                "the round's blend face folds near uv ({}, {})",
-                at.x, at.y
+            Self::TubeFolds { largest, .. } => match largest {
+                Some(r) => write!(
+                    f,
+                    "the round's tube about an edge folds over itself; the largest radius proved \
+                     regular there is {} mm",
+                    r.mm()
+                ),
+                None => f.write_str(
+                    "the round's tube about an edge folds over itself; no radius tried is \
+                     proved regular",
+                ),
+            },
+            Self::TubeNotCertified { .. } => f.write_str(
+                "the round's tube about an edge is not proved regular or folding",
             ),
             Self::FaceCloses { largest, .. } => write!(
                 f,
@@ -696,6 +774,18 @@ impl fmt::Display for OffsetError {
                 "a face moves past where its neighbouring face ends: it can move at most {}",
                 largest.mm()
             ),
+            Self::MissesWall { clear, .. } => write!(
+                f,
+                "a kept wall never meets a moved face's new surface: they are apart within {clear} of their corner"
+            ),
+            Self::WallsTouch { contact, .. } => f.write_str(match contact {
+                WallContact::RunAlong => {
+                    "two loops of an offset face run along one another, so the offset walls would meet there"
+                }
+                WallContact::Touch => {
+                    "two loops of an offset face touch without crossing, so the offset walls would meet there"
+                }
+            }),
         }
     }
 }

@@ -80,6 +80,8 @@ use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_surface::{Definition, Surface};
 
+use crate::consumed::shell_without_consumed;
+use crate::drop::{collapsing, hollow_dropped};
 use crate::error::{
     OffsetDefect, OffsetError, OffsetFacesError, OffsetSurfaceError, OffsetUnsupported, ShellWhy,
 };
@@ -193,7 +195,11 @@ pub fn shell(
     // A refusal where a flat open face is smooth to a wall that stays: the wall is bridged
     // to the open plane (`bridge`).
     let hollowed = |body: &Brep, cx: &mut Cx<'_>| match hollow(body, open, thickness, join, cx) {
-        Err(e) if t < 0.0 && join == Join::Extend && e.kind() == ErrorKind::Unsupported => {
+        Err(e)
+            if t < 0.0
+                && join == Join::Extend
+                && (e.kind() == ErrorKind::Unsupported || e.changes_topology()) =>
+        {
             crate::bridge::shell_bridged(body, open, thickness, cx)?.ok_or(e)
         }
         done => done,
@@ -247,14 +253,46 @@ fn one_dome(body: &Brep, open: &[FaceId], cx: &Cx<'_>) -> Option<(Brep, Changes)
     if !splits {
         return None;
     }
+    // The vertices the split leaves on the dome's rim go with it: left there, the wall's new
+    // rim would have to pass them one by one.
+    let split = |v: scx_brep::Vertex<'_>| {
+        v.edges()
+            .any(|e| e.fins().all(|fin| ball(fin.face).is_some()))
+    };
     let kept: BTreeSet<EdgeId> = body
         .edges()
-        .filter(|e| e.fins().any(|fin| ball(fin.face).is_none()))
+        .filter(|e| {
+            let rim = e.fins().any(|fin| ball(fin.face).is_some());
+            e.fins().any(|fin| ball(fin.face).is_none())
+                && !(rim && (split(e.start()) || split(e.end())))
+        })
         .map(scx_brep::Edge::id)
         .collect();
     let mut draft = body.edit();
+    // Across the split first, so that the sphere's own seam is what is left where one edge of
+    // several has to be: a seam that runs aslant, or ends on the wall's new rim, would be in
+    // the rim's way.
+    let mut merged = false;
+    for e in body.edges().filter(|e| !kept.contains(&e.id())) {
+        let across: Vec<Point2> = e
+            .fins()
+            .filter(|fin| ball(fin.face).is_some())
+            .filter_map(|fin| body.face(fin.face))
+            .flat_map(|f| f.uses().filter(|u| u.edge().id() == e.id()))
+            .filter_map(|u| match u.geom() {
+                UseGeom::Pcurve { curve, interval } => Some(curve.point(interval.mid())),
+                UseGeom::Point(_) => None,
+            })
+            .collect();
+        let seam = across
+            .first()
+            .is_some_and(|p| across.iter().any(|q| (*q - *p).length() > 1e-7));
+        if !seam && draft.edge(e.id()).is_some() {
+            merged |= draft.merge_faces_across(e.id(), &kept, cx.doc).is_ok();
+        }
+    }
     let healed = draft.heal(&kept, cx.doc).ok()?;
-    if healed.faces.is_empty() {
+    if !merged && healed.faces.is_empty() {
         return None;
     }
     draft.finish(cx.doc).ok()
@@ -309,6 +347,14 @@ pub(crate) fn hollow(
     if asks.is_empty() {
         return Err(OffsetError::AllOpen);
     }
+    // An inward wall past a round's radius drops the round from the cavity's source, decided
+    // from the faces' closed forms (the pin's collapsed-face drop, the `drop` module).
+    if t < 0.0 && join == Join::Extend {
+        let dropped = collapsing(body, &asks, cx)?;
+        if !dropped.is_empty() {
+            return hollow_dropped(body, &opened, &dropped, thickness, cx);
+        }
+    }
     let other = match offset_faces_by(body, &asks, join, cx) {
         Ok(other) => other,
         // The walls just meet: the cavity is flat, a set of no volume, and the body less it
@@ -349,7 +395,12 @@ pub(crate) fn hollow(
                 // (research 80 `OF15`, `terms`).
                 None => match shell_without_pins(body, &opened, thickness, cx)? {
                     Some(done) => Ok(done),
-                    None => by_terms(body, &opened, t, cx)?.ok_or_else(|| wall(e, thickness)),
+                    // A protrusion beyond a shoulder the wall consumes (`consumed`, the pin's
+                    // regularized inner source).
+                    None => match shell_without_consumed(body, &opened, thickness, cx)? {
+                        Some(done) => Ok(done),
+                        None => by_terms(body, &opened, t, cx)?.ok_or_else(|| wall(e, thickness)),
+                    },
                 },
             };
         }
@@ -371,7 +422,10 @@ pub(crate) fn hollow(
             )?;
             let done = match regions {
                 Some(done) => Some(done),
-                None => shell_without_pins(body, &opened, thickness, cx)?,
+                None => match shell_without_pins(body, &opened, thickness, cx)? {
+                    Some(done) => Some(done),
+                    None => shell_without_consumed(body, &opened, thickness, cx)?,
+                },
             };
             return done.ok_or_else(|| wall(e, thickness));
         }
@@ -399,9 +453,7 @@ pub(crate) fn hollow(
         // The cavity's wall reaches past an open face (an L-block open at its step): the
         // direct write's faces pass through each other, and the Boolean is the shell's
         // definition (research 74 §94).
-        Err(OffsetError::Unsupported(OffsetUnsupported::TopologyChanges { .. })) => {
-            by_boolean(body, &other, &opened, t, work, cx)
-        }
+        Err(e) if e.changes_topology() => by_boolean(body, &other, &opened, t, work, cx),
         Err(e) => Err(e),
     }
 }
@@ -740,6 +792,7 @@ fn reshapes(e: &OffsetError) -> bool {
     matches!(
         e,
         OffsetError::Unsupported(OffsetUnsupported::TopologyChanges { .. })
+            | OffsetError::WallsTouch { .. }
             | OffsetError::Local(LocalError::Refused(LocalRefusal::Replace(
                 ReplaceRefusal::ConePastApex { .. }
             )))
@@ -759,7 +812,7 @@ pub(crate) const fn collapses(e: &OffsetError) -> bool {
 }
 
 /// The offset's refusal as the shell's: a collapse is the wall's room.
-fn wall(e: OffsetError, thickness: Length) -> OffsetError {
+pub(crate) fn wall(e: OffsetError, thickness: Length) -> OffsetError {
     let asked = Length::from_mm(thickness.mm().abs());
     match e {
         OffsetError::Collapses { short } => OffsetError::WallTooThin {

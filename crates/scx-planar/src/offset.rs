@@ -40,12 +40,17 @@ use scx_num::certified::Verdict;
 use scx_num::error::ErrorKind;
 use scx_num::fmath;
 use scx_num::frame::Sense;
+use scx_num::units::Resolution;
 use scx_num::vector2d::{Point2, Vec2};
 
 use crate::cert::Iv;
 use crate::error::{LoopId, SegmentRef};
 use crate::region::Region;
 use crate::segment::Segment;
+
+mod past;
+
+pub use past::{Above, PastError, PlanRef};
 
 /// The draft: an angle from the vertical, positive inward (the region narrows as it
 /// rises), negative outward. Only `|angle| < 90°` is a draft.
@@ -329,6 +334,7 @@ impl core::error::Error for OffsetError {}
 pub struct Offset {
     slope: f64,
     tol: f64,
+    res: Resolution,
     scale: f64,
     rings: Vec<Ring>,
     pieces: Vec<Piece>,
@@ -364,6 +370,7 @@ pub fn offset_within(region: &Region, draft: Draft, corner: Corner, reach: f64) 
     let mut o = Offset {
         slope: draft.slope(),
         tol,
+        res: region.resolution(),
         scale: scale.max(tol),
         rings: Vec::new(),
         pieces: Vec::new(),
@@ -632,14 +639,23 @@ impl Offset {
             let t_in = tangent_at(a, true);
             let t_out = tangent_at(b, false);
             let (n_in, n_out) = (t_in.perp(), t_out.perp());
-            let turn = t_in.cross(t_out);
+            let mut turn = t_in.cross(t_out);
+            // A cusp (the tangent reverses) has no turn to read by the cross product: it turns
+            // a half turn, to the left where the region between the pieces is the wedge of
+            // angle 0 (a horn, convex) and to the right where it is all but that wedge.
+            let cusp = t_in.dot(t_out) < 0.0 && turn.abs() <= ang_tol;
+            if cusp {
+                turn = cusp_turn(a, b);
+            }
             let smooth = t_in.dot(t_out) > 0.0 && turn.abs() <= ang_tol;
             let gap = turn * dir < 0.0;
             let next = |o: &Self| o.pieces.len();
             let car_b = carrier(b);
             if smooth {
                 self.push_vert(left, next(self), p, Vert::Smooth { n: n_in });
-            } else if !gap || corner == Corner::Extend {
+            } else if !gap || corner == Corner::Extend || (corner == Corner::Tangent && cusp) {
+                // A cusp under `Tangent` has two parallel straight pieces, which never meet:
+                // its carriers are read as `Extend`'s, whose parting at once is the event.
                 let kind = meet_kind(&self.piece_car(left), &car_b, p);
                 self.push_vert(left, next(self), p, kind);
             } else if corner == Corner::Round {
@@ -1145,6 +1161,9 @@ impl Offset {
     /// found is the first of all the candidates.
     fn find_first(&self, zmin: f64) -> Option<Event> {
         let dir = self.slope.signum();
+        if let Some(event) = self.parts_at_once(dir) {
+            return Some(event);
+        }
         // Past the reach where a moved point's rounding (≈ 64ε·|d|) exceeds the
         // resolution, no meeting can be told from a near miss; and past the asked reach
         // (and its resolution) nothing is wanted.
@@ -1193,6 +1212,27 @@ impl Offset {
         }
     }
 
+    /// The [`EventKind::Apart`] of a joint whose carriers touch at height 0 and part at once
+    /// along the draft (the tip of a horn drafted outward: two circles touching there, whose
+    /// radii then move the wrong way for them to meet). Its root is at 0, which the search
+    /// below leaves out as a condition already holding at the start; here the sign of the
+    /// chord just past 0 is proved negative in intervals.
+    fn parts_at_once(&self, dir: f64) -> Option<Event> {
+        let step = 1e-6 * self.scale * dir;
+        self.verts.iter().enumerate().find_map(|(v, vx)| {
+            if !matches!(vx.kind, Vert::Meet { .. }) {
+                return None;
+            }
+            let poly = Poly::Chord { vert: v };
+            let at = self.eval::<Iv>(poly, Iv::exact(0.0))?;
+            let past = self.eval::<Iv>(poly, Iv::exact(step))?;
+            let holds = at.0.lo <= 0.0 && at.0.hi >= 0.0;
+            (holds && past.neg_sign() == Verdict::Yes)
+                .then(|| self.event_at(poly, What::Apart { vert: v }, 0.0))
+                .flatten()
+        })
+    }
+
     /// The event a candidate root makes, if it is certified and verified.
     fn event_at(&self, poly: Poly, what: What, r: f64) -> Option<Event> {
         let (bracket, proved) = self.certify(poly, r)?;
@@ -1201,7 +1241,8 @@ impl Offset {
         let t = self.slope;
         let (lo, hi) = (bracket[0] / t, bracket[1] / t);
         Some(Event {
-            height: r / t,
+            // (`+ 0.0` turns a -0 into 0)
+            height: r / t + 0.0,
             bracket: if lo <= hi { [lo, hi] } else { [hi, lo] },
             proved,
             kind,
@@ -1865,6 +1906,30 @@ fn meet_kind(a: &Carrier, b: &Carrier, p: V) -> Vert {
             sgn: if p.sub(m).dot(u) < 0.0 { -1.0 } else { 1.0 },
         },
         None => Vert::LineLine,
+    }
+}
+
+/// The turn at a cusp where `a` ends and `b` starts, +1 or -1 (0 where the pieces agree to
+/// second order, which no draft separates): in the frame of `b`'s tangent `t` and left normal
+/// the piece `b` leans by `k_b s^2 / 2` at distance `s` along it and `a`, run back from the
+/// tip, by `-k_a s^2 / 2` (`k` the signed curvature of travel, positive turning left). The
+/// region is between them (a horn, convex, +1) where `a` leans further left than `b`, that is
+/// where `k_a + k_b < 0`.
+fn cusp_turn(a: &Segment, b: &Segment) -> f64 {
+    let curvature = |seg: &Segment| match *seg {
+        Segment::Arc { .. } | Segment::Circle { .. } => match carrier(seg) {
+            Carrier::Circle { r, s, .. } if r > 0.0 => s / r,
+            _ => 0.0,
+        },
+        _ => 0.0,
+    };
+    let k = curvature(a) + curvature(b);
+    if k < 0.0 {
+        1.0
+    } else if k > 0.0 {
+        -1.0
+    } else {
+        0.0
     }
 }
 

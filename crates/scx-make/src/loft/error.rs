@@ -122,6 +122,120 @@ pub enum LoftRefusal {
         /// Which section.
         section: usize,
     },
+    /// A connector has no point on a section: a segment that is not there, a fraction of it
+    /// outside 0 to 1, or no point given ([`Loft::with_connectors`](super::Loft::with_connectors)).
+    ConnectorOffSection {
+        /// Which connector.
+        connector: usize,
+        /// Which section.
+        section: usize,
+    },
+    /// Two connectors meet on a section, but not on every one.
+    ConnectorsCoincide {
+        /// The earlier connector.
+        first: usize,
+        /// The later.
+        second: usize,
+        /// Which section.
+        section: usize,
+    },
+    /// Two connectors come round, or along, a section in another order than the first one.
+    ConnectorsCross {
+        /// The earlier connector.
+        first: usize,
+        /// The later.
+        second: usize,
+        /// Which section.
+        section: usize,
+    },
+    /// A connector and a rail come round a section in another order than round the first, or meet
+    /// on some sections only.
+    ConnectorCrossesRail {
+        /// Which connector.
+        connector: usize,
+        /// Which rail.
+        rail: usize,
+        /// Which section.
+        section: usize,
+    },
+    /// Two rails come round a section with connectors in another order than round the first.
+    RailsCross {
+        /// The earlier rail.
+        first: usize,
+        /// The later.
+        second: usize,
+        /// Which section.
+        section: usize,
+    },
+    /// A connector is at the end of an open section, but not of every one
+    /// ([`loft_open`](super::loft_open)).
+    ConnectorAtEnd {
+        /// Which connector.
+        connector: usize,
+        /// A section it is at the end of.
+        section: usize,
+    },
+    /// A [`Leave`](super::Leave)'s strength is not a number above 0 and below
+    /// [`LEAVE_STRENGTH_BELOW`](super::LEAVE_STRENGTH_BELOW).
+    LeaveStrength {
+        /// Which end.
+        end: End,
+        /// The strength given.
+        value: f64,
+    },
+    /// A [`Leave`](super::Leave)'s angle is not a number within
+    /// [`LEAVE_MOST_ANGLE`](super::LEAVE_MOST_ANGLE) either way.
+    LeaveAngle {
+        /// Which end.
+        end: End,
+        /// The angle given (radians).
+        value: f64,
+    },
+    /// An end with an angle or a strength beside one square to its section.
+    LeaveBesideSquare,
+    /// An angle at an end section whose control points do not lie in one plane, or that
+    /// sweeps no area about its normal.
+    LeaveOffPlane {
+        /// Which end.
+        end: End,
+    },
+    /// The loft leaves an end along the section's plane, or its angle turns a corner of it
+    /// into the plane: no side to turn towards.
+    LeaveTurnedFlat {
+        /// Which end.
+        end: End,
+    },
+    /// The walls of a loft with an angle or a strength at an end are not proved free of
+    /// zero normals: they may fold.
+    LeaveFolds {
+        /// Whether the first end's leave is not the default.
+        first: bool,
+        /// Whether the last end's leave is not the default.
+        last: bool,
+    },
+    /// An angle or a strength on a sheet lofted at a degree below the cubic across its
+    /// sections ([`loft_sheet`](super::loft_sheet)).
+    LeaveDegree {
+        /// The degree asked.
+        degree: usize,
+        /// How many sections.
+        sections: usize,
+    },
+    /// An angle or a strength on a loft that is not a plain loft through sections (rails,
+    /// guides, spirals, or to a point).
+    LeaveNotPlain,
+    /// A point given on a loft's section is not on it: a segment that is not there, a fraction
+    /// outside 0 to 1 or not a number, or (at an end) not on the loft's end within the model
+    /// tolerance.
+    PointOffSection {
+        /// Which section.
+        section: usize,
+    },
+    /// The loft has no derivative along or across an end section at a point of it.
+    EndNoDerivative {
+        /// Which end.
+        end: End,
+    },
     /// Two rails meet a section at one point (within the resolution).
     RailsMeet {
         /// Which section.
@@ -166,6 +280,15 @@ pub enum LoftRefusal {
         /// Which segment.
         segment: usize,
     },
+    /// The walls and caps enclose their volume on the wrong side: the sections run one way at
+    /// the first and the other way over most of the loft. [`loft`](super::loft) has then been made
+    /// both ways round; a loft to a point or along rails or guides is made one way only.
+    InsideOut,
+    /// Sections on parallel planes whose skin at their chord lengths leaves the slab beside an
+    /// end section and comes back through that section's inside, so the wall would cross the end
+    /// face, while the skin at the planes' heights swings farther out of the slab or the
+    /// sections' box than it.
+    BackThroughEnd,
     /// A loft to a point's apex is not past the last section's plane along the loft: within
     /// the resolution of it, or behind it ([`loft_to_point`](super::loft_to_point)).
     ApexNotAhead,
@@ -201,6 +324,63 @@ pub enum LoftRefusal {
         /// The later section.
         section: usize,
     },
+    /// A lofted sheet's degree across its sections is not 1, 2 or 3
+    /// ([`loft_sheet`](super::loft_sheet)).
+    Degree {
+        /// The degree given.
+        degree: usize,
+    },
+    /// A lofted sheet's section does not have as many curves as the first, or has none.
+    Count {
+        /// Which section.
+        section: usize,
+        /// How many curves it has.
+        count: usize,
+    },
+    /// A lofted sheet's sections have more curves in all than
+    /// [`MAX_SECTION_CURVES`](super::MAX_SECTION_CURVES).
+    TooManyCurves {
+        /// How many they have.
+        count: usize,
+    },
+    /// A curve of a lofted sheet's section does not end where the next one starts, within the
+    /// resolution.
+    Gap {
+        /// Which section.
+        section: usize,
+        /// Which curve.
+        curve: usize,
+    },
+    /// A curve of a lofted sheet's section has no exact NURBS form.
+    Form {
+        /// Which section.
+        section: usize,
+        /// Which curve.
+        curve: usize,
+    },
+    /// Some of a lofted sheet's sections are closed and others are not.
+    Mixed {
+        /// The first section unlike the ones before it.
+        section: usize,
+    },
+    /// A closed rational section whose weight changes round it by another factor than the
+    /// first one's: the skin's two ends would be one curve at different parameters.
+    Seam {
+        /// Which section.
+        section: usize,
+    },
+    /// A lofted sheet's sections meet at a point inside it, or at an end of some of them
+    /// only: its faces would touch themselves there.
+    SectionsMeet {
+        /// The parameters of the skin there, along the sections and across them.
+        at: [f64; 2],
+    },
+    /// A flat wall of a lofted sheet has no area or folds over itself: the sections run
+    /// against each other along it.
+    Folded {
+        /// The parameters of the skin at the wall's low corner.
+        at: [f64; 2],
+    },
     /// A rail's parameters at the sections of a loft with a section in space do not run one
     /// way: it turns back between sections.
     RailTurnsBack {
@@ -221,6 +401,44 @@ pub enum LoftRefusal {
     NoTravel {
         /// The common parameter.
         f: f64,
+    },
+    /// A loft along a centerline whose pieces meet at a corner: they have to meet tangent.
+    CenterlineCorner {
+        /// The fraction of the centerline's length at the corner.
+        fraction: f64,
+    },
+    /// A loft along a centerline that does not reach section `section`'s plane.
+    CenterlineMissesPlane {
+        /// The section.
+        section: usize,
+    },
+    /// A centerline that meets section `section`'s plane at two places as near the section's
+    /// middle as each other (within the resolution).
+    CenterlineTie {
+        /// The section.
+        section: usize,
+    },
+    /// A centerline that does not meet the sections' planes in their order, one way along it.
+    CenterlineOrder,
+    /// A capped loft's section is not closed, or its last section is its first: there is no
+    /// end to cap ([`loft_capped`](super::loft_capped)).
+    CapOpen,
+    /// A capped loft's end section does not lie in a plane, so no plane caps it.
+    CapOffPlane {
+        /// Which end.
+        end: End,
+    },
+    /// A capped loft's sections all lie in one plane: the loft has no depth to cap (the pin's
+    /// "cannot cap a planar loft").
+    CapFlat,
+    /// A capped loft's section with no loops, or not as many loops (its outer one and its
+    /// holes) as the first section ([`loft_capped_loops`](super::loft_capped_loops)): its
+    /// holes cannot be paired with the first section's.
+    Loops {
+        /// The section.
+        section: usize,
+        /// Its loops.
+        count: usize,
     },
 }
 
@@ -304,6 +522,24 @@ impl LoftError {
             Self::Refused(LoftRefusal::Rails { .. }) => "loft_rail_count",
             Self::Refused(LoftRefusal::RailCrossing { .. }) => "loft_rail_crossing",
             Self::Refused(LoftRefusal::OffSection { .. }) => "loft_rail_off_section",
+            Self::Refused(LoftRefusal::ConnectorOffSection { .. }) => "loft_connector_off_section",
+            Self::Refused(LoftRefusal::ConnectorsCoincide { .. }) => "loft_connectors_coincide",
+            Self::Refused(LoftRefusal::ConnectorsCross { .. }) => "loft_connectors_cross",
+            Self::Refused(LoftRefusal::ConnectorCrossesRail { .. }) => {
+                "loft_connector_crosses_rail"
+            }
+            Self::Refused(LoftRefusal::RailsCross { .. }) => "loft_rails_cross",
+            Self::Refused(LoftRefusal::ConnectorAtEnd { .. }) => "loft_connector_at_end",
+            Self::Refused(LoftRefusal::LeaveStrength { .. }) => "loft_end_strength",
+            Self::Refused(LoftRefusal::LeaveAngle { .. }) => "loft_end_angle",
+            Self::Refused(LoftRefusal::LeaveBesideSquare) => "loft_end_leave_beside_square",
+            Self::Refused(LoftRefusal::LeaveOffPlane { .. }) => "loft_end_angle_off_plane",
+            Self::Refused(LoftRefusal::LeaveTurnedFlat { .. }) => "loft_end_turned_flat",
+            Self::Refused(LoftRefusal::LeaveFolds { .. }) => "loft_end_folds",
+            Self::Refused(LoftRefusal::LeaveDegree { .. }) => "loft_end_degree",
+            Self::Refused(LoftRefusal::LeaveNotPlain) => "loft_end_leave_not_plain",
+            Self::Refused(LoftRefusal::PointOffSection { .. }) => "loft_point_off_section",
+            Self::Refused(LoftRefusal::EndNoDerivative { .. }) => "loft_end_no_derivative",
             Self::Refused(LoftRefusal::RailsMeet { .. }) => "loft_rails_meet",
             Self::Refused(LoftRefusal::Shrinks { .. }) => "loft_station_shrinks",
             Self::Refused(LoftRefusal::RailsInLine { .. }) => "loft_rails_in_line",
@@ -312,6 +548,8 @@ impl LoftError {
             Self::Refused(LoftRefusal::NotConvex { .. }) => "loft_hull_not_convex",
             Self::Refused(LoftRefusal::NotParallel) => "loft_hull_not_parallel",
             Self::Refused(LoftRefusal::FreeForm { .. }) => "loft_hull_free_form",
+            Self::Refused(LoftRefusal::InsideOut) => "loft_inside_out",
+            Self::Refused(LoftRefusal::BackThroughEnd) => "loft_back_through_end",
             Self::Refused(LoftRefusal::ApexNotAhead) => "loft_apex_not_ahead",
             Self::Refused(LoftRefusal::ApexUndecided) => "loft_apex_undecided",
             Self::Refused(LoftRefusal::Spiral { .. }) => "loft_spiral",
@@ -319,11 +557,30 @@ impl LoftError {
             Self::Refused(LoftRefusal::ProfileClosed) => "birail_profile_closed",
             Self::Refused(LoftRefusal::SectionClosed { .. }) => "loft_section_closed",
             Self::Refused(LoftRefusal::SectionsTogether { .. }) => "loft_sections_together",
+            Self::Refused(LoftRefusal::Degree { .. }) => "loft_sheet_degree",
+            Self::Refused(LoftRefusal::Count { .. }) => "loft_sheet_curve_count",
+            Self::Refused(LoftRefusal::TooManyCurves { .. }) => "loft_sheet_too_many_curves",
+            Self::Refused(LoftRefusal::Gap { .. }) => "loft_section_gap",
+            Self::Refused(LoftRefusal::Form { .. }) => "loft_section_form",
+            Self::Refused(LoftRefusal::Mixed { .. }) => "loft_sections_mixed",
+            Self::Refused(LoftRefusal::Seam { .. }) => "loft_section_seam",
+            Self::Refused(LoftRefusal::SectionsMeet { .. }) => "loft_sections_meet",
+            Self::Refused(LoftRefusal::Folded { .. }) => "loft_wall_folded",
             Self::Refused(LoftRefusal::RailTurnsBack { .. }) => "loft_rail_turns_back",
             Self::Refused(LoftRefusal::ProfileOffRails) => "birail_profile_off_rails",
             Self::Refused(LoftRefusal::RailsOpposite) => "birail_rails_opposite",
             Self::Refused(LoftRefusal::ChordShrinks { .. }) => "birail_chord_shrinks",
             Self::Refused(LoftRefusal::NoTravel { .. }) => "birail_no_travel",
+            Self::Refused(LoftRefusal::CenterlineCorner { .. }) => "loft_centerline_corner",
+            Self::Refused(LoftRefusal::CenterlineMissesPlane { .. }) => {
+                "loft_centerline_misses_plane"
+            }
+            Self::Refused(LoftRefusal::CenterlineTie { .. }) => "loft_centerline_tie",
+            Self::Refused(LoftRefusal::CenterlineOrder) => "loft_centerline_order",
+            Self::Refused(LoftRefusal::CapOpen) => "loft_cap_open",
+            Self::Refused(LoftRefusal::CapOffPlane { .. }) => "loft_cap_off_plane",
+            Self::Refused(LoftRefusal::CapFlat) => "loft_cap_flat",
+            Self::Refused(LoftRefusal::Loops { .. }) => "loft_loops",
             Self::Pair { cause, .. } => cause.name(),
             Self::Unbounded { .. } => "loft_unbounded",
             Self::Exhausted(_) => "exhausted",
@@ -399,6 +656,93 @@ impl fmt::Display for LoftError {
                 f,
                 "rail {rail} crosses section {section}'s plane away from the section"
             ),
+            Self::Refused(LoftRefusal::ConnectorOffSection { connector, section }) => {
+                write!(f, "connector {connector} has no point on section {section}")
+            }
+            Self::Refused(LoftRefusal::ConnectorsCoincide {
+                first,
+                second,
+                section,
+            }) => write!(
+                f,
+                "connectors {first} and {second} meet on section {section} but not on every section"
+            ),
+            Self::Refused(LoftRefusal::ConnectorsCross {
+                first,
+                second,
+                section,
+            }) => write!(
+                f,
+                "connectors {first} and {second} come in another order on section {section} than on the first"
+            ),
+            Self::Refused(LoftRefusal::ConnectorCrossesRail {
+                connector,
+                rail,
+                section,
+            }) => write!(
+                f,
+                "connector {connector} crosses rail {rail} at section {section}"
+            ),
+            Self::Refused(LoftRefusal::RailsCross {
+                first,
+                second,
+                section,
+            }) => write!(f, "rails {first} and {second} cross at section {section}"),
+            Self::Refused(LoftRefusal::ConnectorAtEnd { connector, section }) => write!(
+                f,
+                "connector {connector} is at the end of section {section} but not of every section"
+            ),
+            Self::Refused(LoftRefusal::LeaveStrength { end, value }) => write!(
+                f,
+                "the {} section's strength {value} is not a number above 0 and below 3",
+                end.name()
+            ),
+            Self::Refused(LoftRefusal::LeaveAngle { end, value }) => write!(
+                f,
+                "the {} section's angle {value} is not a number within 85 degrees either way",
+                end.name()
+            ),
+            Self::Refused(LoftRefusal::LeaveBesideSquare) => write!(
+                f,
+                "an end with an angle or a strength beside an end square to its section"
+            ),
+            Self::Refused(LoftRefusal::LeaveOffPlane { end }) => write!(
+                f,
+                "an angle at the {} section needs a section that lies in a plane",
+                end.name()
+            ),
+            Self::Refused(LoftRefusal::LeaveTurnedFlat { end }) => write!(
+                f,
+                "the {} section's angle turns the loft into the section's plane",
+                end.name()
+            ),
+            Self::Refused(LoftRefusal::LeaveFolds { first, last }) => {
+                let at = match (first, last) {
+                    (true, true) => "at both ends",
+                    (true, false) => "at the first section",
+                    _ => "at the last section",
+                };
+                write!(
+                    f,
+                    "the loft's walls may fold with the angle and strength {at}: lower the strength or the angle"
+                )
+            }
+            Self::Refused(LoftRefusal::LeaveDegree { degree, sections }) => write!(
+                f,
+                "an angle or strength at a loft end needs the cubic loft across its sections, not degree {degree} through {sections}"
+            ),
+            Self::Refused(LoftRefusal::LeaveNotPlain) => write!(
+                f,
+                "an angle or strength at a loft end is taken by a plain loft or sheet only"
+            ),
+            Self::Refused(LoftRefusal::PointOffSection { section }) => {
+                write!(f, "the point given is not on section {section}")
+            }
+            Self::Refused(LoftRefusal::EndNoDerivative { end }) => write!(
+                f,
+                "the loft has no derivative at the point given on the {} section",
+                end.name()
+            ),
             Self::Refused(LoftRefusal::RailsMeet { section }) => {
                 write!(f, "two rails meet section {section} at one point")
             }
@@ -431,6 +775,14 @@ impl fmt::Display for LoftError {
                 f,
                 "segment {segment} of section {section} is an elliptical arc or a cubic, which a hull loft does not take"
             ),
+            Self::Refused(LoftRefusal::BackThroughEnd) => write!(
+                f,
+                "the loft's wall would come back through an end section, and skinned at the planes' heights it swings past the sections"
+            ),
+            Self::Refused(LoftRefusal::InsideOut) => write!(
+                f,
+                "the loft is inside out: its first step runs against the rest of it"
+            ),
             Self::Refused(LoftRefusal::ApexNotAhead) => write!(
                 f,
                 "the apex of a loft to a point is not past the last section's plane"
@@ -456,6 +808,40 @@ impl fmt::Display for LoftError {
                 "section {section} lies on section {}",
                 section.saturating_sub(1)
             ),
+            Self::Refused(LoftRefusal::Degree { degree }) => {
+                write!(f, "a lofted sheet's degree is 1, 2 or 3, not {degree}")
+            }
+            Self::Refused(LoftRefusal::Count { section, count }) => write!(
+                f,
+                "section {section} has {count} curves: every section has as many as the first, one at least"
+            ),
+            Self::Refused(LoftRefusal::TooManyCurves { count }) => {
+                write!(f, "the sections have {count} curves in all, too many")
+            }
+            Self::Refused(LoftRefusal::Gap { section, curve }) => write!(
+                f,
+                "curve {curve} of section {section} does not end where the next one starts"
+            ),
+            Self::Refused(LoftRefusal::Form { section, curve }) => write!(
+                f,
+                "curve {curve} of section {section} has no exact NURBS form"
+            ),
+            Self::Refused(LoftRefusal::Mixed { section }) => write!(
+                f,
+                "section {section} is closed and the ones before it are not, or the other way round"
+            ),
+            Self::Refused(LoftRefusal::Seam { section }) => write!(
+                f,
+                "the weights of closed section {section} change round it unlike the first section's"
+            ),
+            Self::Refused(LoftRefusal::SectionsMeet { at: [u, v] }) => write!(
+                f,
+                "the sections meet at one point inside the sheet, or some of them at an end, at ({u}, {v})"
+            ),
+            Self::Refused(LoftRefusal::Folded { at: [u, v] }) => write!(
+                f,
+                "the flat wall from ({u}, {v}) has no area or folds over itself"
+            ),
             Self::Refused(LoftRefusal::RailTurnsBack { rail }) => write!(
                 f,
                 "rail {rail} turns back between sections: it has to run on from one section to the next"
@@ -480,6 +866,36 @@ impl fmt::Display for LoftError {
             Self::Refused(LoftRefusal::NoTravel { f: share }) => write!(
                 f,
                 "a two-rail sweep has no direction of travel at {share} of the rails' length"
+            ),
+            Self::Refused(LoftRefusal::CenterlineCorner { fraction }) => write!(
+                f,
+                "a centerline with a corner at {fraction} of its length: its lines and arcs have to meet tangent"
+            ),
+            Self::Refused(LoftRefusal::CenterlineMissesPlane { section }) => write!(
+                f,
+                "the centerline does not reach the plane of section {section}: it has to cross or touch the plane of every section"
+            ),
+            Self::Refused(LoftRefusal::CenterlineTie { section }) => write!(
+                f,
+                "the centerline crosses the plane of section {section} at two places as near the section as each other"
+            ),
+            Self::Refused(LoftRefusal::CenterlineOrder) => f.write_str(
+                "the centerline does not run on from one section to the next: it has to meet the sections' planes in their order"
+            ),
+            Self::Refused(LoftRefusal::CapOpen) => f.write_str(
+                "a capped loft needs closed sections, and a last section that is not the first"
+            ),
+            Self::Refused(LoftRefusal::CapOffPlane { end }) => write!(
+                f,
+                "the {} section of a capped loft must lie in a plane to be capped",
+                end.name()
+            ),
+            Self::Refused(LoftRefusal::CapFlat) => f.write_str(
+                "the sections all lie in one plane: a capped loft needs depth"
+            ),
+            Self::Refused(LoftRefusal::Loops { section, count }) => write!(
+                f,
+                "section {section} of a capped loft has {count} loops: every section needs an outer loop and as many holes as the first, hole k of one lofted to hole k of the next"
             ),
             Self::Pair { section, cause } => {
                 write!(f, "pairing section {section} with the one before: {cause}")

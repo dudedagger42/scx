@@ -9,7 +9,7 @@ use scx_num::frame::{Frame, Sense};
 use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
-use scx_nurbs_surface::Collapse;
+use scx_nurbs_surface::{Collapse, CollapseCause, NurbsSurfaceError};
 
 use crate::{Cone, Cylinder, Plane, Sphere, Surface, Torus};
 
@@ -90,6 +90,27 @@ fn a_nurbs_sphere_collapses_at_its_poles() {
     assert_eq!(at(&s, 0.3, 0.0, 0.0), Collapse::U);
     assert_eq!(at(&s, 0.3, 1.0, 0.0), Collapse::U);
     assert_eq!(at(&s, 0.3, 0.5, 0.0), Collapse::Neither);
+}
+
+/// The pin's `pole_within` on a spline: a point a little past the knot range (a pcurve's
+/// end fitted past the patch) is asked at the range with the reach less the certified shift,
+/// so the pole is found from just past it; a point past it by more than the reach allows is
+/// refused by name, never answered.
+#[test]
+fn a_nurbs_sphere_is_asked_a_little_past_its_range() {
+    let sphere = Surface::Sphere(Sphere::new(frame(), mm(1.0), Sense::Forward).unwrap());
+    let n = sphere
+        .to_nurbs(&Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0).unwrap())
+        .unwrap();
+    let s = Surface::Nurbs(Arc::new(n));
+    assert_eq!(at(&s, 0.3, 1.0 + 1e-7, 1e-3), Collapse::U);
+    assert_eq!(at(&s, 0.3, -1e-7, 1e-3), Collapse::U);
+    let e = s.collapse(Point2::new(0.3, 1.1), 1e-3).unwrap_err();
+    let off = matches!(
+        e,
+        crate::SurfaceError::Nurbs(NurbsSurfaceError::Collapse(CollapseCause::OffRange { .. }))
+    );
+    assert!(off, "{e:?}");
 }
 
 #[test]

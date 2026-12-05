@@ -7,6 +7,7 @@
 //! - a cubic grazing a cylinder: one tangent, two crossings or none past the tolerance;
 //! - NURBS lines lying in a plane, wholly and over one span (an overlap from knot to knot);
 //! - polylines crossing and touching a plane at a knot: one hit, never two or none;
+//! - a cubic starting within reach of a plane keeps its crossing farther on (PF1085);
 //! - a line through a torus (the degree-4 equation);
 //! - the budget, the stop, and a NURBS surface (still not built).
 
@@ -641,6 +642,69 @@ fn a_polyline_meets_a_plane_at_its_knot_once() {
         panic!()
     };
     assert!(point.z.abs() <= ROOT && (t - 0.5).abs() < 1e-9, "{got:?}");
+}
+
+/// A straight cubic from `1.3e-5` above the plane `z = 0` down to `-drop` over `x` in
+/// `[0, 1]`: its height `1.3e-5 - (1.3e-5 + drop) x` is affine in `x` and `t`.
+fn sloping_cubic(drop: f64) -> Curve {
+    let z0 = 1.3e-5;
+    let points = (0..4)
+        .map(|i| {
+            let x = i as f64 / 3.0;
+            [x, 0.0, z0 - (z0 + drop) * x]
+        })
+        .collect();
+    nurbs(
+        3,
+        vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points,
+        None,
+    )
+}
+
+/// PF1085 (a rim edge grazing a groove face, case 17118 wedge 0): a curve that starts within
+/// reach of a plane and crosses it farther than reach from its start is the start and the
+/// crossing, not the start alone. The same curve crossing within reach of its start is one
+/// hit at the start, as before.
+#[test]
+fn a_curve_starting_within_reach_keeps_its_grazing_crossing() {
+    let reach = 4e-5;
+    let s: Surface = Plane::new(frame([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])).into();
+    // The slope of the case: +1.3e-5 at the start, through zero about 3.9e-3 on, out of
+    // reach about 1.6e-2 on.
+    let c = sloping_cubic(3.3e-3);
+    let root = 1.3e-5 / (1.3e-5 + 3.3e-3);
+    let got = hits_tol(&c, &s, reach).unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    let ts: Vec<(f64, Contact)> = got
+        .iter()
+        .map(|h| match *h {
+            CurveSurfaceHit::Point { t, contact, .. } => (t, contact),
+            CurveSurfaceHit::Overlap { .. } => panic!("{got:?}"),
+        })
+        .collect();
+    assert!(
+        ts.iter().any(|&(t, k)| t == 0.0 && k == Contact::Crossing),
+        "{got:?}"
+    );
+    assert!(
+        ts.iter()
+            .any(|&(t, k)| (t - root).abs() <= 1e-9 && k == Contact::Crossing),
+        "{got:?}"
+    );
+    // Steep: the root is 1.3e-5 from the start, within reach of it: the start alone.
+    let got = hits_tol(&sloping_cubic(1.0), &s, reach).unwrap();
+    assert!(
+        matches!(
+            got[..],
+            [CurveSurfaceHit::Point {
+                t: 0.0,
+                contact: Contact::Crossing,
+                ..
+            }]
+        ),
+        "{got:?}"
+    );
 }
 
 /// A long polyline zigzagging far from a plane on both sides, with a vertex touching it, a

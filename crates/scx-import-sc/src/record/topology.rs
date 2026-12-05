@@ -10,11 +10,35 @@ use crate::Value;
 
 /// The newest record schema this reader reads: solidcore's schema 5, which adds the offset
 /// definitions (`offset`, `blend_offset`) to schema 4 and changes nothing else. A schema-5 body
-/// without them reads as schema 4 does; one with them is unsupported by name
-/// ([`RecordCause::Unread`]), as this reader does not build an offset by its definition.
+/// without them reads as schema 4 does.
 pub const VERSION: u64 = 5;
 /// The oldest record schema this reader reads.
 pub const OLDEST_VERSION: u64 = 4;
+/// The schema that adds the offset definitions (the pin's `OFFSET_VERSION`).
+const OFFSET_VERSION: u64 = 5;
+
+/// A schema-4 body never holds an offset: one that does is refused by name at its face's
+/// surface, never read as schema 4 (the pin's version gate, `Brep::validate`).
+fn offsets_in_version_4(faces: &[Face]) -> R<()> {
+    use super::blend::BlendDefinition as D;
+    for (i, face) in faces.iter().enumerate() {
+        let what = match &face.surface {
+            Surface::Blend { definition } => match definition.as_ref() {
+                D::Offset(_) => "an offset needs record version 5",
+                D::BlendOffset(_) => {
+                    "an offset of a blend by its definition needs record version 5"
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        return Err(RecordError::new(RecordCause::Inconsistent { what })
+            .within(Step::Field("surface"))
+            .within(Step::Item(i))
+            .within(Step::Field("faces")));
+    }
+    Ok(())
+}
 
 /// A body: every list in canonical order.
 #[derive(Debug, Clone, PartialEq)]
@@ -184,11 +208,15 @@ impl Brep {
             })
             .within(Step::Field("version")));
         }
+        let faces: Vec<Face> = f.req("faces", |v| list(v, Face::from_value))?;
+        if version < OFFSET_VERSION {
+            offsets_in_version_4(&faces)?;
+        }
         Ok(Self {
             tolerance: f.req("tolerance", float)?,
             regions: f.req("regions", |v| list(v, Region::from_value))?,
             shells: f.req("shells", |v| list(v, Shell::from_value))?,
-            faces: f.req("faces", |v| list(v, Face::from_value))?,
+            faces,
             edges: f.req("edges", |v| list(v, Edge::from_value))?,
             vertices: f.req("vertices", |v| list(v, Vertex::from_value))?,
         })

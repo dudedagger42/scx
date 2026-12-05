@@ -9,12 +9,14 @@
 //! 1. **Class.** The seed blend's [`Blend::exact`] is a cylinder along a line spine, or a
 //!    torus coaxial with a circle spine, of the asked constant radius; the section is a
 //!    circle. A chord about a circle spine (row `BL53`) is closed form too where its round is
-//!    a coaxial cone or cylinder, or a plane square to the axis: its feet and centre are one
-//!    certified station's at the edge's middle, and every rail is a coaxial circle. Anything
-//!    else is the general trace's ([`crate::trace`]).
+//!    a coaxial cone or cylinder, or a plane square to the axis: its feet and centre are the
+//!    meridian section's in closed form where both supports' meridians are lines
+//!    ([`crate::meridian`]), else one certified station's at the edge's middle, and every
+//!    rail is a coaxial circle. Anything else is the general trace's ([`crate::trace`]).
 //! 2. **Feet.** At the edge's middle the centre is inverted on each support (a closed form
 //!    on every analytic surface); the foot must be the radius off the centre and inside its
-//!    face.
+//!    face. A ball whose feet are off its faces there is read at a joined end instead
+//!    ([`Ask::from`]), where a foot is on its face's boundary, on the edge out of the join.
 //! 3. **Bound.** The rail is the spine's copy through the foot, so its distance to the
 //!    exact foot curve is affine along a line and constant about a circle: the largest
 //!    residual at the reach's ends and middle (the distance from the rail's point to the
@@ -76,17 +78,23 @@ use scx_num::extent2d::Extent2d;
 use scx_num::extent3d::Extent3d;
 use scx_num::fmath;
 use scx_num::frame::{Frame, Sense};
-use scx_num::units::Length;
+use scx_num::units::{Length, Resolution};
 use scx_num::vector2d::Point2;
 use scx_num::vector3d::{Point3, Vec3};
 use scx_nurbs::{Approach, KnotVector, NurbsCurve};
 use scx_surface::blend::{Blend, ExactRound, Section, Size as DefSize, StationCache, Support};
 use scx_surface::{
-    Contact, CurveSurfaceHit, Sphere, Surface, SurfaceError, intersect_curve, pcurve_of,
+    Aim, Contact, CurveSurfaceHit, GapError, Short, Sphere, Surface, SurfaceError, intersect_curve,
+    pcurve_edge_gap, pcurve_of, pcurve_through,
 };
 
-use crate::leave::{self, Across, Candidate};
+use crate::leave::{self, Candidate};
 use crate::{Leave, TraceEnd, TraceError};
+
+pub(crate) mod past_end;
+pub(crate) mod still;
+
+use still::Turned;
 
 /// The share of the tolerance a closed-form run's bound may reach.
 const SHARE: f64 = 1e-3;
@@ -107,6 +115,9 @@ pub(crate) struct Closed {
     pub(crate) leaves: Vec<Leave>,
     /// The rail that is one point, where one is (row `BL31b`).
     pub(crate) pole: Option<Pole>,
+    /// The centre of a ball that stands still along its edge, its blend's spine the ball's
+    /// great circle ([`still`]).
+    pub(crate) still: Option<Point3>,
 }
 
 /// A rail that stays at one point on the spine's axis: the ball's foot there while its
@@ -126,6 +137,14 @@ pub(crate) struct Pole {
 pub(crate) struct Rims<'a> {
     body: &'a Brep,
     faces: BTreeMap<FaceId, OnceLock<Rim<'a>>>,
+    /// The plan's asked edges, where it has given them ([`Rims::asked`]): a still ball's
+    /// zone runs on at an end another of them leaves ([`still::open_zone`]).
+    asked: Vec<EdgeId>,
+    /// The sides of asked edges that roll over onto the face beyond (row `PF80`).
+    rolled: Vec<crate::tangent_roll::RolledOver>,
+    /// The ends of asked edges the plan settles by its roll-on to an End (row `PF1002`): an
+    /// End at a smooth vertex, each edge with the vertex ([`Rims::to_ends`]).
+    to_ends: Vec<(EdgeId, VertexId)>,
 }
 
 /// A face's [`Rim`]: the shared one, or one listed for a face not in the body's list.
@@ -151,6 +170,8 @@ struct Rim<'a> {
     cands: Option<Vec<Candidate<'a>>>,
     nurbs: Vec<EdgeId>,
     boxes: OnceLock<Option<Boxes>>,
+    /// The cylinder or torus a NURBS face is, with the proved distance ([`still`]).
+    round: OnceLock<Option<(Surface, f64)>>,
 }
 
 /// The surfaces across a face's edges, each over its padded uv box: the tree over those
@@ -168,7 +189,60 @@ impl<'a> Rims<'a> {
         Self {
             body,
             faces: body.faces().map(|f| (f.id(), OnceLock::new())).collect(),
+            asked: Vec::new(),
+            rolled: Vec::new(),
+            to_ends: Vec::new(),
         }
+    }
+
+    /// These rims with the sides that roll over (row `PF80`).
+    pub(crate) fn rolled(mut self, rolled: Vec<crate::tangent_roll::RolledOver>) -> Self {
+        self.rolled = rolled;
+        self
+    }
+
+    /// The face edge `e`'s side on `face` rolls over onto, where it does (row `PF80`).
+    pub(crate) fn onto(&self, e: EdgeId, face: FaceId) -> Option<FaceId> {
+        self.rolled
+            .iter()
+            .find(|r| r.edge == e && r.off == face)
+            .map(|r| r.onto)
+    }
+
+    /// These rims with the ends of asked edges the plan settles by its roll-on to an End.
+    pub(crate) fn rolling_to(mut self, ends: Vec<(EdgeId, VertexId)>) -> Self {
+        self.to_ends = ends;
+        self
+    }
+
+    /// At `e`'s start and end, whether the plan settles the end by its roll-on to an End
+    /// (the pin's `end_past_tangent_edge`): a march toward it that stalls after a rail left
+    /// its face runs out there (the pin's #2406). Neither for an edge not asked.
+    pub(crate) fn to_ends(&self, e: EdgeId) -> [bool; 2] {
+        let Some(edge) = self.body.edge(e) else {
+            return [false; 2];
+        };
+        [edge.start().id(), edge.end().id()].map(|v| self.to_ends.contains(&(e, v)))
+    }
+
+    /// Whether the plan settles `e`'s end at `v` by its roll-on to an End.
+    pub(crate) fn rolls_to_end(&self, e: EdgeId, v: VertexId) -> bool {
+        self.to_ends.contains(&(e, v))
+    }
+
+    /// These rims with the plan's asked edges.
+    pub(crate) fn asked(mut self, edges: &[EdgeId]) -> Self {
+        self.asked = edges.to_vec();
+        self
+    }
+
+    /// Whether an asked edge other than `own` ends at `v`: the chain runs on there into
+    /// another blended edge's round (the pin's `end_runs_on`).
+    fn runs_on(&self, v: VertexId, own: EdgeId) -> bool {
+        self.body.vertex(v).is_some_and(|vx| {
+            vx.edges()
+                .any(|e| e.id() != own && self.asked.contains(&e.id()))
+        })
     }
 
     fn rim(&self, face: FaceId) -> RimOf<'_, 'a> {
@@ -186,22 +260,24 @@ impl<'a> Rim<'a> {
                 cands: None,
                 nurbs: Vec::new(),
                 boxes: OnceLock::new(),
+                round: OnceLock::new(),
             };
         };
         let nurbs = cands
             .iter()
-            .filter(|c| matches!(c.across, Across::Nurbs(_)))
+            .filter(|c| !c.across.is_analytic())
             .map(|c| c.edge)
             .collect();
         Self {
             cands: Some(cands),
             nurbs,
             boxes: OnceLock::new(),
+            round: OnceLock::new(),
         }
     }
 
-    /// Whether an edge of `face` other than `own` has a NURBS face across; `None` where
-    /// the face's edges other than `own` fail to list (a missing or procedural face across).
+    /// Whether an edge of `face` other than `own` has a NURBS or a procedural face across;
+    /// `None` where the face's edges other than `own` fail to list (a missing face across).
     /// A face whose every edge failed to list is listed without `own`, as it may be the
     /// one that failed.
     fn nurbs_of(&self, body: &Brep, own: EdgeId, face: FaceId) -> Option<bool> {
@@ -209,12 +285,12 @@ impl<'a> Rim<'a> {
             Some(_) => Some(self.nurbs.iter().any(|e| *e != own)),
             None => leave::candidates(body, own, face)
                 .ok()
-                .map(|cs| cs.iter().any(|c| matches!(c.across, Across::Nurbs(_)))),
+                .map(|cs| cs.iter().any(|c| !c.across.is_analytic())),
         }
     }
 
-    /// Whether the closed-form run gives way on `face` for a NURBS face across another
-    /// edge (row `BL7n`): `true` too where the edges fail to list, as the run then does.
+    /// Whether the closed-form run gives way on `face` for a NURBS or procedural face across
+    /// another edge (row `BL7n`): `true` too where the edges fail to list, as the run then does.
     fn nurbs(&self, body: &Brep, own: EdgeId, face: FaceId) -> bool {
         self.nurbs_of(body, own, face) != Some(false)
     }
@@ -291,6 +367,9 @@ pub(crate) struct Ask<'a, 'r> {
     pub(crate) faces: [FaceId; 2],
     pub(crate) lims: [f64; 2],
     pub(crate) tm: f64,
+    /// The joined end's vertex, where the run starts there and not inside the edge (`tm` is
+    /// that end's limit; row `PF901` group 14).
+    pub(crate) from: Option<VertexId>,
     pub(crate) joins: [Option<VertexId>; 2],
     /// The chain's links across the joins, each end's.
     pub(crate) beside: [Option<EdgeId>; 2],
@@ -301,6 +380,8 @@ pub(crate) struct Ask<'a, 'r> {
 
 /// A closed-form run, ready for [`crate::Run`].
 pub(crate) struct Made {
+    /// The run's limits on its blend's spine: the asked ones, or a still ball's ([`still`]).
+    pub(crate) lims: [f64; 2],
     pub(crate) rails: [[f64; 2]; 2],
     pub(crate) ends: [[TraceEnd; 2]; 2],
     pub(crate) blend: Blend,
@@ -334,13 +415,15 @@ impl Centre {
 struct Crossing {
     t: f64,
     k: usize,
+    /// The candidate's vertex the crossing is at, within its window's reach.
+    vertex: Option<VertexId>,
     at: f64,
     on_edge: Point3,
     gap: f64,
     delta: f64,
 }
 
-fn surface_err(e: SurfaceError) -> Option<TraceError> {
+pub(crate) fn surface_err(e: SurfaceError) -> Option<TraceError> {
     match e {
         SurfaceError::Exhausted(x) => Some(TraceError::Exhausted(x)),
         SurfaceError::Stopped => Some(TraceError::Stopped),
@@ -360,6 +443,88 @@ pub(crate) fn run(
     budget: &mut Budget,
     stop: &Stop,
 ) -> Result<Option<Made>, TraceError> {
+    // a rail the part cannot resolve is refused before any shape is built (the pin's
+    // `refuse_rails_below_resolution`, #2546); one past the axis is told after the ball's
+    // regularity, by the march ([`crate::trace`])
+    if let Some(rail) = crate::meridian::rail_below_resolution(
+        ask.body, ask.edge, ask.blend, ask.tm, ask.tol, budget, stop,
+    )? && !rail.past_axis
+    {
+        return Err(TraceError::RailBelowResolution {
+            edge: ask.edge,
+            chord: rail.chord,
+            resolution: rail.resolution,
+            fits: rail.fits,
+            point_size: rail.point_size,
+        });
+    }
+    let mut shape = match ask.blend.section() {
+        Section::Chord => match apex(ask, &side, budget, stop)? {
+            Some(shape) => Some(shape),
+            None => chord(ask, &side, budget, stop)?,
+        },
+        _ => ball(ask, &side, budget, stop)?,
+    };
+    // a ball that stands still is run along its own great circle; where its zone is open at
+    // an end, refused before the march, naming the size below which it rolls (row `PF952`)
+    let still = match shape {
+        Some(_) => None,
+        None => still::turned(ask, &side, budget, stop)?,
+    };
+    let margin = ask.body.edge(ask.edge).map_or(0.0, |e| {
+        crate::plan::FIT_MARGIN * crate::chain::accuracy(ask.body, e)
+    });
+    if shape.is_none()
+        && still.is_none()
+        && let Some((face, fits)) = still::open_zone(ask, budget, stop)?
+    {
+        // just below the face's radius the ball rolls, but its round may still have no
+        // section between the edge's ends: then the size named is the one at which it first
+        // has one (#14846)
+        let past = past_end::past_an_end(ask, Some(fits + margin), budget, stop)?
+            .filter(|p| p.radius < fits + margin);
+        let fits = match past {
+            Some(p) => past_end::fit(ask, p.radius, margin, budget, stop)?.unwrap_or(fits),
+            None => fits,
+        };
+        return Err(TraceError::OffsetCollapses {
+            edge: ask.edge,
+            face,
+            fits,
+        });
+    }
+    // after the collapsed offsets, a ball every one of whose positions on the faces lies
+    // past an end: refused before the march, naming the size whose round has a section
+    // between the ends less the fit margin (the pin's `refuse_balls_past_an_end`, #14846)
+    if let Some(past) = past_end::past_an_end(ask, None, budget, stop)? {
+        return Err(TraceError::RollsPastEnd {
+            edge: ask.edge,
+            at: past.at,
+            fits: past_end::fit(ask, past.radius, margin, budget, stop)?,
+        });
+    }
+    let mut centre = None;
+    let own;
+    let ask = match still {
+        Some(Turned {
+            centre: c,
+            blend,
+            lims,
+            tm,
+            shape: turned,
+        }) => {
+            shape = Some(turned);
+            centre = Some(c);
+            own = blend;
+            &Ask {
+                lims,
+                tm,
+                blend: &own,
+                ..*ask
+            }
+        }
+        None => ask,
+    };
     let blend = ask.blend;
     let spine = blend.spine();
     let res = ask.body.resolution();
@@ -367,13 +532,6 @@ pub(crate) fn run(
         return Ok(None);
     };
     let supports = blend.supports();
-    let shape = match blend.section() {
-        Section::Chord => match apex(ask, &side, budget, stop)? {
-            Some(shape) => Some(shape),
-            None => chord(ask, &side, budget, stop)?,
-        },
-        _ => ball(ask, &side, budget, stop)?,
-    };
     let Some(Shape {
         rails: rails3,
         bound,
@@ -448,12 +606,32 @@ pub(crate) fn run(
         let Some(hits) = crossings(ask, face, rail, &reach, &cands, bound, budget, stop)? else {
             return Ok(None);
         };
+        if ask.from.is_some() && hits.iter().any(|h| (h.t - ask.tm).abs() <= 2.0 * h.delta) {
+            // the rail crosses an edge where it starts: which way it leaves is not decided
+            return Ok(None);
+        }
+        let edge_ends = ask
+            .body
+            .edge(ask.edge)
+            .map(|x| [x.start().id(), x.end().id()]);
         for end in 0..2 {
             let dir = if end == 0 { -1.0 } else { 1.0 };
+            let v = edge_ends.and_then(|e| e.get(end).copied());
+            let onto = |h: &Crossing| cands.get(h.k).map(|c| c.onto);
             let first = hits
                 .iter()
                 .filter(|h| dir * (h.t - ask.tm) > 0.0)
-                .min_by(|a, b| (dir * a.t).total_cmp(&(dir * b.t)));
+                .min_by(|a, b| match (onto(a), onto(b)) {
+                    // through a vertex: which edge comes first is not decided by the bounds
+                    (Some(fa), Some(fb))
+                        if a.vertex.is_some()
+                            && a.vertex == b.vertex
+                            && (a.t - b.t).abs() <= a.delta + b.delta =>
+                    {
+                        leave::through_vertex(ask.body, v, (fa, a.k), (fb, b.k))
+                    }
+                    _ => (dir * a.t).total_cmp(&(dir * b.t)),
+                });
             let lim = ask.lims.get(end).copied().unwrap_or(ask.tm);
             let (t_end, how) = match first {
                 Some(h) => {
@@ -474,11 +652,7 @@ pub(crate) fn run(
                     let point = rail.point(h.t);
                     let speed = rail.jet::<1>(h.t, Approach::Above).d[0].length();
                     let lb = up(bound + speed * h.delta);
-                    let vertex = c
-                        .ends
-                        .iter()
-                        .find(|(_, p)| up((*p - point).length()) <= lb + c.accuracy)
-                        .map(|(v, _)| *v);
+                    let vertex = leave::near_vertex(c, point, lb + c.accuracy);
                     leaves.push(Leave {
                         rail: j,
                         end,
@@ -519,10 +693,24 @@ pub(crate) fn run(
                     return Ok(None);
                 };
                 budget.charge(1)?;
-                let Ok(pc) = pcurve_of(rail, s.surface(), over, res) else {
-                    return Ok(None);
-                };
-                pc
+                match pcurve_of(rail, s.surface(), over, res) {
+                    Ok(pc) => pc,
+                    // a still ball's circle inside a NURBS round's domain
+                    Err(_) if matches!(s.surface(), Surface::Nurbs(_)) => {
+                        let mid = rail.point(over.mid());
+                        let through = foot_on(s.surface(), mid, None, budget, stop)?
+                            .and_then(|(uv, _)| pcurve_through(rail, s.surface(), uv, over, res));
+                        let pc = match through {
+                            Some(pc) => Some(pc),
+                            None => traced_on(rail, s.surface(), over, res, budget, stop)?,
+                        };
+                        let Some(pc) = pc else {
+                            return Ok(None);
+                        };
+                        pc
+                    }
+                    Err(_) => return Ok(None),
+                }
             }
             Rail3::Point => {
                 let Some(pc) = pole.and_then(|p| constant2(p.uv)) else {
@@ -542,6 +730,7 @@ pub(crate) fn run(
         return Ok(None);
     };
     Ok(Some(Made {
+        lims: ask.lims,
         rails,
         ends,
         blend: out,
@@ -550,8 +739,73 @@ pub(crate) fn run(
             bound,
             leaves,
             pole,
+            still: centre,
         },
     }))
+}
+
+/// The sections [`traced_on`] takes along the circle.
+const TRACED: usize = 65;
+
+/// The pcurve of a still ball's circle `rail` on a NURBS round whose iso it is across a span
+/// break (row `PF1021`), where no one span's arc carries it ([`pcurve_through`]). The pin
+/// traces the round there (#2652, `fillet_exact.rs` `ball_on_face_along_arc`): the ball's
+/// sections at the still centre, its feet on the round along the contact arc, give the
+/// pcurve. Here the feet are the circle's own points, found on the round section by section
+/// (each from the last), and the pcurve is the cubic through their parameters, held to the
+/// tolerance by a certified bound on its same-parameter gap ([`pcurve_edge_gap`]). `None`
+/// where a foot is not on the round within the tolerance or the bound is not proved within
+/// it: the run then is not closed form.
+fn traced_on(
+    rail: &Curve,
+    surface: &Surface,
+    over: Extent1d,
+    res: Resolution,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<Option<Curve2>, TraceError> {
+    let tol = res.approx().mm();
+    let (lo, hi) = (over.min(), over.max());
+    let mut ts = Vec::with_capacity(TRACED);
+    let mut uvs = Vec::with_capacity(TRACED);
+    let mut near = None;
+    for i in 0..TRACED {
+        let t = match i {
+            0 => lo,
+            i if i == TRACED - 1 => hi,
+            i => lo + (hi - lo) * (i as f64 / (TRACED - 1) as f64),
+        };
+        let p = rail.point(t);
+        let Some((uv, foot)) = foot_on(surface, p, near, budget, stop)? else {
+            return Ok(None);
+        };
+        if !((foot - p).length() <= tol) {
+            return Ok(None);
+        }
+        near = Some(uv);
+        ts.push(t);
+        uvs.push([uv.x, uv.y]);
+    }
+    let end = scx_nurbs::fit::End::Point;
+    let Ok(fit) = scx_nurbs::fit::interpolate(&uvs, &ts, 3, &end, &end) else {
+        return Ok(None);
+    };
+    let Ok(fit) = fit.into_curve() else {
+        return Ok(None);
+    };
+    let pc = Curve2::Nurbs(Arc::new(fit));
+    match pcurve_edge_gap(surface, &pc, rail, &over, Aim::Against(tol), budget, stop) {
+        Ok(b) if b.exceeds(tol) == Some(false) => Ok(Some(pc)),
+        Err(GapError::Undecided {
+            why: Short::Exhausted(e),
+            ..
+        }) => Err(TraceError::Exhausted(e)),
+        Err(GapError::Undecided {
+            why: Short::Stopped,
+            ..
+        }) => Err(TraceError::Stopped),
+        _ => Ok(None),
+    }
 }
 
 /// One rail of a closed-form run: the spine's rigid copy through its foot, or the one point
@@ -610,7 +864,12 @@ fn ball(
             return Ok(None);
         }
         if side(j, foot.0)? != UvSide::Inside {
-            return Ok(None);
+            let Some(&face) = ask.faces.get(j) else {
+                return Ok(None);
+            };
+            if !on_join_edge(ask.rims, ask.edge, ask.from, face, foot.1, budget, stop)? {
+                return Ok(None);
+            }
         }
         let Some(rail) = rigid(spine, foot.1, ask.tm) else {
             return Ok(None);
@@ -635,6 +894,42 @@ fn ball(
         round: None,
         pole: None,
     }))
+}
+
+/// Whether the first foot `p` on `face`, of a run along `own` that starts at the joined end
+/// `from`, is on the face's boundary there: on an edge of the face out of that vertex, within
+/// the edge's recorded bound (at least the zone). The round's section at a join is square to
+/// the edge, so its foot on a wall is on the edge the wall ends at. A run started inside its
+/// edge (`from` none) has its feet proved inside their faces, and a free end is no start.
+#[allow(clippy::too_many_arguments)]
+fn on_join_edge(
+    rims: &Rims<'_>,
+    own: EdgeId,
+    from: Option<VertexId>,
+    face: FaceId,
+    p: Point3,
+    budget: &mut Budget,
+    stop: &Stop,
+) -> Result<bool, TraceError> {
+    let Some(v) = from else {
+        return Ok(false);
+    };
+    let rim = rims.rim(face);
+    let beside = rim.cands.iter().flatten();
+    for c in beside.filter(|c| c.edge != own && c.ends.iter().any(|(x, _)| *x == v)) {
+        let [a, b] = c.interval;
+        let Some(domain) = Extent1d::new(a, b) else {
+            continue;
+        };
+        budget.charge(1)?;
+        match c.curve.invert_within(p, Some(&domain), budget, stop) {
+            Ok(i) if up(i.foot().distance) <= c.accuracy => return Ok(true),
+            Err(scx_curve::CurveError::Exhausted(x)) => return Err(TraceError::Exhausted(x)),
+            Err(scx_curve::CurveError::Stopped) => return Err(TraceError::Stopped),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 /// The ball that stands still on a circle spine's axis (row `BL31b`): the round is the
@@ -812,10 +1107,13 @@ fn apex(
 /// class (both supports of revolution about the spine's axis) is the [`Cone`], [`Cylinder`]
 /// or [`Plane`] the chord between the feet sweeps ([`Blend::exact`]), and the point the feet
 /// are its offsets from (the ball's centre for a constant size) sweeps a circle coaxial with
-/// the spine. One certified station at the middle gives that point, its offsets and the
-/// feet (the same station a march would start from, so the rails keep the march's records
-/// to rounding); each foot must be its offset from the point and inside its face, and its
-/// rail is the spine's rigid copy through it. The bound is the station's, and how far each
+/// the spine. Where both supports' meridians are lines, the meridian section gives that
+/// point, its offsets and the feet in closed form ([`crate::meridian`], the pin's #2546
+/// reading: a station's certified box widens as a rail nears the axis, which left a chamfer
+/// nearly as wide as its round to the march). Otherwise one certified station at the middle
+/// gives them (the same station a march would start from). Each foot must be its offset
+/// from the point and inside its face, and its rail is the spine's rigid copy through it.
+/// The bound is the station's where one was read, and how far each
 /// rail is off its support, off the swept point's inversion there, and off the round, and
 /// how far that inversion is off the offset, at the reach's ends and middle.
 ///
@@ -857,12 +1155,38 @@ fn chord(
     if ask.faces.iter().any(|&face| nurbs(face)) {
         return Ok(None);
     }
-    // the swept point at the middle, certified, with its offsets off each support
-    budget.charge(1)?;
-    let Ok(station) = blend.station_in(ask.tm, &mut StationCache::new()) else {
-        return Ok(None);
-    };
-    let c0 = station.centre();
+    // the swept point at the middle with its offsets off each support and its feet: in
+    // closed form where both supports' meridians are lines ([`crate::meridian`], a claim at
+    // the rounding level that the residuals below check), else the certified station, whose
+    // box widens as a rail nears the axis
+    let (c0, offsets, feet, mut bound) =
+        if let Some(sec) = crate::meridian::section(blend, ask.tm, ask.tol, budget, stop)? {
+            // a rail at or past the axis is the apex's or the march's
+            if !sec.rho.iter().all(|r| *r > 0.0) {
+                return Ok(None);
+            }
+            let mut feet = [(Point2::ORIGIN, Point3::ORIGIN); 2];
+            for ((s, p), slot) in blend.supports().iter().zip(sec.feet).zip(&mut feet) {
+                let Some(f) = foot_on(s.surface(), p, None, budget, stop)? else {
+                    return Ok(None);
+                };
+                *slot = f;
+            }
+            (sec.centre, sec.offsets, feet, 0.0_f64)
+        } else {
+            budget.charge(1)?;
+            let Ok(station) = blend.station_in(ask.tm, &mut StationCache::new()) else {
+                return Ok(None);
+            };
+            let [u0, u1] = station.uv();
+            let [p0, p1] = station.feet();
+            (
+                station.centre(),
+                station.offsets(),
+                [(u0, p0), (u1, p1)],
+                station.bound(),
+            )
+        };
     let h = (c0 - o).dot(z);
     let w = c0 - o - z * h;
     let centre = Centre::Ring {
@@ -870,11 +1194,8 @@ fn chord(
         z,
         major: w.length(),
     };
-    let offsets = station.offsets();
     let [lo, hi] = ask.lims;
     let mut rails3 = Vec::with_capacity(2);
-    // the station's feet and centre are certified to its bound of the exact ones
-    let mut bound = station.bound();
     let mut scale = offsets[0].max(offsets[1]).max(c0.to_vec().length());
     for (j, s) in blend.supports().iter().enumerate() {
         let Some(&r) = offsets.get(j) else {
@@ -883,10 +1204,9 @@ fn chord(
         let Some(c) = centre.at(spine.point(ask.tm)) else {
             return Ok(None);
         };
-        let (Some(&uv), Some(&p)) = (station.uv().get(j), station.feet().get(j)) else {
+        let Some(&foot) = feet.get(j) else {
             return Ok(None);
         };
-        let foot = (uv, p);
         if !(((foot.1 - c).length() - r).abs() <= ON_RADIUS * (1.0 + r)) {
             return Ok(None);
         }
@@ -935,9 +1255,10 @@ fn on_axis(spine: &Curve, p: Point3, scale: f64) -> bool {
     (w - z * w.dot(z)).length() <= ON_RADIUS * (1.0 + scale)
 }
 
-/// The sphere about `c` of radius `r` framed so its pole `v = 1` is at `pole`.
+/// The sphere about `c` of radius `r` framed so its pole `v = 1` is at `pole`: its frame's z
+/// points away from there where its sense is reversed (D14).
 fn pole_sphere(c: Point3, r: f64, pole: Point3, sense: Sense) -> Option<ExactRound> {
-    let z = (pole - c).normalized()?.as_vec();
+    let z = (pole - c).normalized()?.as_vec() * sense.sign();
     let hint = if z.x.abs() <= z.y.abs() && z.x.abs() <= z.z.abs() {
         Vec3::new(1.0, 0.0, 0.0)
     } else if z.y.abs() <= z.z.abs() {
@@ -1139,10 +1460,8 @@ fn crossings(
             };
             let foot = *inv.foot();
             let gap = up(foot.distance);
-            let near_end = c
-                .ends
-                .iter()
-                .any(|(_, p)| up((*p - point).length()) <= lb + c.accuracy);
+            let vertex = leave::near_vertex(c, point, lb + c.accuracy);
+            let near_end = vertex.is_some();
             let on = match inv {
                 Inversion::Inside(_) => gap <= lb + c.accuracy,
                 Inversion::Outside(_) => near_end,
@@ -1151,6 +1470,7 @@ fn crossings(
                 out.push(Crossing {
                     t,
                     k,
+                    vertex,
                     at: foot.at,
                     on_edge: foot.point,
                     gap,
@@ -1335,4 +1655,67 @@ fn padded(b: &Extent2d) -> Option<Extent2d> {
 
 fn up(x: f64) -> f64 {
     scx_num::interval::round_up(x)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use scx_brep::Document;
+    use scx_testkit::bodies::made;
+
+    /// A foot on the edge out of a join is on the face; one a little more than the edge's
+    /// bound off it is not, on either side; and at a free end, or of a run started inside
+    /// its edge, no foot is taken by this.
+    #[test]
+    fn a_first_foot_on_the_boundary_is_taken_at_a_join_only() {
+        let body = made::block(
+            &Frame::WORLD,
+            [Length::from_mm(10.0); 3],
+            &Document::default(),
+        )
+        .unwrap()
+        .body;
+        let zone = body.resolution().zone().mm();
+        // an upright edge, one of its faces and the face's other edge at the upright's end
+        let upright = body
+            .edges()
+            .find(|e| {
+                let d = e.end().point() - e.start().point();
+                d.x.abs() + d.y.abs() < 1e-9
+            })
+            .unwrap();
+        let v = upright.end();
+        let face = upright.fins().next().unwrap().face;
+        let own = v
+            .edges()
+            .find(|e| e.id() != upright.id() && e.fins().any(|f| f.face == face))
+            .unwrap();
+        let far = [own.start(), own.end()]
+            .into_iter()
+            .find(|x| x.id() != v.id())
+            .unwrap();
+        let along = (far.point() - v.point()).normalized().unwrap().as_vec();
+        let foot = v.point() + (upright.start().point() - v.point()) * 0.2;
+        let rims = Rims::new(&body);
+        let on = |from: Option<VertexId>, off: f64| {
+            on_join_edge(
+                &rims,
+                own.id(),
+                from,
+                face,
+                foot + along * off,
+                &mut Budget::unlimited(),
+                &Stop::new(),
+            )
+            .unwrap()
+        };
+        for side in [1.0, -1.0] {
+            assert!(on(Some(v.id()), side * 0.9 * zone));
+            assert!(!on(Some(v.id()), side * 1.1 * zone));
+        }
+        assert!(on(Some(v.id()), 0.0));
+        assert!(!on(None, 0.0), "a free end, or a start inside the edge");
+        assert!(!on(Some(far.id()), 0.0), "the edge's other end");
+    }
 }

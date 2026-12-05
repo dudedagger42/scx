@@ -4864,7 +4864,37 @@ pub fn sheet() -> Vec<PinDefect7> {
 /// The pin's contradictions of truth, found by `t_taper`: the case and the quantity, as
 /// `PinDefect7`. An entry that covers no finding fails the run.
 pub fn taper() -> Vec<PinDefect7> {
-    vec![]
+    // Walls that meet below the end and a section that goes on (research 88,
+    // make-primitives slice 3): the pin refuses the first three and fails the fourth;
+    // scx builds each with its closed-form volume. Refusals, not wrong solids.
+    let refused = "the pin refuses walls that meet below the end (DraftCornerRefused WallCloses); scx goes on in stages";
+    vec![
+        PinDefect7 {
+            case: "dumbbell-to-the-apexes",
+            what: "volume",
+            reason: refused,
+        },
+        PinDefect7 {
+            case: "chamfer-vanishes",
+            what: "volume",
+            reason: refused,
+        },
+        PinDefect7 {
+            case: "rounded-corner-two-events",
+            what: "volume",
+            reason: refused,
+        },
+        PinDefect7 {
+            case: "dumbbell-past-the-neck",
+            what: "volume",
+            reason: "the pin's ruled-surface fallback for the closed neck gives no solid (NotSolid); scx goes on in stages",
+        },
+        PinDefect7 {
+            case: "v-notch-splits",
+            what: "volume",
+            reason: "bug:drafted-notch-split-low-volume: the pin's ruled-surface fallback joins the split parts wrongly, 21.6516 where the truth is 22.4957",
+        },
+    ]
 }
 
 // ---- TV3b: the four truth-test defects scx fixed (research 83 §8) ------------------------

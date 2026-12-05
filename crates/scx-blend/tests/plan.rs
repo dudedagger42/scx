@@ -297,7 +297,7 @@ fn a_line_asked_alone_runs_on_past_the_smooth_vertex_into_the_arc() {
 }
 
 /// `body` with face `f`'s surface rewritten as its NURBS image over the face's box.
-fn as_nurbs(body: &Brep, f: scx_brep::FaceId) -> Brep {
+pub(crate) fn as_nurbs(body: &Brep, f: scx_brep::FaceId) -> Brep {
     let face = body.faces().find(|x| x.id() == f).unwrap();
     let b = face.uv_box().unwrap();
     let over = Extent2d::from_bounds(
@@ -318,12 +318,10 @@ fn as_nurbs(body: &Brep, f: scx_brep::FaceId) -> Brep {
 }
 
 #[test]
-fn a_line_asked_alone_rolls_on_across_the_smooth_seam_onto_a_nurbs_round() {
-    // as above with the cylinder as its NURBS image: the wall rail's crossing of the seam
-    // is certified across the seam's fence (row `BL47`), but nothing ends the round there,
-    // so the ball rolls on onto the cylinder. The line runs on smoothly into the arc, which
-    // no ask names: the call is refused as the pin refuses it, the edge continuing
-    // tangentially (row `BL16v`, 1207)
+fn a_line_asked_alone_runs_out_at_the_smooth_seam_of_a_nurbs_round() {
+    // as above with the cylinder as its NURBS image: the wall rail's crossing of the seam is
+    // certified across the seam's fence (row `BL47`), and the round ends on the cylinder from
+    // there to where the top rail meets the arc (row `PF936`), so the ball does not roll on
     let body = line_and_arc(4.0);
     let wall = body
         .faces()
@@ -332,8 +330,42 @@ fn a_line_asked_alone_rolls_on_across_the_smooth_seam_onto_a_nurbs_round() {
         .id();
     let body = as_nurbs(&body, wall);
     let line = edge_at(&body, p(5.0, 0.0, 4.0));
+    let plan = plan_of(&body, &[ask(vec![line], 1.0)]).unwrap();
+    assert_eq!(
+        kind_at(&plan, vertex_at(&body, p(10.0, 0.0, 4.0))),
+        CornerKind::End(EndKind::RunsOut)
+    );
+    assert!(plan.overflows().is_empty(), "{:?}", plan.overflows());
+}
+
+#[test]
+fn a_line_asked_alone_rolls_on_across_the_smooth_seam_onto_a_hollow_nurbs_round() {
+    // the arc turns away from the top instead, and the part goes on past the vertex: nothing
+    // ends the round at the seam, so the ball rolls on onto the NURBS round. The line runs on
+    // smoothly into the arc, which no ask names: the call is refused, the edge continuing
+    // tangentially (row `BL16v`, 1207)
+    let q = Point2::new;
+    let doc = Document::default();
+    let segs = vec![
+        Segment::line(q(0.0, 0.0), q(10.0, 0.0)),
+        Segment::arc(q(10.0, -5.0), q(10.0, 0.0), q(15.0, -5.0), Sense::Reversed),
+        Segment::line(q(15.0, -5.0), q(15.0, 5.0)),
+        Segment::line(q(15.0, 5.0), q(0.0, 5.0)),
+        Segment::line(q(0.0, 5.0), q(0.0, 0.0)),
+    ];
+    let region = Region::new(segs, vec![], doc.resolution()).unwrap();
+    let body = made::extrude(&region, &Frame::WORLD, Span::new(mm(0.0), mm(4.0)), &doc)
+        .unwrap()
+        .body;
+    let wall = body
+        .faces()
+        .find(|f| matches!(f.surface(), Surface::Cylinder(_)))
+        .unwrap()
+        .id();
+    let body = as_nurbs(&body, wall);
+    let line = edge_at(&body, p(5.0, 0.0, 4.0));
     let s = core::f64::consts::FRAC_1_SQRT_2;
-    let arc = edge_at(&body, p(10.0 + 5.0 * s, 5.0 - 5.0 * s, 4.0));
+    let arc = edge_at(&body, p(10.0 + 5.0 * s, -5.0 + 5.0 * s, 4.0));
     let err = plan_of(&body, &[ask(vec![line], 1.0)]).unwrap_err();
     assert!(
         matches!(

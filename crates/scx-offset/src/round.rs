@@ -26,6 +26,12 @@
 //! so a crease whose faces become tangent at its ends (two rim tubes crossing on a Steinmetz
 //! ellipse) is read from its interior; an edge tangent everywhere never parts.
 //!
+//! **The tubes are regular.** A tube folds over itself past a radius of curvature of its
+//! edge on the offset's side; each parting edge's is decided before the blend by
+//! [`tube_regularity`] (certified, research 80 `OF14`, the pin's #13685), and one that folds
+//! or is not proved not to is refused ([`OffsetError::TubeFolds`],
+//! [`OffsetError::TubeNotCertified`]).
+//!
 //! So the join is built in three steps: [`extend`] (the extended join, ungated), the
 //! rolling ball of `scx_blend` on the edges where the offsets part (radius `|d|`, the
 //! circular section), and the executive's gate on the result (no two faces passing through
@@ -50,14 +56,11 @@
 use std::collections::BTreeMap;
 
 use scx_blend::{BlendAsk, BlendOptions, Breaker, InsertError, Size, TurnChoice};
-use scx_bodyq::{BodyqError, ConvexAlong, convex_along};
+use scx_bodyq::{BodyqError, ConvexAlong, TubeRegularity, convex_along, tube_regularity};
 use scx_brep::op::{Cx, Done, Report};
 use scx_brep::{Brep, EdgeId, FaceId, FaceSide};
 use scx_num::fmath::tan;
 use scx_num::units::Length;
-use scx_num::vector2d::Point2;
-use scx_num::vector3d::Vec3;
-use scx_nurbs::Approach;
 use scx_surface::Surface;
 use scx_surface::blend::Section;
 
@@ -81,6 +84,8 @@ pub(crate) fn round(
     }
     let ext = extend(body, asks, cx)?;
     let tubes = gaps(body, asks, cx)?;
+    tubes_regular(body, &tubes, cx)?;
+    let tubes: Vec<(EdgeId, f64)> = tubes.iter().map(|&(e, r, _)| (e, r)).collect();
     if tubes.is_empty() {
         gate(&ext.body, cx)?;
         return Ok(ext);
@@ -130,62 +135,11 @@ pub(crate) fn round(
             }
             e => OffsetError::Round(e),
         })?;
-    for m in &blended.made {
-        fold(&blended.done.body, m.face())?;
-    }
     let done = blended.done;
     gate(&done.body, cx)?;
     let work = ext.report.work.saturating_add(done.report.work);
     let changes = ext.changes.then(done.changes, &done.body, |o| o);
     Ok(Done::new(done.body, changes, Report::empty(work)))
-}
-
-/// The samples of a blend face's check along `u` (a fold strip of 0.58 rad is a ninth of
-/// the ellipse's turn, so 64 samples put at least five in it) and across `v`.
-const FOLD_U: usize = 64;
-const FOLD_V: usize = 5;
-
-/// Refuses a blend face whose normal `Su x Sv` reverses over part of its box (research 80
-/// `OF14`): the face's area would count the fold twice, its volume cancel it. The normals
-/// of a sound face all lie in one half-space about the majority's direction, and a fold
-/// reverses a strip of them. Faces of the analytic kinds (a plain round) cannot fold.
-fn fold(body: &Brep, id: FaceId) -> Result<(), OffsetError> {
-    let Some(face) = body.face(id) else {
-        return Ok(());
-    };
-    let s = face.surface();
-    if !matches!(s, Surface::Procedural(_) | Surface::Nurbs(_)) {
-        return Ok(());
-    }
-    let Some(b) = face.uv_extent() else {
-        return Ok(());
-    };
-    let (lo, hi) = (b.min(), b.max());
-    let at = |i: usize, n: usize, a: f64, z: f64| a + (z - a) * (i as f64) / ((n - 1) as f64);
-    // The normal of a sound face turns smoothly, however far it goes round; a fold reverses
-    // it across the line where `Su x Sv` vanishes, so a step between neighbouring samples
-    // that turns it by over a right angle finds the fold's edge (and a fold has two).
-    let normal = |i: usize, j: usize| {
-        let uv = Point2::new(at(i, FOLD_U, lo.x, hi.x), at(j, FOLD_V, lo.y, hi.y));
-        s.normal(uv, [Approach::Above; 2]).map(|n| (uv, n.as_vec()))
-    };
-    let mut prev: [Option<(Point2, Vec3)>; FOLD_V] = [None; FOLD_V];
-    for i in 0..FOLD_U {
-        let mut below = None;
-        for (j, p) in prev.iter_mut().enumerate() {
-            let here = normal(i, j);
-            for q in [*p, below].into_iter().flatten() {
-                if let Some((uv, n)) = here
-                    && n.dot(q.1) < 0.0
-                {
-                    return Err(OffsetError::Fold { face: id, at: uv });
-                }
-            }
-            below = here;
-            *p = here;
-        }
-    }
-    Ok(())
 }
 
 /// The first asked cone face, in ask order, that reaches its apex where the offsets part
@@ -229,12 +183,13 @@ pub(crate) fn fins(body: &Brep, e: EdgeId) -> Option<[FaceId; 2]> {
     Some([a, b])
 }
 
-/// The edges of `body` whose offsets part, each with its tube's radius, in id order.
+/// The edges of `body` whose offsets part, each with its tube's radius and whether it lies
+/// out of the body (an outward offset), in id order.
 fn gaps(
     body: &Brep,
     asks: &[(FaceId, Length)],
     cx: &mut Cx<'_>,
-) -> Result<Vec<(EdgeId, f64)>, OffsetError> {
+) -> Result<Vec<(EdgeId, f64, bool)>, OffsetError> {
     let dist: BTreeMap<FaceId, f64> = asks.iter().map(|&(f, d)| (f, d.mm())).collect();
     let join = |edge, why| {
         OffsetError::Unsupported(OffsetUnsupported::Join {
@@ -278,9 +233,38 @@ fn gaps(
         if da.to_bits() != db.to_bits() {
             return Err(join(e, JoinWhy::Unequal));
         }
-        out.push((e, da.abs()));
+        out.push((e, da.abs(), da > 0.0));
     }
     Ok(out)
+}
+
+/// Refuses a tube that folds over itself, or is not proved not to (research 80 `OF14`; the
+/// pin's #13685 refusal): each parting edge's tube of its radius on its offset's side,
+/// decided by [`tube_regularity`] before the blend builds it.
+fn tubes_regular(
+    body: &Brep,
+    tubes: &[(EdgeId, f64, bool)],
+    cx: &mut Cx<'_>,
+) -> Result<(), OffsetError> {
+    let mut budget = cx.budget();
+    for &(edge, r, outward) in tubes {
+        match tube_regularity(body, edge, r, outward, &mut budget, cx.stop) {
+            Ok(TubeRegularity::Regular) => {}
+            Ok(TubeRegularity::Folds { largest }) => {
+                return Err(OffsetError::TubeFolds {
+                    edge,
+                    largest: largest.map(Length::from_mm),
+                });
+            }
+            Ok(TubeRegularity::NotCertified) => {
+                return Err(OffsetError::TubeNotCertified { edge });
+            }
+            Err(BodyqError::Exhausted { .. }) => return Err(OffsetError::Exhausted),
+            Err(BodyqError::Cancelled) => return Err(OffsetError::Stopped),
+            Err(_) => return Err(OffsetError::TubeNotCertified { edge }),
+        }
+    }
+    Ok(())
 }
 
 /// An edge's convexity, proved along all of it: convex (or tangent) everywhere, concave
