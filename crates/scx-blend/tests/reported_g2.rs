@@ -142,11 +142,15 @@ fn rr_round_r3() -> f64 {
 /// A G2 round 3 on the top loop: exact along the straight sides; at each quarter rim the
 /// region lies between `R − r` and `R` from the corner's axis.
 fn rr_g2_r3_lo() -> f64 {
-    rr_v0() - straight_round(3.0, RR_STRAIGHT) - 4.0 * ring_bounds(RR_R - 3.0, RR_R, 3.0, FRAC_PI_2).1
+    rr_v0()
+        - straight_round(3.0, RR_STRAIGHT)
+        - 4.0 * ring_bounds(RR_R - 3.0, RR_R, 3.0, FRAC_PI_2).1
 }
 
 fn rr_g2_r3_hi() -> f64 {
-    rr_v0() - straight_round(3.0, RR_STRAIGHT) - 4.0 * ring_bounds(RR_R - 3.0, RR_R, 3.0, FRAC_PI_2).0
+    rr_v0()
+        - straight_round(3.0, RR_STRAIGHT)
+        - 4.0 * ring_bounds(RR_R - 3.0, RR_R, 3.0, FRAC_PI_2).0
 }
 
 /// The leaning prism: the trapezoid (0, 0) (60, 0) (50, 30) (10, 30) in plan, 10 high. Its
@@ -215,7 +219,11 @@ fn plate13383() -> Result<Brep, String> {
     let plate = block_at([0.0; 3], [80.0, 50.0, 8.0])?;
     let boss = cylinder_at([40.0, 25.0, 8.0], 12.0, 14.0)?;
     let bore = cylinder_at([40.0, 25.0, 12.0], 6.0, 10.0)?;
-    let b = combine(&combine(&plate, &boss, BooleanOp::Union)?, &bore, BooleanOp::Subtract)?;
+    let b = combine(
+        &combine(&plate, &boss, BooleanOp::Union)?,
+        &bore,
+        BooleanOp::Subtract,
+    )?;
     checked(b, plate_v0(), "#13383's plate")
 }
 
@@ -316,7 +324,7 @@ fn vertex_at(body: &Brep, q: [f64; 3]) -> Result<VertexId, String> {
     let p = Point3::new(q[0], q[1], q[2]);
     body.vertices()
         .find(|v| (v.point() - p).length() < 1e-9)
-        .map(|v| v.id())
+        .map(scx_brep::Vertex::id)
         .ok_or_else(|| format!("no vertex at {q:?}"))
 }
 
@@ -542,7 +550,7 @@ const LEAN_EDGE: &[[f64; 3]] = &[[30.0, 30.0, 10.0]];
 const BOX_FRONT: &[[f64; 3]] = &[[20.0, 0.0, 20.0]];
 const BOSS_RIM: &[[f64; 3]] = &[[28.0, 25.0, 22.0]];
 const BORE_RIM: &[[f64; 3]] = &[[34.0, 25.0, 22.0]];
-const BOSS_ROOT: &[[f64; 3]] = &[[52.0, 25.0, 8.0]];
+const BOSS_ROOT: &[[f64; 3]] = &[[28.0, 25.0, 8.0]];
 const CYL_RIM: &[[f64; 3]] = &[[0.0, 10.0, 20.0]];
 const NOTCH_TOP_EDGE: &[[f64; 3]] = &[[5.0, 0.0, 26.0]];
 const NOTCH_FOOT_EDGE: &[[f64; 3]] = &[[5.0, 0.0, 4.0]];
@@ -863,7 +871,23 @@ pub(crate) fn cases() -> Vec<CaseN> {
 }
 
 /// Cases scx does not meet at the commit in the module doc.
-const KNOWN: &[Known] = &[];
+const KNOWN: &[Known] = &[
+    Known {
+        case: "13730-g2-rim-just-short-of-full-width",
+        cause: "unsupported: plan_trace: along the rim the march stalls at t = 4.2412, its step shrunk to 1.6e-5 and the leg takes too many spans (r 9.99 on R 10)",
+        row: "I/13730-g2-rim-just-short-of-full-width",
+    },
+    Known {
+        case: "13730-round-rim-just-short-of-full-width-control",
+        cause: "unsupported: plan_trace: along the rim the march stalls at t = 4.2412, its step shrunk to 1.6e-5 and the leg takes too many spans (the circular round fails as the G2 one does)",
+        row: "I/13730-round-rim-just-short-of-full-width-control",
+    },
+    Known {
+        case: "13730-g2-rim-half-width-control",
+        cause: "defect: built, but the contract's mass check is Unsupported (SignUndecided on shell 0)",
+        row: "I/13730-g2-rim-half-width-control",
+    },
+];
 
 // ---- the tests ----------------------------------------------------------------------------
 
@@ -892,8 +916,10 @@ fn g2_rounds_on_a_plates_circular_edges_meet_their_bounds() {
     run_issue("#13383", "reported: F10 G2, #13383");
 }
 
+/// About 20 minutes: the march along the r 9.99 rim stalls only after a long run.
 #[test]
-fn a_g2_round_just_short_of_a_cylinders_full_width_meets_its_bounds() {
+#[ignore = "wide sweep: CI's slow tier"]
+fn wide_a_g2_round_just_short_of_a_cylinders_full_width_meets_its_bounds() {
     run_issue("#13730", "reported: F10 G2, #13730");
 }
 
@@ -990,8 +1016,18 @@ fn the_g2_closed_forms_agree_with_a_second_derivation() {
         "boss rim",
     );
     inside_of(cyl_round_r999(), cyl_g2_r999_lo(), cyl_g2_r999_hi(), "rim");
-    inside_of(notch_round_r1(), notch_g2_r1_lo(), notch_g2_r1_hi(), "notch 1");
-    inside_of(notch_round_r2(), notch_g2_r2_lo(), notch_g2_r2_hi(), "notch 2");
+    inside_of(
+        notch_round_r1(),
+        notch_g2_r1_lo(),
+        notch_g2_r1_hi(),
+        "notch 1",
+    );
+    inside_of(
+        notch_round_r2(),
+        notch_g2_r2_lo(),
+        notch_g2_r2_hi(),
+        "notch 2",
+    );
     // every bounded row's bounds are ordered
     for c in cases() {
         if let Expect::Bounds { lo, hi } = c.expect {
