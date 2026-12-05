@@ -64,6 +64,7 @@ mod query;
 mod rails_cross;
 mod relations;
 mod reported_corners;
+mod reported_curved_and_law;
 mod reported_earlier_round;
 mod reported_invalid_results;
 mod reported_rail_and_seam;
