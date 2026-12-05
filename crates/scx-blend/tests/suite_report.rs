@@ -108,6 +108,7 @@ const FAMILIES: &[Family] = &[
     family!("I F2 earlier round", reported_earlier_round),
     family!("I F1 corners", reported_corners),
     family!("I F4 F5 rail, seam", reported_rail_and_seam),
+    family!("I F6 creases", reported_creases),
     family!("I F14 invalid results", reported_invalid_results),
     family!("I F13 speed", reported_speed),
     family!("I F11 F12 chamfers", reported_chamfers),
@@ -118,7 +119,7 @@ const FAMILIES: &[Family] = &[
 
 /// Family files of the plan not on this branch yet: (row label, stem). The guard fails once
 /// the file lands, until it moves into [`FAMILIES`].
-const NOT_LANDED: &[(&str, &str)] = &[("I F6 creases", "reported_creases")];
+const NOT_LANDED: &[(&str, &str)] = &[];
 
 /// The family files in `tests/`: every file that uses the suite's helpers, but the helpers'
 /// own tests and this report.
