@@ -2,12 +2,11 @@
 //! Family I, group F13 (plan 3.9, piece SX-21): blends reported as slow. Each row is a
 //! stand-in, the smallest synthetic body that shows the geometry a public SolidCraft issue's
 //! text describes: the rib roots of a grille, filleted all together (#2811, at 2, 4 and 8
-//! ribs); a tube passing through a block, the two junction circles rounded (#8990); the top
-//! rim and the foot of a stadium boss on a plate (#11995); the eight rims of a plate's four
-//! holes and the four corner uprights of a plate with 24 holes (#13480); the top rim of a
-//! rounded box, built as an extrusion and as a box with its uprights rounded (#13782); and a
-//! cylinder's rim rounded and chamfered, the twelve edges of a block, and the rims of 25 holes
-//! in a plate (#21435).
+//! ribs); a tube passing through a block, the two junction circles rounded (#8990); the eight
+//! rims of a plate's four holes and the four corner uprights of a plate with 24 holes
+//! (#13480); the top rim of a rounded box, built as an extrusion and as a box with its
+//! uprights rounded (#13782); and a cylinder's rim rounded and chamfered, the twelve edges of
+//! a block, and the rims of 25 holes in a plate (#21435).
 //!
 //! **Gate on work, never on time.** Each row runs with `Settings::new().with_budget(B)`, where
 //! `B` is the row's allowance, a closed form in the counts its recipe states:
@@ -22,13 +21,15 @@
 //!
 //! Recipes: synthetic stand-ins from the public text of the issues each row names (read with
 //! `gh issue view`); no reporter file, name, part or attachment coordinate is in any of them.
-//! Truths are closed forms derived here or from `suite::truth`; the second derivation of each
-//! is in `the_speed_closed_forms_agree_with_a_second_derivation`. Piece SX-21 (#2811 #8990
-//! #9267 #11995 #13198 #13480 #13782 #16818 #18324 #21435). No row for #9267, #13198, #16818
-//! and #18324: their text gives no geometry to build (#9267 and #18324 name only the attached
-//! design; #13198 gives four picked edges and a radius; #16818 names a solidcore test's slot
-//! case without its body). #8990's tube is swept round an arch; the stand-in's tube is
-//! straight, so its junctions are circles with a closed form.
+//! Truths are closed forms derived here or from `suite::truth`, sums of whole solids, straight
+//! spandrels and rings; `the_speed_closed_forms_agree_with_a_second_derivation` derives the
+//! rings, the ring chamfer and each base solid a second way. Piece SX-21 (#2811 #8990
+//! #9267 #11995 #13198 #13480 #13782 #16818 #18324 #21435). No row for #9267, #11995, #13198,
+//! #16818 and #18324: their text gives no geometry to build (#9267 and #18324 name only the
+//! attached design; #11995 and #13198 give four picked edges, a radius and, for #11995, an
+//! error naming curved edges and a vertex where other faces meet; #16818 names a solidcore
+//! test's slot case without its body). #8990's tube is swept round an arch; the stand-in's
+//! tube is straight, so its junctions are circles with a closed form.
 //!
 //! `KNOWN` measured at scx `59563c0e47a609df98ed7aafd9ad393138411985` (the suite's base on
 //! the fork's `blend-suite` branch).
@@ -78,9 +79,11 @@ pub(crate) struct Standin {
 // ---- the allowance ------------------------------------------------------------------------
 
 /// The allowance's scale, fixed once (2026-12-04, scx `59563c0e`): about eight times the
-/// most scx spent an edge on these rows' plain edges, call included (134 units an edge on the
-/// grille's roots; a cylinder rim 32, a block's edge with its corners 48). Not a truth; it is
-/// what "linear in the edges, at a plain edge's cost" means in units.
+/// most scx spent an edge, call included, on the rows that build inside it (134 units an edge
+/// on the grille's roots; a cylinder rim 32, a block's edge with its corners 48). #13782's rim
+/// edges, lines and quarter circles of the same kinds, spend about 6,000 each and are `KNOWN`
+/// as exhausted. Not a truth; it is what "linear in the edges, at a plain edge's cost" means
+/// in units.
 ///
 /// What a call may spend before its first edge, in budget units.
 const CALL: u64 = 1_000;
@@ -316,59 +319,6 @@ fn tube_v0() -> f64 {
 /// on the ring of radius `4 + c(r)`.
 fn tube_round() -> f64 {
     tube_v0() + 2.0 * ring_round(TUBE_R, TUBE_ROUND, false, 2.0 * PI)
-}
-
-// #11995: a fillet round a structure: a stadium boss on a plate.
-
-/// The stadium's straight length, its ends' radius, its height and its centre line `y`.
-const ST_L: f64 = 12.0;
-const ST_R: f64 = 4.0;
-const ST_H: f64 = 6.0;
-const ST_Y: f64 = 15.0;
-/// The plate's thickness.
-const ST_T: f64 = 2.0;
-
-/// The plate `[0, 40] × [0, 30] × [0, 2]` and the stadium boss on it: two lines `x ∈ [14, 26]`
-/// at `y = 11, 19`, two half circles of radius 4 about `(14, 15)` and `(26, 15)`, 6 high.
-fn stadium() -> Result<Brep, String> {
-    let (a, b) = (14.0, 14.0 + ST_L);
-    let (lo, hi) = (ST_Y - ST_R, ST_Y + ST_R);
-    let segs = vec![
-        Segment::line(pt(a, lo), pt(b, lo)),
-        Segment::arc(pt(b, ST_Y), pt(b, lo), pt(b, hi), Sense::Forward),
-        Segment::line(pt(b, hi), pt(a, hi)),
-        Segment::arc(pt(a, ST_Y), pt(a, hi), pt(a, lo), Sense::Forward),
-    ];
-    let boss = extruded(&level(ST_T)?, segs, &[], ST_H)?;
-    let body = combine(
-        &block_at([0.0; 3], [40.0, 30.0, ST_T])?,
-        &boss,
-        BooleanOp::Union,
-    )?;
-    checked(body, stadium_v0(), "#11995's stadium boss")
-}
-
-fn stadium_v0() -> f64 {
-    40.0 * 30.0 * ST_T + (ST_L * 2.0 * ST_R + PI * ST_R * ST_R) * ST_H
-}
-
-/// The top rim, a closed smooth run of two lines and two half circles, rounded `r`: the
-/// lines take `A(r)` along their length, the half circles together a whole convex ring of
-/// radius `4 − c(r)` (their ends are planes through the axis, so each piece is exact).
-fn stadium_top(r: f64) -> f64 {
-    stadium_v0() - 2.0 * ST_L * spandrel(r) - ring_round(ST_R, r, true, 2.0 * PI)
-}
-
-/// The foot, rounded `r`, adds as the top takes, on a concave ring of radius `4 + c(r)`.
-fn stadium_foot(r: f64) -> f64 {
-    stadium_v0() + 2.0 * ST_L * spandrel(r) + ring_round(ST_R, r, false, 2.0 * PI)
-}
-
-fn stadium_top_r2() -> f64 {
-    stadium_top(2.0)
-}
-fn stadium_foot_r1() -> f64 {
-    stadium_foot(1.0)
 }
 
 // #13480: a plate 60 × 40 × 5 with holes.
@@ -692,32 +642,6 @@ pub(crate) const PART_1: &[Standin] = &[
         0,
     ),
     row(
-        "#11995",
-        "a fillet round a structure: a stadium boss on a plate, its top rim (two lines, two half circles, one smooth run) rounded 2",
-        "11995-stadium-boss-top-rim-round",
-        stadium,
-        &[(&[[20.0, ST_Y - ST_R, ST_T + ST_H]], Kind::Round, 2.0)],
-        Expect::Volume {
-            mm3: stadium_top_r2,
-            faces: 15,
-        },
-        4,
-        0,
-    ),
-    row(
-        "#11995",
-        "the same boss's foot, where it meets the plate, rounded 1",
-        "11995-stadium-boss-foot-round",
-        stadium,
-        &[(&[[20.0, ST_Y - ST_R, ST_T]], Kind::Round, 1.0)],
-        Expect::Volume {
-            mm3: stadium_foot_r1,
-            faces: 15,
-        },
-        4,
-        0,
-    ),
-    row(
         "#13480",
         "a plate 60 × 40 × 5 with four holes of diameter 5, the eight hole rims rounded 1",
         "13480-plate-four-holes-eight-rims-round",
@@ -869,21 +793,53 @@ pub(crate) fn cases() -> Vec<CaseN> {
 }
 
 /// Cases that do not meet their expectation at the scx commit in the module doc.
-const KNOWN: &[Known] = &[Known {
-    case: "13782-rounded-box-*",
-    cause: "exhausted: geom_exhausted, chain 0's faces: the rim's eight edges spend 44,769 (box rounded by blend) and 52,200 (extrusion) units against an allowance of 9,000, about 6,000 an edge where a plain edge spends under 140; the run takes 1.2-2.3 s before the budget runs out, 1.9-4.0 s to build (the volume then meets its closed form)",
-    row: "I/13782-rounded-box",
-}];
+const KNOWN: &[Known] = &[
+    Known {
+        case: "13782-rounded-box-top-rim-round",
+        cause: "exhausted: geom_exhausted, chain 0's faces: the rim's eight edges spend 52,200 units against an allowance of 9,000, about 6,500 an edge where a plain edge here spends under 140 (built under the whole budget, the volume meets its closed form)",
+        row: "I/13782-rounded-box-top-rim-round",
+    },
+    Known {
+        case: "13782-rounded-box-by-blend-top-rim-round",
+        cause: "exhausted: geom_exhausted, chain 0's faces: the rim's eight edges spend 44,769 units against an allowance of 9,000, about 5,600 an edge where a plain edge here spends under 140 (built under the whole budget, the volume meets its closed form)",
+        row: "I/13782-rounded-box-by-blend-top-rim-round",
+    },
+];
 
 // ---- the driver ---------------------------------------------------------------------------
 
-/// The work a run spent, or the error it gave: what two runs must agree on.
-fn spend(r: &Result<scx_blend::Blended, InsertError>) -> Result<(u64, Vec<u8>), String> {
-    match r {
-        Ok(b) => scx_record::encode(&b.done.body)
-            .map(|bytes| (b.done.report.work, bytes))
-            .map_err(|x| format!("encode: {x:?}")),
-        Err(x) => Err(x.to_string()),
+/// Whether two runs agree: built both times with the same work and record bytes, or refused
+/// both times with equal errors (`InsertError: PartialEq`, as `judge::twice` compares them).
+///
+/// # Errors
+///
+/// How they differ, or a record that does not encode.
+fn spend_same(
+    a: &Result<scx_blend::Blended, InsertError>,
+    b: &Result<scx_blend::Blended, InsertError>,
+) -> Result<(), String> {
+    match (a, b) {
+        (Ok(x), Ok(y)) => {
+            let (w0, w1) = (x.done.report.work, y.done.report.work);
+            if w0 != w1 {
+                return Err(format!("two runs spend {w0} and {w1} units"));
+            }
+            let ex = scx_record::encode(&x.done.body).map_err(|e| format!("encode: {e:?}"))?;
+            let ey = scx_record::encode(&y.done.body).map_err(|e| format!("encode: {e:?}"))?;
+            if ex == ey {
+                Ok(())
+            } else {
+                Err("two runs give different record bytes".into())
+            }
+        }
+        (Err(x), Err(y)) if x == y => Ok(()),
+        (x, y) => {
+            let line = |r: &Result<scx_blend::Blended, InsertError>| match r {
+                Ok(b) => format!("built, work {}", b.done.report.work),
+                Err(e) => e.to_string(),
+            };
+            Err(format!("two runs differ: {} then {}", line(x), line(y)))
+        }
     }
 }
 
@@ -921,7 +877,7 @@ fn judge_speed(s: &Standin, tally: &mut Tally) {
     let first = blend_raw(&body, &a, &opts, budget);
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     let second = blend_raw(&body, &a, &opts, budget);
-    let (again, other) = (spend(&first), spend(&second));
+    let same = spend_same(&first, &second);
     let out = outcome(first);
     if let Outcome::Built { sound, .. } = &out {
         tally.count(Invariant::Contract, sound.is_ok());
@@ -930,19 +886,6 @@ fn judge_speed(s: &Standin, tally: &mut Tally) {
     if out.body().is_some() {
         tally.count(Invariant::Truth, v.class.passes());
     }
-    let same = match (&again, &other) {
-        (Ok((w0, b0)), Ok((w1, b1))) if w0 != w1 || b0 != b1 => Err(format!(
-            "two runs spend {w0} and {w1} units{}",
-            if b0 == b1 {
-                ""
-            } else {
-                ", with different record bytes"
-            }
-        )),
-        (Ok(_), Ok(_)) => Ok(()),
-        (Err(x), Err(y)) if x == y => Ok(()),
-        (x, y) => Err(format!("two runs differ: {x:?} then {y:?}")),
-    };
     tally.count(Invariant::Determinism, same.is_ok());
     if let Err(why) = same {
         if v.class.passes() {
@@ -974,6 +917,9 @@ fn run_rows(rows: &[&Standin], name: &str) {
     assert!(tally.clean(), "{report}");
 }
 
+/// The issues each test runs, in test order: every `PART_1` row's issue is in one of them.
+const TESTS: [&[&str]; 3] = [&["#2811"], &["#8990", "#13782"], &["#13480", "#21435"]];
+
 fn rows_of(issues: &[&str]) -> Vec<&'static Standin> {
     PART_1
         .iter()
@@ -984,23 +930,23 @@ fn rows_of(issues: &[&str]) -> Vec<&'static Standin> {
 #[test]
 fn speed_reports_grille_rib_roots_finish_inside_their_allowance() {
     run_rows(
-        &rows_of(&["#2811"]),
+        &rows_of(TESTS[0]),
         "reported: speed, #2811 grille rib roots",
     );
 }
 
 #[test]
-fn speed_reports_rims_and_rounded_boxes_finish_inside_their_allowance() {
+fn speed_reports_tube_junctions_and_rounded_box_rims_finish_inside_their_allowance() {
     run_rows(
-        &rows_of(&["#8990", "#11995", "#13782"]),
-        "reported: speed, #8990 #11995 #13782 rims and rounded boxes",
+        &rows_of(TESTS[1]),
+        "reported: speed, #8990 #13782 a tube's junctions and a rounded box's rim",
     );
 }
 
 #[test]
 fn speed_reports_plates_cylinders_and_blocks_finish_inside_their_allowance() {
     run_rows(
-        &rows_of(&["#13480", "#21435"]),
+        &rows_of(TESTS[2]),
         "reported: speed, #13480 #21435 plates, a cylinder and a block",
     );
 }
@@ -1076,17 +1022,19 @@ fn the_speed_closed_forms_agree_with_a_second_derivation() {
             "the rounded box",
         );
     }
-    // the stadium's plan: a rectangle 12 × 8 and a disc of radius 4
-    close(
-        stadium_v0() - 40.0 * 30.0 * ST_T,
-        ST_H * (ST_L * 2.0 * ST_R + PI * ST_R * ST_R),
-        "the stadium",
-    );
-    // the allowance is linear in the edges: twice the roots, twice their share
-    assert_eq!(
-        allowance(32, 0) - allowance(16, 0),
-        allowance(16, 0) - allowance(0, 0)
-    );
+    // a ring chamfer summed over its triangle: `s` from the wall it is `d − s` wide, so the
+    // ring is `∫ 2π (R ∓ s) (d − s) ds` over `[0, d]`
+    for (big_r, d) in [(5.0, 1.0), (4.0, 2.0)] {
+        for convex in [true, false] {
+            let sign = if convex { -1.0 } else { 1.0 };
+            let summed = integral(|s| 2.0 * PI * (big_r + sign * s) * (d - s), 0.0, d);
+            close(
+                ring_chamfer(big_r, d, convex, 2.0 * PI),
+                summed,
+                "a ring chamfer",
+            );
+        }
+    }
 }
 
 #[test]
@@ -1111,6 +1059,12 @@ fn every_speed_row_names_its_issue_and_every_known_entry_covers_a_case() {
         assert!(s.edges > 0, "{}: no edges", s.case.id);
     }
     for s in PART_1 {
+        assert!(
+            TESTS.iter().any(|t| t.contains(&s.issue)),
+            "{}: no test runs {}",
+            s.case.id,
+            s.issue
+        );
         assert!(
             !WIDE.iter().any(|w| w.case.id == s.case.id),
             "{}",
