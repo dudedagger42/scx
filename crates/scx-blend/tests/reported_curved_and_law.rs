@@ -1678,9 +1678,32 @@ fn of_group(group: &str) -> Vec<&'static Standin> {
     PART_1.iter().filter(|s| s.group == group).collect()
 }
 
+/// The F8 issues whose bodies are a ball with a slot, a bore or a cap: the slowest rows,
+/// run in their own test (docs/02 §8.2).
+const ON_A_BALL: &[&str] = &["#13406", "#15133", "#18506"];
+
+/// F8's rows on a ball (`on_a_ball`) or on the other bodies.
+fn of_f8(on_a_ball: bool) -> Vec<&'static Standin> {
+    of_group("F8")
+        .into_iter()
+        .filter(|s| ON_A_BALL.contains(&s.issue) == on_a_ball)
+        .collect()
+}
+
 #[test]
-fn curved_and_law_reports_f8_curved_on_curved() {
-    run_part(&of_group("F8"), "reported: F8 curved-on-curved edges");
+fn curved_and_law_reports_f8_curved_on_curved_turned_and_joined() {
+    run_part(
+        &of_f8(false),
+        "reported: F8 curved-on-curved edges, turned and joined bodies",
+    );
+}
+
+#[test]
+fn curved_and_law_reports_f8_curved_on_curved_on_a_ball() {
+    run_part(
+        &of_f8(true),
+        "reported: F8 curved-on-curved edges on a ball",
+    );
 }
 
 #[test]
@@ -1717,7 +1740,7 @@ fn every_curved_and_law_row_names_its_issue_and_every_known_entry_covers_a_case(
         assert!(group == "F8" || group == "F9", "{id}: group {group}");
         assert!(!what.is_empty(), "{id}");
     }
-    // the three tests run every row once between them, so an entry that covers no row of
+    // the four tests run every row once between them, so an entry that covers no row of
     // the tables covers no case of any tally
     let unused: Vec<&str> = KNOWN
         .iter()
