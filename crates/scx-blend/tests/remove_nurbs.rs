@@ -277,3 +277,94 @@ fn ring_with_nurbs_side(q: Point3) {
 fn a_ring_on_a_nurbs_top_comes_off_to_the_sharp_cylinder() {
     ring_with_nurbs_side(p(0.0, 0.0, 4.0));
 }
+
+// ---- A tube's rim round, circular and G2, taken off (SolidCraft 0.58.0 report) ------------
+//
+// Stand-in from a SolidCraft 0.58.0 report: Delete Face on a G2 round around the inner top
+// rim of a threaded tube was refused (`removal_not_exact: TangentSurfacesDoNotMeet`). The
+// tube is OD 30, ID 22, 20 high; the sharp tube's volume, `pi (15^2 - 11^2) 20 = 2080 pi`,
+// is the truth for every row. The bore's rim and the outer rim, each with a circular and a
+// G2 round of 2. At this branch's base all three rows are refused by `remove` (the bore rows
+// `MeetsOtherFaces`, the outer G2 row `PatchIntersectsFace`), so they are ignored as open.
+
+/// The tube: radius 15 less a through bore of radius 11, 20 high.
+fn tube() -> Brep {
+    use crate::suite::bodies::{combine, cylinder_at};
+    let outer = cylinder_at([0.0; 3], 15.0, 20.0).unwrap();
+    let bore = cylinder_at([0.0, 0.0, -1.0], 11.0, 22.0).unwrap();
+    combine(&outer, &bore, scx_boolean::BooleanOp::Subtract).unwrap()
+}
+
+/// The closed edge of `body` on the circle of radius `rho` about the z axis at height `z`.
+fn rim(body: &Brep, rho: f64, z: f64) -> EdgeId {
+    let on =
+        |q: Point3| (q.z - z).abs() < 1e-6 && (scx_num::fmath::hypot(q.x, q.y) - rho).abs() < 1e-6;
+    let mut found = body.edges().filter(|e| match e.shape() {
+        EdgeShape::Curve { curve, interval } => {
+            on(curve.point(interval.min())) && on(curve.point(interval.mid()))
+        }
+        EdgeShape::Collapsed => false,
+    });
+    let edge = found
+        .next()
+        .unwrap_or_else(|| panic!("no rim at r {rho}, z {z}"))
+        .id();
+    assert!(found.next().is_none(), "two rims at r {rho}, z {z}");
+    edge
+}
+
+/// The tube's rim at radius `rho` rounded 2 with `section`, the round taken off: the sharp
+/// tube's volume and face count again, a solid.
+fn tube_rim_comes_off(rho: f64, section: Section) {
+    let body = tube();
+    let want = core::f64::consts::PI * (225.0 - 121.0) * 20.0;
+    let v0 = vol(&body);
+    assert!(
+        (v0 - want).abs() <= 1e-9 * want,
+        "the tube measures {v0}, not {want}"
+    );
+    let ask = BlendAsk {
+        edges: vec![rim(&body, rho, 20.0)],
+        size: Size::Radius(mm(2.0)),
+        section,
+    };
+    let got = with_cx(|cx| blend(&body, &[ask], cx)).unwrap();
+    let out = &got.done.body;
+    let f = got.made[0].face();
+    let chain = match with_cx(|cx| identify(out, f, cx)).unwrap() {
+        Recognised::Found(c) => c,
+        Recognised::NotRecognised { why } => panic!("{why:?}"),
+    };
+    assert!(chain.closed());
+    let done = with_cx(|cx| remove(out, std::slice::from_ref(&chain), cx)).unwrap();
+    let v = vol(&done.body);
+    assert!((v - want).abs() <= 1e-9 * want, "{v} != {want}");
+    assert_eq!(done.body.faces().len(), body.faces().len());
+    let report = with_cx(|cx| scx_check::check(&done.body, cx, Scope::Import)).unwrap();
+    assert_eq!(report.class, Class::Solid, "{report:?}");
+}
+
+fn g2() -> Section {
+    Section::Smooth {
+        order: scx_surface::blend::SmoothOrder::G2,
+        fullness: scx_surface::blend::Fullness::EqualArea,
+    }
+}
+
+#[test]
+#[ignore = "Open: remove refuses Unsupported(Delete(MeetsOtherFaces { faces: [FaceId(0)] }))"]
+fn a_g2_round_on_a_tube_s_bore_rim_comes_off_to_the_sharp_tube() {
+    tube_rim_comes_off(11.0, g2());
+}
+
+#[test]
+#[ignore = "Open: remove refuses Unsupported(Delete(MeetsOtherFaces { faces: [FaceId(0)] }))"]
+fn a_round_on_a_tube_s_bore_rim_comes_off_to_the_sharp_tube() {
+    tube_rim_comes_off(11.0, Section::Circle);
+}
+
+#[test]
+#[ignore = "Open: remove refuses Refused(Delete(PatchIntersectsFace { face: FaceId(6) }))"]
+fn a_g2_round_on_a_tube_s_outer_rim_comes_off_to_the_sharp_tube() {
+    tube_rim_comes_off(15.0, g2());
+}
