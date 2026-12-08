@@ -115,6 +115,7 @@ const FAMILIES: &[Family] = &[
     family!("I F7 free-form", reported_freeform),
     family!("I F8 F9 curved, law", reported_curved_and_law),
     family!("I F10 G2", reported_g2),
+    family!("P pocket corners", pocket_corners),
 ];
 
 /// Family files of the plan not on this branch yet: (row label, stem). The guard fails once
